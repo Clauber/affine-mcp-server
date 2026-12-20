@@ -44,6 +44,7 @@ import {
   type WorkspaceSocket,
 } from "../ws.js";
 import * as Y from "yjs";
+import { makeWorkspacePageEntry, pageIsTrashed } from "../affine/metadata.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
@@ -967,17 +968,6 @@ export async function deleteDocFromWorkspace(
   }
 }
 
-function workspacePageIsTrashed(page: Y.Map<any>): boolean {
-  const inTrash = page.get("inTrash");
-  const trash = page.get("trash");
-  const trashDate = page.get("trashDate");
-  return typeof inTrash === "boolean"
-    ? inTrash
-    : typeof trash === "boolean"
-      ? trash
-      : typeof trashDate === "number" && trashDate > 0;
-}
-
 function workspacePageHasCanonicalTrashState(page: Y.Map<any>, inTrash: boolean): boolean {
   if (page.has("inTrash") || page.get("trash") !== inTrash) return false;
   const trashDate = page.get("trashDate");
@@ -1061,7 +1051,7 @@ export async function setDocTrashState(
   }
 
   const title = typeof page.get("title") === "string" ? page.get("title") : null;
-  const previouslyInTrash = workspacePageIsTrashed(page);
+  const previouslyInTrash = pageIsTrashed(page);
   const existingTrashDate = page.get("trashDate");
   const hasCanonicalTrashDate = typeof existingTrashDate === "number" && existingTrashDate > 0;
   const changed = inTrash
@@ -1089,7 +1079,7 @@ export async function setDocTrashState(
   if (!verifiedPage) {
     throw new Error(`Document ${docId} disappeared from workspace metadata during trash update.`);
   }
-  const verifiedInTrash = workspacePageIsTrashed(verifiedPage);
+  const verifiedInTrash = pageIsTrashed(verifiedPage);
   if (verifiedInTrash !== inTrash) {
     throw new Error(`Document ${docId} trash state could not be verified after update.`);
   }
@@ -1818,13 +1808,7 @@ export function registerDocTools(
       const title = value.get("title");
       const createDate = value.get("createDate");
       const updatedDate = value.get("updatedDate");
-      const inTrashRaw = value.get("inTrash");
-      const trashRaw = value.get("trash");
-      const trashDate = value.get("trashDate");
-      const inTrash =
-        typeof inTrashRaw === "boolean" ? inTrashRaw
-        : typeof trashRaw === "boolean" ? trashRaw
-        : (typeof trashDate === "number" && trashDate > 0);
+      const inTrash = pageIsTrashed(value);
       entries.push({
         index,
         id,
@@ -4766,16 +4750,6 @@ export function registerDocTools(
     return { doc, blocks, pageId, surfaceId, noteId };
   }
 
-  function makeWorkspacePageEntry(docId: string, title: string): Y.Map<any> {
-    const entry = new Y.Map();
-    const createdAt = Date.now();
-    entry.set("id", docId);
-    entry.set("title", title);
-    entry.set("createDate", createdAt);
-    entry.set("updatedDate", createdAt);
-    entry.set("tags", new Y.Array());
-    return entry;
-  }
 
   function defaultSemanticSections(pageType: SemanticPageType): SemanticSectionInput[] {
     switch (pageType) {

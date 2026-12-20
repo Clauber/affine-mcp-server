@@ -643,6 +643,7 @@ function parseList(
         text: itemText,
         style,
         ...(style === "todo" ? { checked: Boolean(checked) } : {}),
+        ...(style === "numbered" && operations.length === 0 ? { order: Number(getAttr(tokens[start - 1], "start") || 1) } : {}),
         deltas: itemDeltas,
         ...(nestedOperations.length > 0 ? { children: nestedOperations } : {}),
       });
@@ -839,6 +840,10 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         break;
     }
   }
+}
+
+export function parseInlineMarkdown(source: string): TextDelta[] {
+  return renderInline((md.parseInline(source, {})[0]?.children ?? []) as unknown as TokenLike[]);
 }
 
 export function parseMarkdownToOperations(markdown: string): MarkdownParseResult {

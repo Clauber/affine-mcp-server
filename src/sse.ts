@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { handleContractUpload } from "./contract/uploads.js";
 import type { Server as HttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import express, { Request, Response, NextFunction } from "express";
@@ -143,6 +144,7 @@ export async function startHttpMcpServer(
   // Use a plain Express app here so it can fully control JSON parser ordering/limits.
   // `createMcpExpressApp()` installs its own JSON parser before route-specific policy.
   const app = express();
+  app.use("/contract-uploads", (req, res) => { void handleContractUpload(req, res); });
   const jsonBody = express.json({ limit: runtimeConfig.bodyLimitBytes });
 
   const parseJsonBody = async (req: Request, res: Response): Promise<boolean> => {

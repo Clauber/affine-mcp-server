@@ -6,6 +6,7 @@ import { CONFIG_FILE, loadConfig, type ServerConfig, VERSION } from "./config.js
 import { GraphQLClient } from "./graphqlClient.js";
 import { registerWorkspaceTools } from "./tools/workspaces.js";
 import { registerDocTools } from "./tools/docs.js";
+import { registerContractTools } from "./tools/contract/index.js";
 import { registerCommentTools } from "./tools/comments.js";
 import { registerHistoryTools } from "./tools/history.js";
 import { registerUserTools } from "./tools/user.js";
@@ -206,6 +207,7 @@ async function buildServer() {
   }
   registerBlobTools(server, gql, undefined, { workspaceId: config.defaultWorkspaceId });
   registerNotificationTools(server, gql);
+  registerContractTools(server, gql, { workspaceId: config.defaultWorkspaceId, publicBaseUrl: useHttpTransport ? config.publicBaseUrl : undefined, httpMode: useHttpTransport });
   stripSchemaDialect(server);
   return server;
 }
