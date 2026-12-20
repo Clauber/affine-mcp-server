@@ -1,0 +1,10 @@
+# Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Intended deletion | Anything the edit plan removes that is not an exact recreation, including deleted characters in kept blocks, removed table rows or columns, and removed reference extras. It always proceeds, never refuses, and returns one `native_state_dropped` warning per block for any lost user-authored state. |
+| Recreation | An old text-bearing block not kept in place whose decoded plain text exactly equals that of a newly created text-bearing block, regardless of flavour. A paragraph converted to code is still recreation. Non-text blocks match only by a non-empty sourceId, pageId or url identity; empty text never matches. Whitespace is normalized, Markdown escapes and entities are decoded, and page mentions compare by page ID. Matching is one-to-one as a multiset. Only recreation can refuse user-state loss without explicit destructive permission; permitted loss warns per block. |
+| Child-content deletion guard | A separate contract rule. Removing a generated child link is refused even when a mention of that child survives elsewhere. Any page edit that would remove an inline database, a current child-page link, a linked or synced card to a current child page, or the last structured mention that would orphan a current child page refuses atomically without `allow_deleting_content`. `replace_content` with that flag and `user_confirmed:true` can proceed; removed databases go to a trash holding doc. |
+| Current child page | A page that exists, is not trashed and has this page as its current contract parent. Copied or stale parent-link markers do not establish parenthood. |
+| User-authored state | Native annotations, styling, reference extras and non-default UI properties that Markdown cannot represent. The classification table is in `src/contract/nativeState.ts`. |
+| Markdown bookkeeping | Contract properties that record the Markdown representation, including column grouping, padding, file references and generated parent-link markers. |
