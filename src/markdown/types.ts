@@ -42,6 +42,7 @@ export type MarkdownOperation =
       text: string;
       style: MarkdownListStyle;
       checked?: boolean;
+      order?: number;
       deltas?: TextDelta[];
       children?: MarkdownOperation[];
     }

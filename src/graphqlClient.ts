@@ -250,7 +250,12 @@ export class GraphQLClient {
       const message = `GraphQL HTTP ${res.status}: ${sanitizeErrorBody(detail)}`;
       if (res.status === 401) throw new ToolFailure(message, "auth_required");
       if (res.status === 403) throw new ToolFailure(message, "access_denied");
-      if (res.status === 429) throw new ToolFailure(message, "rate_limited");
+      if (res.status === 429) {
+        const seconds = Number(res.headers.get("retry-after"));
+        const failure = new ToolFailure(message, "rate_limited");
+        failure.retry_after_seconds = Number.isFinite(seconds) && seconds > 0 ? seconds : 1;
+        throw failure;
+      }
       if (res.status >= 500) throw new ToolFailure(message, "upstream_unavailable");
       throw new Error(message);
     }

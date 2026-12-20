@@ -1,0 +1,206 @@
+import { pageIsTrashed } from "../affine/metadata.js";
+import { trashKey } from "./keys.js";
+import * as Y from "yjs";
+import { attach, children, newBlock, ensureNote, textValue, copyBlocksInto, type ContractSession } from "../affine/contractSession.js";
+import { columnsOf } from "./schema.js";
+import {
+  propertyCodecs,
+  columnType,
+  decodeProperty,
+  encodeProperty,
+  plain,
+  richText,
+  type Column,
+} from "./properties.js";
+import { invalid } from "./errors.js";
+export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
+  const row = cells?.get(rowId),
+    cell = row instanceof Y.Map ? row.get(column.id) : row?.[column.id];
+  const get = (key: string) => (cell instanceof Y.Map ? cell.get(key) : cell?.[key]);
+  const native = get("value"),
+    cached = get("contractValue"),
+    type = columnType(column);
+  if (cached !== undefined && type) {
+    const snapshot = get("contractNativeValue");
+    const current = native instanceof Y.Text ? native.toDelta() : plain(native);
+    if (snapshot !== undefined && JSON.stringify(plain(snapshot)) === JSON.stringify(current)) return plain(cached);
+    // Legacy date copies retain the end date only while their native timestamp still matches.
+    if (snapshot === undefined && type === "date" && Date.parse(plain(cached)?.start) === native) return plain(cached);
+  }
+  return native instanceof Y.Text ? native : (plain(native) ?? null);
+}
+export function setCell(cells: Y.Map<any>, rowId: string, column: Column, value: any) {
+  let row = cells.get(rowId);
+  if (!(row instanceof Y.Map)) {
+    row = new Y.Map();
+    cells.set(rowId, row);
+  }
+  const type = columnType(column);
+  if (!type) invalid(`Property "${column.name}" is read-only.`);
+  const cell = new Y.Map<any>();
+  cell.set("columnId", column.id);
+  row.set(column.id, cell);
+  for (const [key, v] of Object.entries(propertyCodecs[type].store(value))) cell.set(key, v);
+  if (cell.has("contractValue")) {
+    const native = cell.get("value");
+    cell.set("contractNativeValue", native instanceof Y.Text ? native.toDelta() : plain(native));
+  }
+}
+export function rowProperties(session: ContractSession, block: Y.Map<any>, rowId: string, docId?: string) {
+  const entry = docId ? session.entry(docId) : null,
+    columns = columnsOf(block),
+    cells = block.get("prop:cells") as Y.Map<any>;
+  const ctx = {
+    title: entry?.get("title") ?? block.doc?.getMap<any>("blocks").get(rowId)?.get("prop:text")?.toString() ?? "",
+    created_time: new Date(entry?.get("createDate") ?? 0).toISOString(),
+    last_edited_time: new Date(entry?.get("updatedDate") ?? entry?.get("createDate") ?? 0).toISOString(),
+  };
+  return Object.fromEntries(columns.map((c) => [c.name, decodeProperty(readCell(cells, rowId, c), c, ctx)]));
+}
+export function validateRow(
+  properties: Record<string, any>,
+  columns: Column[],
+  requireTitle = false,
+  ctx: import("./properties.js").CodecContext = {},
+) {
+  const encoded: Record<string, any> = {};
+  for (const [name, value] of Object.entries(properties)) {
+    const c =
+      columns.find((c) => c.name === name || c.id === name) ||
+      (name === "title" ? columns.find((c) => columnType(c) === "title") : undefined);
+    if (!c) invalid(`Unknown property "${name}".`);
+    encoded[c.id] = encodeProperty(value, c, ctx);
+  }
+  const title = columns.find((c) => columnType(c) === "title");
+  if (requireTitle && (!title || !encoded[title.id])) invalid("A non-empty title property is required.");
+  return encoded;
+}
+export async function linkRow(session: ContractSession, input: string, docId: string, encoded: Record<string, any>) {
+  const { ref, loaded, block } = await session.database(input),
+    columns = columnsOf(block),
+    title = columns.find((c) => columnType(c) === "title")!;
+  const row = newBlock("affine:paragraph", { type: "text", text: textValue("") });
+  const rowId = attach(loaded.blocks, block, row);
+  (row.get("prop:text") as Y.Text).applyDelta([
+    { insert: " ", attributes: { reference: { type: "LinkedPage", pageId: docId } } },
+  ]);
+  row.set("prop:contractDocId", docId);
+  const cells = block.get("prop:cells") as Y.Map<any>;
+  const uniqueNumber = Number(block.get("prop:contractUniqueCounter") ?? 0) + 1;
+  block.set("prop:contractUniqueCounter", uniqueNumber);
+  for (const c of columns) {
+    if (columnType(c) === "unique_id") setCell(cells, rowId, c, uniqueNumber);
+    else if (encoded[c.id] !== undefined) setCell(cells, rowId, c, encoded[c.id]);
+  }
+  if (encoded[title.id]) session.entry(docId).set("title", richText(encoded[title.id]));
+  const dbId = session.format({ kind: "block", docId: ref.docId, blockId: ref.blockId }).id;
+  session.entry(docId).set("contractParent", { data_source_id: dbId });
+  session.entry(docId).set("contractRowId", rowId);
+  await session.save(ref.docId);
+}
+export function rowDocId(block: Y.Map<any>): string | undefined {
+  const id = block.get("prop:contractDocId");
+  if (id) return id;
+  const text = block.get("prop:text");
+  return text instanceof Y.Text
+    ? text.toDelta().find((d: any) => d.attributes?.reference?.type === "LinkedPage")?.attributes?.reference?.pageId
+    : undefined;
+}
+
+export async function nativeRow(session: ContractSession, input: string) {
+  const ref = session.ref(input);
+  if (ref.kind !== "block") return null;
+  const loaded = await session.load(ref.docId),
+    row = loaded.blocks.get(ref.blockId);
+  if (!row || row.get("sys:flavour") === "affine:database") return null;
+  const database = [...loaded.blocks.values()].find(
+    (b) => b.get("sys:flavour") === "affine:database" && children(b).includes(ref.blockId),
+  );
+  if (!database || rowDocId(row)) return null;
+  const databaseId = session.format({ kind: "block", docId: ref.docId, blockId: database.get("sys:id") }).id;
+  await session.database(databaseId);
+  return { ref, loaded, row, database, databaseId };
+}
+
+export async function duplicateInlineRows(
+  session: ContractSession,
+  sourceDocId: string,
+  targetDocId: string,
+  copies = new Map<string, string>(),
+) {
+  copies.set(sourceDocId, targetDocId);
+  const target = await session.load(targetDocId);
+  for (const [blockId, database] of target.blocks) {
+    if (database.get("sys:flavour") !== "affine:database") continue;
+    for (const rowId of children(database)) {
+      const row = target.blocks.get(rowId),
+        originalId = row && rowDocId(row);
+      if (!row || !originalId) continue;
+      const sourceEntry = session.entry(originalId, true);
+      if (pageIsTrashed(sourceEntry)) {
+        const array = database.get("sys:children") as Y.Array<string>;
+        array.delete(children(database).indexOf(rowId), 1);
+        (database.get("prop:cells") as Y.Map<any>).delete(rowId);
+        target.blocks.delete(rowId);
+        continue;
+      }
+      let copiedId = copies.get(originalId);
+      if (!copiedId) {
+        const original = await session.load(originalId),
+          entry = session.entry(originalId),
+          copy = await session.create(entry.get("title") ?? "Untitled");
+        copiedId = copy.id;
+        copies.set(originalId, copiedId);
+        copyBlocksInto(original.blocks, copy.loaded.blocks);
+        for (const key of ["contractIcon", "contractCover", "contractProperties"])
+          if (entry.has(key)) session.entry(copy.id).set(key, entry.get(key));
+        await duplicateInlineRows(session, originalId, copiedId, copies);
+        await session.save(copiedId);
+      }
+      row.set("prop:contractDocId", copiedId);
+      row.set("prop:text", textValue(""));
+      (row.get("prop:text") as Y.Text).applyDelta([
+        { insert: " ", attributes: { reference: { type: "LinkedPage", pageId: copiedId } } },
+      ]);
+      session
+        .entry(copiedId)
+        .set("contractParent", { data_source_id: session.format({ kind: "block", docId: targetDocId, blockId }).id });
+      session.entry(copiedId).set("contractRowId", rowId);
+    }
+  }
+}
+export async function propertiesForPage(session: ContractSession, docId: string) {
+  const entry = session.entry(docId),
+    parent = entry.get("contractParent");
+  if (parent?.data_source_id) {
+    const { block } = await session.database(parent.data_source_id);
+    return rowProperties(session, block, entry.get("contractRowId"), docId);
+  }
+  return {
+    title: { id: "title", type: "title", title: [{ type: "text", text: { content: entry.get("title") ?? "" } }] },
+    ...(entry.get("contractProperties") ?? {}),
+  };
+}
+export async function trashDatabase(session: ContractSession, input: string) {
+  const { ref, loaded } = await session.database(input);
+  const parent = [...loaded.blocks.values()].find((b) => children(b).includes(ref.blockId));
+  if (!parent) invalid("Database parent not found.");
+  const index = children(parent).indexOf(ref.blockId),
+    holding = await session.create("Trashed database");
+  const move = (id: string) => {
+    const b = loaded.blocks.get(id);
+    holding.loaded.blocks.set(id, b.clone());
+    children(b).forEach(move);
+    loaded.blocks.delete(id);
+  };
+  const id = session.format({ kind: "block", docId: ref.docId, blockId: ref.blockId }).id;
+  session.meta.set(trashKey(id), { docId: holding.id, parentBlockId: parent.get("sys:id"), index });
+  const entry = session.entry(holding.id);
+  entry.set("contractHolding", true);
+  entry.set("trash", true);
+  entry.set("trashDate", Date.now());
+  move(ref.blockId);
+  (ensureNote(holding.loaded.blocks).get("sys:children") as Y.Array<string>).push([ref.blockId]);
+  (parent.get("sys:children") as Y.Array<string>).delete(index, 1);
+  return { id, holdingDocId: holding.id };
+}

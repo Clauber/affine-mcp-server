@@ -39,7 +39,7 @@ Highlights:
 - Supports stdio and HTTP transports
 - Coordinates concurrent writes per workspace through one shared MCP server; optional document revisions reject stale edits
 - Supports session-cookie and email/password authentication, plus compatible bearer tokens for older deployments
-- Exposes 112 canonical MCP tools backed by AFFiNE GraphQL, WebSocket, and REST APIs
+- Exposes 142 canonical MCP tools backed by AFFiNE GraphQL, WebSocket, and REST APIs
 - Reads native database `created-by` (user ID) and `created-time` (timestamp) columns from row metadata; missing or invalid metadata returns `null` without backfilling it
 - Creates and updates code blocks with optional native preview state, with language and preview readback
 - Places, resizes, and connects images on edgeless canvases, with blob identifiers and geometry in readback
@@ -400,3 +400,9 @@ MIT License - see [LICENSE](LICENSE).
 - Built for the [AFFiNE](https://affine.pro) knowledge base platform
 - Uses the [Model Context Protocol](https://modelcontextprotocol.io) specification
 - Powered by [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk)
+
+### Notion Client Brain tools
+
+The [Notion contract](docs/notion-contract.md) adds these tools. Existing tools retain their inputs and outputs.
+
+`affine_get_self`, `affine_get_users`, `affine_get_teams`, `affine_search`, `affine_list_page_backlinks`, `affine_fetch`, `affine_get_block_children`, `affine_get_page_property`, `affine_create_pages`, `affine_update_page`, `affine_append_blocks`, `affine_move_pages`, `affine_duplicate_page`, `affine_delete_pages`, `affine_restore_pages`, `affine_get_async_task`, `affine_create_database`, `affine_update_data_source`, `affine_query_data_source`, `affine_list_views`, `affine_fetch_view`, `affine_create_view`, `affine_update_view`, `affine_delete_databases`, `affine_create_file_upload`, `affine_create_attachment`, `affine_get_file_content`, `affine_get_file_download_urls`, `affine_create_comment`, `affine_get_comments`.

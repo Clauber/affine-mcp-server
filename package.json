@@ -105,7 +105,13 @@
     "release:verify": "node scripts/verify-release.mjs",
     "ci": "npm test && npm run pack:check",
     "prepublishOnly": "npm run ci",
-    "test:concurrent-writes": "node tests/test-concurrent-writes.mjs"
+    "test:concurrent-writes": "node --max-old-space-size=2048 tests/test-concurrent-writes.mjs",
+    "test:contract-unit": "node --max-old-space-size=2048 tests/test-contract-unit.mjs",
+    "test:contract-smoke": "node --max-old-space-size=2048 tests/contract-unit/live-smoke.mjs",
+    "test:contract:doctor": "node --max-old-space-size=2048 tests/contract/doctor.mjs",
+    "test:contract:acceptance": "node --max-old-space-size=2048 tests/contract/client-brain-acceptance.mjs",
+    "test:contract:conformance": "node --max-old-space-size=2048 tests/contract/contract-conformance.mjs",
+    "test:contract:regressions": "node --max-old-space-size=2048 tests/contract/contract-regressions.mjs"
   },
   "files": [
     "bin",

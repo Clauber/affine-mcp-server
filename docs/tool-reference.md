@@ -421,3 +421,40 @@ read back the map after a batch. See [concurrent writes](configuration-and-deplo
 A failed push may have an uncertain outcome,
 so inspect the document before retrying creation. Existing malformed or shared
 node ownership is rejected before persistence.
+
+## Notion Client Brain contract
+
+All contract tools accept optional `workspace_id`. See [the full contract](notion-contract.md) for inputs and outputs and [the AFFiNE mapping](notion-contract-affine-mapping.md) for native storage and limits.
+
+| Tool | Contract operation |
+| --- | --- |
+| `affine_get_self` | get self |
+| `affine_get_users` | get users |
+| `affine_get_teams` | get teams |
+| `affine_search` | search |
+| `affine_list_page_backlinks` | list page backlinks |
+| `affine_fetch` | fetch |
+| `affine_get_block_children` | get block children |
+| `affine_get_page_property` | get page property |
+| `affine_create_pages` | create pages |
+| `affine_update_page` | update page |
+| `affine_append_blocks` | append blocks |
+| `affine_move_pages` | move pages |
+| `affine_duplicate_page` | duplicate page |
+| `affine_delete_pages` | delete pages |
+| `affine_restore_pages` | restore pages |
+| `affine_get_async_task` | get async task |
+| `affine_create_database` | create database |
+| `affine_update_data_source` | update data source |
+| `affine_query_data_source` | query data source |
+| `affine_list_views` | list views |
+| `affine_fetch_view` | fetch view |
+| `affine_create_view` | create view |
+| `affine_update_view` | update view |
+| `affine_delete_databases` | delete databases |
+| `affine_create_file_upload` | create file upload |
+| `affine_create_attachment` | create attachment |
+| `affine_get_file_content` | get file content |
+| `affine_get_file_download_urls` | get file download urls |
+| `affine_create_comment` | create comment |
+| `affine_get_comments` | get comments |

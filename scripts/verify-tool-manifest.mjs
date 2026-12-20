@@ -31,7 +31,7 @@ if (JSON.stringify(manifestTools) !== JSON.stringify(sortedManifestTools)) {
 }
 
 const files = fs
-  .readdirSync(TOOLS_DIR)
+  .readdirSync(TOOLS_DIR, { recursive: true })
   .filter(name => name.endsWith('.ts'))
   .sort();
 

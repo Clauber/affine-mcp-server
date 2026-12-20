@@ -1,0 +1,298 @@
+import { pageIsTrashed } from "../../affine/metadata.js";
+import { z } from "zod";
+import * as Y from "yjs";
+import { ContractTools, str, any, object, parent, paging, type ContractContext } from "./context.js";
+import { attach, children, newBlock, ensureNote, textValue } from "../../affine/contractSession.js";
+import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from "../../contract/schema.js";
+import { optionsFor, plain } from "../../contract/properties.js";
+import { trashDatabase, readCell, rowProperties, rowDocId } from "../../contract/database.js";
+import { compileFilter, compileSorts } from "../../contract/filters.js";
+import { buildView, viewResult, findView } from "../../contract/views.js";
+import { paginate } from "../../contract/pagination.js";
+import { invalid, type Warning } from "../../contract/errors.js";
+import { confirmed, checkParent } from "./pages.js";
+import type { ContractSession } from "../../affine/contractSession.js";
+
+async function withPeopleOptions(s: ContractSession, spec: any) {
+  if (spec?.type !== "people") return spec;
+  const { workspace } = await s.gql.request<any>(
+    "query ContractPropertyMembers($id:String!){workspace(id:$id){members{id name}}}",
+    { id: s.workspaceId },
+  );
+  return { ...spec, options: workspace.members.map((m: any) => ({ id: m.id, name: m.name })) };
+}
+
+export function registerDatabaseTools(context: ContractContext) {
+  const tools = new ContractTools(context);
+  tools.registerTool(
+    "affine_create_database",
+    { parent, title: str, is_inline: z.boolean(), properties: object, initial_view: any.optional() },
+    async (s, a) => {
+      if (a.is_inline !== true || !a.parent.page_id) invalid("Databases must be inline in a parent page.");
+      await checkParent(s, a.parent);
+      const columns: ReturnType<typeof columnFromInput>[] = [];
+      for (const [name, spec] of Object.entries(a.properties))
+        columns.push(columnFromInput(name, await withPeopleOptions(s, spec)));
+      validateColumns(columns);
+      const docId = s.pageRef(a.parent.page_id).docId,
+        { blocks } = await s.load(docId),
+        block = newBlock("affine:database", { title: textValue(a.title), columns: columns, cells: {}, views: [] });
+      const blockId = attach(blocks, ensureNote(blocks), block),
+        view = buildView(block, { name: "Default", type: "table", ...(a.initial_view ?? {}) });
+      (block.get("prop:views") as Y.Array<any>).push([view]);
+      await s.save(docId);
+      const ref = s.format({ kind: "block", docId, blockId });
+      return { ...ref, database_id: ref.id, data_source_id: ref.id, properties: schemaOf(block), warnings: [] };
+    },
+  );
+  tools.registerTool(
+    "affine_update_data_source",
+    {
+      data_source_id: str,
+      title: str.optional(),
+      add_properties: object.optional(),
+      update_properties: object.optional(),
+      remove_properties: z.array(str).optional(),
+      user_confirmed: z.boolean().optional(),
+    },
+    async (s, a) => {
+      if (a.remove_properties && (a.add_properties || a.update_properties))
+        invalid("remove_properties is a separate operation.");
+      if (a.remove_properties && a.user_confirmed !== true)
+        invalid("Removing properties requires user_confirmed: true.");
+      const { ref, block } = await s.database(a.data_source_id),
+        old = columnsOf(block),
+        columns = old.map((c) => structuredClone(c)),
+        warnings: Warning[] = [];
+      for (const [name, spec] of Object.entries(a.add_properties ?? {})) {
+        if (columns.some((c) => c.name === name)) invalid(`Property "${name}" already exists.`);
+        columns.push(columnFromInput(name, await withPeopleOptions(s, spec)));
+      }
+      for (const [key, patch] of Object.entries(a.update_properties ?? {})) {
+        const index = columns.findIndex((c) => c.id === key || c.name === key);
+        if (index < 0) invalid(`Property "${key}" not found.`);
+        const prev = columns[index],
+          next = columnFromInput(prev.name, patch, prev);
+        columns[index] = next;
+        const removed = optionsFor(prev).filter((o) => !optionsFor(next).some((n) => n.id === o.id));
+        for (const o of removed)
+          if (
+            children(block).some((row) => {
+              const value = readCell(block.get("prop:cells"), row, prev);
+              return Array.isArray(value) ? value.includes(o.id) : value === o.id;
+            })
+          )
+            warnings.push({
+              code: "option_removed_in_use",
+              message: `Option "${o.name}" was removed from property "${prev.name}" but remains in existing cells.`,
+            });
+      }
+      for (const name of a.remove_properties ?? []) {
+        const i = columns.findIndex((c) => c.name === name || c.id === name);
+        if (i < 0) invalid(`Property "${name}" not found.`);
+        columns.splice(i, 1);
+      }
+      validateColumns(columns);
+      const raw = block.get("prop:columns") as Y.Array<any>;
+      for (let i = raw.length - 1; i >= 0; i--) {
+        const previous = plain(raw.get(i)),
+          next = columns.find((c) => c.id === previous.id);
+        if (!next) raw.delete(i, 1);
+        else if (JSON.stringify(previous) !== JSON.stringify(next)) {
+          const target = raw.get(i);
+          if (target instanceof Y.Map) {
+            for (const [key, value] of Object.entries(next))
+              if (JSON.stringify(plain(target.get(key))) !== JSON.stringify(value)) target.set(key, yValue(value));
+          } else {
+            raw.delete(i, 1);
+            raw.insert(i, [yValue(next)]);
+          }
+        }
+      }
+      for (const column of columns) if (!old.some((c) => c.id === column.id)) raw.push([yValue(column)]);
+      const removedIds = old.filter((c) => !columns.some((n) => n.id === c.id)).map((c) => c.id),
+        added = columns.filter((c) => !old.some((o) => o.id === c.id));
+      for (const view of (block.get("prop:views") as Y.Array<any>).toArray()) {
+        if (!(view instanceof Y.Map)) continue;
+        const cols = view.get("columns") as Y.Array<any>;
+        if (cols instanceof Y.Array) {
+          for (let i = cols.length - 1; i >= 0; i--) if (removedIds.includes(plain(cols.get(i)).id)) cols.delete(i, 1);
+          for (const c of added) cols.push([yValue({ id: c.id, width: 200, hide: false })]);
+        }
+      }
+      if (a.title !== undefined) block.set("prop:title", textValue(a.title));
+      await s.save(ref.docId);
+      return { data_source_id: s.format({ ...ref, kind: "block" }).id, properties: schemaOf(block), warnings };
+    },
+  );
+  tools.registerTool(
+    "affine_query_data_source",
+    {
+      data_source_id: str.optional(),
+      mode: z.enum(["rows", "view"]).optional(),
+      view_id: str.optional(),
+      filter: any.optional(),
+      sorts: z.array(any).optional(),
+      ...paging,
+    },
+    async (s, a) => {
+      if (!a.data_source_id && !a.view_id) invalid("data_source_id or view_id is required.");
+      const view = a.view_id ? await findView(s, a.view_id) : null;
+      const db = view ?? (await s.database(a.data_source_id));
+      const columns = columnsOf(db.block);
+      const v = view ? viewResult(s, view.ref.docId, view.ref.blockId, view.view) : null;
+      const filter = a.filter ?? v?.filter,
+        sorts = a.sorts ?? v?.sorts;
+      const compiledFilter = compileFilter(filter, columns);
+      const compiledSorts = compileSorts(sorts, columns);
+      const results: any[] = [];
+      for (const rowId of children(db.block)) {
+        const row = db.loaded.blocks.get(rowId);
+        if (!row) continue;
+        const docId = rowDocId(row);
+        const entry = docId ? s.pages().find((p) => p.get("id") === docId) : s.entry(db.ref.docId);
+        if (!entry || pageIsTrashed(entry)) continue;
+        const properties = rowProperties(s, db.block, rowId, docId);
+        if (compiledFilter.test(properties))
+          results.push({
+            ...s.format(docId ? { kind: "page", docId } : { kind: "block", docId: db.ref.docId, blockId: rowId }),
+            properties,
+            created_time: new Date(entry.get("createDate") ?? 0).toISOString(),
+            last_edited_time: new Date(entry.get("updatedDate") ?? 0).toISOString(),
+          });
+      }
+      const warnings = results.flatMap((r) =>
+        Object.entries(r.properties)
+          .filter(([, p]: [string, any]) => p.read_only && p.raw_text !== undefined)
+          .map(([name]) => ({
+            code: "unsupported_native_value",
+            message: `Property "${name}" has a native value returned read-only.`,
+          })),
+      );
+      return {
+        ...paginate(results.sort(compiledSorts.compare), a.page_size, a.start_cursor, 100, [
+          s.workspaceId,
+          "rows",
+          a.data_source_id,
+          a.view_id,
+          filter,
+          sorts,
+        ]),
+        warnings,
+      };
+    },
+  );
+  tools.registerTool("affine_list_views", { database_id: str, ...paging }, async (s, a) => {
+    const { ref, block } = await s.database(a.database_id);
+    return paginate(
+      (block.get("prop:views")?.toArray() ?? []).map((v: any) => viewResult(s, ref.docId, ref.blockId, v)),
+      a.page_size,
+      a.start_cursor,
+      100,
+      [s.workspaceId, "views", a.database_id],
+    );
+  });
+  tools.registerTool("affine_fetch_view", { view_id: str }, async (s, a) => {
+    const { ref, view } = await findView(s, a.view_id);
+    return viewResult(s, ref.docId, ref.blockId, view);
+  });
+  tools.registerTool(
+    "affine_create_view",
+    {
+      database_id: str,
+      data_source_id: str,
+      name: str,
+      type: z.enum(["table", "board", "list", "calendar", "gallery", "timeline"]),
+      filter: any.optional(),
+      sorts: z.array(any).optional(),
+      group_by: any.optional(),
+      properties: z.array(any).optional(),
+    },
+    async (s, a) => {
+      const db = await s.database(a.database_id),
+        source = await s.database(a.data_source_id);
+      if (s.format({ ...db.ref, kind: "block" }).id !== s.format({ ...source.ref, kind: "block" }).id)
+        invalid("database_id and data_source_id must identify the same database.");
+      const view = buildView(db.block, a);
+      (db.block.get("prop:views") as Y.Array<any>).push([view]);
+      await s.save(db.ref.docId);
+      const ref = s.format({ kind: "view", docId: db.ref.docId, blockId: db.ref.blockId, viewId: view.get("id") });
+      return { ...ref, view_id: ref.id, warnings: [] };
+    },
+  );
+  tools.registerTool(
+    "affine_update_view",
+    {
+      view_id: str,
+      name: str.optional(),
+      filter: any.optional(),
+      sorts: z.array(any).optional(),
+      group_by: any.optional(),
+      properties: z.array(any).optional(),
+    },
+    async (s, a) => {
+      const { ref, block, view, views } = await findView(s, a.view_id),
+        current = viewResult(s, ref.docId, ref.blockId, view),
+        merged = {
+          ...current,
+          ...Object.fromEntries(
+            Object.entries(a).filter(([k, v]) => k !== "workspace_id" && k !== "view_id" && v !== undefined),
+          ),
+        };
+      const next = buildView(block, merged, ref.viewId);
+      const preview = new Y.Doc();
+      preview.getArray("view").push([next]);
+      const fields: Record<string, string[]> = {
+        name: ["name"],
+        filter: ["filter", "contractFilter"],
+        sorts: ["sort", "contractSorts"],
+        group_by: ["groupBy", "contractGroupBy"],
+      };
+      for (const [key, nativeKeys] of Object.entries(fields))
+        if (Object.hasOwn(a, key))
+          for (const nativeKey of nativeKeys)
+            view.set(nativeKey, next.get(nativeKey)?.clone?.() ?? next.get(nativeKey));
+      if (a.properties !== undefined) {
+        const requested = new Map(a.properties.map((p: any) => [p.property_id, p.visible !== false]));
+        const columns = columnsOf(block);
+        const rawColumns = view.get("columns") as Y.Array<any>;
+        for (const column of rawColumns.toArray()) {
+          const id = plain(column).id,
+            definition = columns.find((c) => c.id === id);
+          const visible = requested.get(id) ?? requested.get(definition?.name);
+          if (visible !== undefined) {
+            if (column instanceof Y.Map) column.set("hide", !visible);
+            else {
+              const i = rawColumns.toArray().indexOf(column);
+              rawColumns.delete(i, 1);
+              rawColumns.insert(i, [yValue({ ...column, hide: !visible })]);
+            }
+          }
+        }
+      }
+      await s.save(ref.docId);
+      preview.destroy();
+      return { view_id: s.format(ref).id, warnings: [] };
+    },
+  );
+  tools.registerTool(
+    "affine_delete_databases",
+    { database_ids: z.array(str), user_confirmed: z.boolean().optional() },
+    async (s, a) => {
+      confirmed(a, "database_ids");
+      const plans = [];
+      for (const id of a.database_ids) plans.push(await s.database(id));
+      const trashed = [];
+      const holdingDocs: string[] = [];
+      const sourceDocs = new Set<string>();
+      for (const plan of plans) {
+        const trash = await trashDatabase(s, s.format({ ...plan.ref, kind: "block" }).id);
+        trashed.push(trash.id);
+        holdingDocs.push(trash.holdingDocId);
+        sourceDocs.add(plan.ref.docId);
+      }
+      for (const docId of [...holdingDocs, ...sourceDocs]) await s.save(docId);
+      return { trashed, warnings: [] };
+    },
+  );
+}
