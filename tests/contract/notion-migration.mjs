@@ -1317,6 +1317,296 @@ await run.check("W73-legacy-replace-keeps-bookmark-id", "a legacy replace_doc_wi
   r.assert(same(after, before), `the bookmark's block ID changed from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
 });
 
+// Round 8: a block whose text and neighbours repeat keeps its state at its certain place, or the write refuses
+// or names the block; text keeps the background of the note it shows in; an empty replacement clears an empty-only body.
+const INSERTED = "Inserted paragraph";
+const sectionOf = (i, filler, inside) => [`## Section ${i}`, ...filler, ...(inside ? [INSERTED] : []), REPEATED].join("\n\n");
+const sectionsOf = (order, filler, inside) => `${order.map(i => sectionOf(i, filler, i === inside)).join("\n\n")}\n`;
+// [heading, position, block] for each non-empty block under an h2; an inserted paragraph takes no position.
+const placed = doc => {
+  const next = {};
+  return sections(doc).map(([heading, b]) => [heading, textOf(b) === INSERTED ? null : (next[heading] = (next[heading] ?? -1) + 1), b]);
+};
+const placeName = (heading, position) => `${heading.split(" ")[1]}p${position}`;
+const commentsOn = b => (b.get("prop:text")?.toDelta() ?? []).flatMap(d => Object.keys(d.attributes ?? {}).filter(k => k.startsWith("comment-")).map(k => k.slice(8)));
+// Every block of the page's notes, so a refused write can be shown to have changed nothing.
+const bodyState = id => withStoredDoc(id, doc => noteBlocks(doc).map(b => [b.get("sys:id"), b.get("prop:type") ?? null, b.get("prop:text")?.toDelta?.() ?? null, b.get("prop:background") ?? null]));
+// Gives each non-empty block of the named sections a comment naming its place and a red background.
+const markPlaces = (id, headings) => withStoredDoc(id, doc => placed(doc).filter(([heading]) => headings.includes(heading)).map(([heading, position, b]) => {
+  const name = placeName(heading, position);
+  b.get("prop:text").format(0, 4, { [`comment-${name}`]: true });
+  b.set("prop:background", "red");
+  return { id: b.get("sys:id"), name };
+}));
+// Blocks holding another place's comment or a background they were not given, and marked blocks whose comment is gone.
+const placement = (id, marked) => withStoredDoc(id, doc => {
+  const names = new Set(marked.map(m => m.name)), count = new Map(), misplaced = [], blocks = placed(doc);
+  for (const [heading, position, b] of blocks) {
+    const own = position === null ? null : placeName(heading, position);
+    for (const name of commentsOn(b)) {
+      count.set(name, (count.get(name) ?? 0) + 1);
+      if (name !== own) misplaced.push({ heading, text: textOf(b), comment: name });
+    }
+    if (b.has("prop:background") && !names.has(own)) misplaced.push({ heading, text: textOf(b), background: b.get("prop:background") });
+  }
+  return {
+    order: [...new Set(blocks.map(([heading]) => heading))],
+    inserted: blocks.filter(([, position]) => position === null).length,
+    misplaced,
+    copied: [...count].filter(([, n]) => n > 1).map(([name]) => name),
+    lost: marked.filter(m => !count.has(m.name)).map(m => m.id),
+  };
+});
+const CONFIRMED = { allow_deleting_content: true, user_confirmed: true };
+const replaceConfirmed = (r, id, markdown) => r.call("affine_update_page", { page_id: id, command: "replace_content", new_str: markdown, ...CONFIRMED });
+// update_content with the whole fetched page as old_str.
+async function updateWhole(r, id, markdown) {
+  const current = (await r.tool("affine_fetch", { id }, SHAPES.fetch_page, "fetch before update_content")).markdown;
+  return r.call("affine_update_page", { page_id: id, command: "update_content", content_updates: [{ old_str: current.trim(), new_str: markdown.trim() }] });
+}
+// Stores a paragraph block as the web app does and returns its ID; the caller attaches it.
+function paragraphBlock(blocks, Y, text, props = {}) {
+  const block = new Y.Map(), id = crypto.randomUUID();
+  for (const [key, value] of Object.entries({ "sys:id": id, "sys:flavour": "affine:paragraph", "sys:version": 1, "sys:children": new Y.Array(), "prop:type": "text", "prop:text": new Y.Text(text), ...props }))
+    block.set(key, value);
+  blocks.set(id, block);
+  return id;
+}
+
+await run.check("W74-ambiguous-duplicate-state", "two sections \"Context / Repeated text\" with a real discussion and a red background on Section 1's copy: reordering the sections (legacy strict, replace_content, update_content) keeps both in Section 1 with no warning; deleting Section 1 via replace_content is a validation_error naming the block and its ambiguous place with the page unchanged, with allow_deleting_content and user_confirmed it warns native_state_dropped naming the block, update_content and legacy strict refuse it with the page unchanged, and legacy without strict reports lossy:true naming the block", async r => {
+  r.need(f.root, "root page");
+  const source = sectionsOf([0, 1], ["Context"]), reordered = sectionsOf([1, 0], ["Context"]), deleted = sectionsOf([0], ["Context"]);
+  const discussed = async name => {
+    const pg = await newPage(r, name, source);
+    const { discussion_id: discussion } = await r.tool("affine_create_comment", { page_id: pg.id, markdown: "This discussion belongs to Section 1." }, SHAPES.create_comment, "create_comment");
+    // The web app marks the discussed text with the discussion's ID.
+    const blockId = await withStoredDoc(pg.id, doc => {
+      const b = placed(doc).find(([heading, , block]) => heading === "Section 1" && textOf(block) === REPEATED)?.[2];
+      b?.get("prop:text").format(0, 8, { [`comment-${discussion}`]: true });
+      b?.set("prop:background", "red");
+      return b?.get("sys:id") ?? null;
+    });
+    return { id: pg.id, discussion, blockId: r.need(blockId, "Section 1's repeated text") };
+  };
+  // The blocks holding the discussion or a background.
+  const holders = p => withStoredDoc(p.id, doc => placed(doc).filter(([, , b]) => b.has("prop:background") || commentsOn(b).includes(p.discussion))
+    .map(([heading, , b]) => ({ heading, text: textOf(b), discussion: commentsOn(b).includes(p.discussion), background: b.get("prop:background") ?? null })));
+  const dropped = (payload, id) => warningTexts(payload).some(w => /^native_state_dropped: /.test(w) && w.includes(id));
+  const writes = { legacy: (id, md) => REPLACERS.legacy(r, id, md), replace_content: (id, md) => REPLACERS.replace_content(r, id, md), update_content: (id, md) => updateWhole(r, id, md) };
+  await eachCase(r, Object.keys(writes), async writer => {
+    const p = await discussed(`Ambiguous reorder ${writer}`);
+    const out = r.ok(await writes[writer](p.id, reordered), `${writer} reorder`), held = await holders(p);
+    r.output(`${writer}_reorder`, { lossy: out.lossy, warnings: out.warnings, holders: held });
+    r.assert(out.lossy !== true && !warningTexts(out).length, `the reorder was lossy ${out.lossy} with warnings ${JSON.stringify(out.warnings)}`);
+    r.assert(same(held, [{ heading: "Section 1", text: REPEATED, discussion: true, background: "red" }]), `after the reorder the discussion and background sit on ${JSON.stringify(held)}, expected Section 1's repeated text`);
+  });
+
+  const p = await discussed("Ambiguous delete");
+  const before = await bodyState(p.id);
+  const unchanged = async label => r.assert(same(await bodyState(p.id), before), `${label} changed the page`);
+  const refused = r.error(await REPLACERS.replace_content(r, p.id, deleted), "validation_error", "replace_content delete Section 1");
+  r.output("replace_content_delete", refused);
+  r.assert(refused.message.includes(p.blockId) && /ambiguous/.test(refused.message), `the refusal does not name block ${p.blockId} and its ambiguous place: ${refused.message}`);
+  await unchanged("the refused replace_content");
+  const edit = await updateWhole(r, p.id, deleted);
+  r.output("update_content_delete", { isError: edit.isError, payload: edit.payload });
+  r.assert(edit.isError, `update_content deleted Section 1: ${JSON.stringify(edit.payload).slice(0, 300)}`);
+  await unchanged("the refused update_content");
+  const strict = await REPLACERS.legacy(r, p.id, deleted);
+  r.output("legacy_strict_delete", { isError: strict.isError, payload: strict.payload });
+  r.assert(strict.isError && JSON.stringify(strict.payload).includes(p.blockId), `legacy strict did not refuse naming block ${p.blockId}: ${JSON.stringify(strict.payload).slice(0, 300)}`);
+  await unchanged("the refused legacy strict replace");
+  const lossy = r.ok(await REPLACERS.legacy(r, p.id, deleted, false), "legacy delete"), afterLossy = await holders(p);
+  r.output("legacy_delete", { lossy: lossy.lossy, warnings: lossy.warnings, holders: afterLossy });
+  r.assert(lossy.lossy === true && dropped(lossy, p.blockId), `legacy delete: lossy ${lossy.lossy}, warnings ${JSON.stringify(lossy.warnings)}, expected lossy true and native_state_dropped naming ${p.blockId}`);
+  r.assert(!afterLossy.length, `the legacy delete moved the state onto ${JSON.stringify(afterLossy)}`);
+
+  const q = await discussed("Ambiguous confirmed delete");
+  const confirmed = r.ok(await replaceConfirmed(r, q.id, deleted), "confirmed replace_content delete"), left = await holders(q);
+  r.output("confirmed_delete", { warnings: confirmed.warnings, holders: left });
+  r.assert(dropped(confirmed, q.blockId), `the confirmed delete gave no native_state_dropped warning naming ${q.blockId}: ${JSON.stringify(confirmed.warnings)}`);
+  r.assert(!left.length, `the confirmed delete moved the state onto ${JSON.stringify(left)}`);
+});
+
+await run.check("W75-repeated-neighbours-section-insert", "two sections whose repeated text follows neighbours that repeat at depth 2 or 3, every block with its own comment and a red background: inserting a section at the start, middle or end (legacy strict, replace_content) keeps every state on its own block with no warning", async r => {
+  r.need(f.root, "root page");
+  const cases = [2, 3].flatMap(depth => [0, 1, 2].flatMap(at => Object.keys(REPLACERS).map(writer => ({ depth, at, writer }))));
+  await eachCase(r, cases, async ({ depth, at, writer }) => {
+    const filler = ["Context", "Subcontext", "Detail"].slice(0, depth), order = [0, 1];
+    order.splice(at, 0, 9);
+    const pg = await newPage(r, `Repeated neighbours depth ${depth} insert ${at} ${writer}`, sectionsOf([0, 1], filler));
+    const marked = await markPlaces(pg.id, ["Section 0", "Section 1"]);
+    const out = r.ok(await REPLACERS[writer](r, pg.id, sectionsOf(order, filler)), `${writer} insert Section 9 at ${at}`);
+    const where = await placement(pg.id, marked);
+    r.output(`depth${depth}_at${at}_${writer}`, { lossy: out.lossy, warnings: out.warnings, ...where });
+    r.assert(out.lossy !== true && !warningTexts(out).length, `the insert was lossy ${out.lossy} with warnings ${JSON.stringify(out.warnings)}`);
+    r.assert(same(where.order, order.map(i => `Section ${i}`)), `the sections are ${JSON.stringify(where.order)}`);
+    r.assert(!where.misplaced.length && !where.copied.length && !where.lost.length, `state moved, was copied or was lost: ${JSON.stringify(where)}`);
+  });
+});
+
+await run.check("W76-inserted-paragraph-takes-no-state", "in sections that repeat the annotated text, every block with its own comment and a red background, a paragraph inserted before a section's last copy (legacy without strict, replace_content, replace_content confirmed) never takes a comment or background; every other state stays on its own block or a warning names the block, or the write refuses with the page unchanged", async r => {
+  r.need(f.root, "root page");
+  const fillers = [[REPEATED], ["Context", REPEATED], [REPEATED, REPEATED]];
+  const writes = { legacy: (id, md) => REPLACERS.legacy(r, id, md, false), replace_content: (id, md) => REPLACERS.replace_content(r, id, md), confirmed: (id, md) => replaceConfirmed(r, id, md) };
+  const cases = fillers.flatMap((_, filler) => [0, 1].flatMap(inside => Object.keys(writes).map(writer => ({ filler, inside, writer }))));
+  await eachCase(r, cases, async ({ filler, inside, writer }) => {
+    const pg = await newPage(r, `Inserted inside ${filler} ${inside} ${writer}`, sectionsOf([0, 1], fillers[filler]));
+    const marked = await markPlaces(pg.id, ["Section 0", "Section 1"]), before = await bodyState(pg.id);
+    const res = await writes[writer](pg.id, sectionsOf([0, 1], fillers[filler], inside));
+    const where = await placement(pg.id, marked), warnings = warningTexts(res.payload);
+    r.output(`filler${filler}_inside${inside}_${writer}`, { isError: res.isError, payload: res.payload, ...where });
+    if (res.isError) {
+      r.assert(same(await bodyState(pg.id), before), "the refused write changed the page");
+      return;
+    }
+    r.assert(where.inserted === 1, `the page holds ${where.inserted} inserted paragraphs`);
+    r.assert(!where.misplaced.length && !where.copied.length, `state moved or was copied: ${JSON.stringify(where.misplaced)} ${JSON.stringify(where.copied)}`);
+    const silent = where.lost.filter(id => !warnings.some(w => w.includes(id)));
+    r.assert(!silent.length, `blocks ${JSON.stringify(silent)} lost their state with no warning naming them: ${JSON.stringify(warnings)}`);
+  });
+});
+
+await run.check("W77-note-background-moves-reported", "A and B in a red note and C and D in a blue note rewritten as C D A B: legacy strict refuses naming the note background with the page unchanged, replace_content without confirmation is a validation_error naming it with the page unchanged, and legacy without strict is lossy:true with a native_state_dropped note background warning; an identical rewrite and a reorder within the red note (legacy strict, replace_content) give no warning and keep every background", async r => {
+  r.need(f.root, "root page");
+  const noteColor = name => `var(--affine-note-background-${name})`;
+  const FOUR = { A: noteColor("red"), B: noteColor("red"), C: noteColor("blue"), D: noteColor("blue") };
+  const twoNotes = async name => {
+    const pg = await newPage(r, name, "A\n\nB\n");
+    // The web app stores a second page-visible note as a page child with its own background.
+    await withStoredDoc(pg.id, (doc, Y) => {
+      const blocks = doc.getMap("blocks"), values = [...blocks.values()], note = new Y.Map(), id = crypto.randomUUID();
+      values.find(b => b.get("sys:flavour") === "affine:note" && b.get("sys:children").toArray().some(c => textOf(blocks.get(c)) === "A"))?.set("prop:background", noteColor("red"));
+      const kids = ["C", "D"].map(text => paragraphBlock(blocks, Y, text));
+      for (const [key, value] of Object.entries({ "sys:id": id, "sys:flavour": "affine:note", "sys:version": 1, "sys:children": Y.Array.from(kids), "prop:xywh": "[0,200,800,100]", "prop:index": "z8", "prop:displayMode": "both", "prop:background": noteColor("blue"), "prop:hidden": false }))
+        note.set(key, value);
+      blocks.set(id, note);
+      values.find(b => b.get("sys:flavour") === "affine:page").get("sys:children").push([id]);
+    });
+    return pg;
+  };
+  // The background of the note each text shows in; the web app leaves a default background unset.
+  const shown = id => withStoredDoc(id, doc => {
+    const blocks = doc.getMap("blocks");
+    return Object.fromEntries([...blocks.values()].filter(b => b.get("sys:flavour") === "affine:note").flatMap(n => {
+      const value = n.get("prop:background");
+      return n.get("sys:children").toArray().map(c => [textOf(blocks.get(c)), value?.toJSON?.() ?? value ?? NOTE_DEFAULT]);
+    }).sort(([a], [b]) => a.localeCompare(b)));
+  });
+  const fetched = async id => (await r.tool("affine_fetch", { id }, SHAPES.fetch_page, "fetch")).markdown;
+  const rewritten = "C\n\nD\n\nA\n\nB\n";
+
+  const pg = await twoNotes("Note backgrounds rewrite");
+  const before = { body: await bodyState(pg.id), shown: await shown(pg.id) }, markdown = await fetched(pg.id);
+  r.assert(same(before.shown, FOUR), `the note backgrounds were not stored: ${JSON.stringify(before.shown)}`);
+  r.assert(markdown.trim() === "A\n\nB\n\nC\n\nD", `fetch is not A B C D:\n${markdown}`);
+  const unchanged = async label => r.assert(same({ body: await bodyState(pg.id), shown: await shown(pg.id) }, before), `${label} changed the page`);
+  const strict = await REPLACERS.legacy(r, pg.id, rewritten);
+  r.output("legacy_strict", { isError: strict.isError, payload: strict.payload });
+  r.assert(strict.isError && /note background/.test(JSON.stringify(strict.payload)), `legacy strict did not refuse naming the note background: ${JSON.stringify(strict.payload).slice(0, 400)}`);
+  await unchanged("the refused legacy strict replace");
+  const refused = r.error(await REPLACERS.replace_content(r, pg.id, rewritten), "validation_error", "replace_content rewrite");
+  r.output("replace_content", refused);
+  r.assert(/note background/.test(refused.message), `the refusal does not name the note background: ${refused.message}`);
+  await unchanged("the refused replace_content");
+  const lossy = r.ok(await REPLACERS.legacy(r, pg.id, rewritten, false), "legacy rewrite");
+  r.output("legacy", { lossy: lossy.lossy, warnings: lossy.warnings, shown: await shown(pg.id) });
+  r.assert(lossy.lossy === true && warningTexts(lossy).some(w => /^native_state_dropped: .*note background/.test(w)), `legacy rewrite: lossy ${lossy.lossy}, warnings ${JSON.stringify(lossy.warnings)}, expected lossy true and a note background warning`);
+
+  await eachCase(r, Object.keys(REPLACERS), async writer => {
+    const q = await twoNotes(`Note backgrounds kept ${writer}`);
+    for (const [label, target] of [["identical", await fetched(q.id)], ["reorder within the red note", "B\n\nA\n\nC\n\nD\n"]]) {
+      const out = r.ok(await REPLACERS[writer](r, q.id, target), `${writer} ${label}`), after = await shown(q.id), md = await fetched(q.id);
+      r.output(`${writer}_${label}`, { lossy: out.lossy, warnings: out.warnings, shown: after, markdown: md });
+      r.assert(out.lossy !== true && !warningTexts(out).length, `${label}: lossy ${out.lossy} with warnings ${JSON.stringify(out.warnings)}`);
+      r.assert(same(after, FOUR), `${label} changed the backgrounds to ${JSON.stringify(after)}`);
+      r.assert(md.trim() === target.trim(), `${label} left:\n${md}`);
+    }
+  });
+});
+
+await run.check("W78-legacy-empty-clear", "legacy replace_doc_with_markdown with empty Markdown (\"\\n\", since the schema refuses \"\") and allowEmpty:true on a body of only one empty paragraph leaves no paragraph and reports removedEmptyParagraphs 1; an identical non-empty strict replace keeps the empty paragraph and every block ID", async r => {
+  r.need(workspaceId, "workspace");
+  const body = id => withStoredDoc(id, doc => noteBlocks(doc).map(b => [b.get("sys:id"), b.get("sys:flavour"), textOf(b)]));
+  // A legacy page whose first note ends with one empty paragraph, which Markdown cannot show.
+  const withEmpty = async (title, content) => {
+    const docId = r.need(r.ok(await r.call("create_doc", { title, ...(content && { content }) }), "create_doc").docId, "create_doc docId");
+    await withStoredDoc(docId, (doc, Y) => {
+      const blocks = doc.getMap("blocks"), pageBlock = [...blocks.values()].find(b => b.get("sys:flavour") === "affine:page");
+      const note = pageBlock.get("sys:children").toArray().map(c => blocks.get(c)).find(b => b?.get("sys:flavour") === "affine:note");
+      const last = note.get("sys:children").toArray().map(c => blocks.get(c)).at(-1);
+      if (!last || last.get("sys:flavour") !== "affine:paragraph" || textOf(last) !== "") note.get("sys:children").push([paragraphBlock(blocks, Y, "")]);
+    });
+    const blocks = await body(docId);
+    r.assert(same(blocks.map(([, flavour, text]) => [flavour, text]), [...(content ? [["affine:paragraph", content]] : []), ["affine:paragraph", ""]]), `the page body is ${JSON.stringify(blocks)}`);
+    return { docId, blocks };
+  };
+  const empty = await withEmpty("Empty paragraphs only");
+  // The tool schema refuses markdown "" (markdown required); a lone newline is the empty Markdown a caller can send.
+  const out = await r.tool("replace_doc_with_markdown", { docId: empty.docId, markdown: "\n", allowEmpty: true }, undefined, "empty replace");
+  const left = await body(empty.docId);
+  r.output("empty_only", { stats: out.stats, warnings: out.warnings, before: empty.blocks, after: left });
+  r.assert(!left.some(([, flavour]) => flavour === "affine:paragraph"), `the empty replace left ${JSON.stringify(left)}`);
+  r.assert(out.stats?.removedEmptyParagraphs === 1, `removedEmptyParagraphs is ${out.stats?.removedEmptyParagraphs}, expected 1`);
+  const kept = await withEmpty("Empty paragraph kept", "Keep");
+  const identical = await r.tool("replace_doc_with_markdown", { docId: kept.docId, markdown: "Keep", strict: true }, undefined, "identical replace");
+  const after = await body(kept.docId);
+  r.output("identical", { stats: identical.stats, warnings: identical.warnings, before: kept.blocks, after });
+  r.assert(same(after, kept.blocks), `the identical replace changed the body from ${JSON.stringify(kept.blocks)} to ${JSON.stringify(after)}`);
+});
+
+await run.check("W79-empty-paragraph-state-stays-empty", "an empty paragraph after each section's Context, red in Section 0 and blue in Section 1 on either or both: replace_content, without and with allow_deleting_content and user_confirmed, edits, reorders, drops or inserts sections and never puts a background on a heading or on text, keeps each on an empty paragraph of its own section or names a removed one in a warning, or refuses with the page unchanged", async r => {
+  r.need(f.root, "root page");
+  const COLORS = ["red", "blue"];
+  const targets = [
+    "## Section 0\n\nContext\n\n## Section 1\n\nContext edited",
+    "## Section 0\n\nContext edited\n\n## Section 1\n\nContext",
+    "## Section 1\n\nContext\n\n## Section 0\n\nContext",
+    "## Section 0\n\nContext",
+    "## Section 1\n\nContext",
+    "## Section 9\n\nContext\n\n## Section 0\n\nContext\n\n## Section 1\n\nContext",
+  ];
+  const writes = { replace_content: REPLACERS.replace_content, confirmed: replaceConfirmed };
+  const cases = targets.flatMap(target => [1, 2, 3].flatMap(mask => Object.keys(writes).map(writer => ({ target, mask, writer }))));
+  await eachCase(r, cases, async ({ target, mask, writer }) => {
+    const pg = await newPage(r, `Empty paragraph state ${mask} ${writer}`, "## Section 0\n\nContext\n\n## Section 1\n\nContext\n");
+    // The web app keeps an empty paragraph as a block, here after each Context with the section's background.
+    const empties = await withStoredDoc(pg.id, (doc, Y) => {
+      const blocks = doc.getMap("blocks"), contexts = [];
+      let section;
+      for (const b of noteBlocks(doc)) {
+        if (b.get("prop:type") === "h2") section = Number(textOf(b).split(" ")[1]);
+        else if (textOf(b) === "Context") contexts.push([section, b.get("sys:id")]);
+      }
+      return contexts.flatMap(([i, contextId]) => {
+        const marked = mask & (1 << i), id = paragraphBlock(blocks, Y, "", marked ? { "prop:background": COLORS[i] } : {});
+        const siblings = [...blocks.values()].find(b => b.get("sys:children")?.toArray().includes(contextId)).get("sys:children");
+        siblings.insert(siblings.toArray().indexOf(contextId) + 1, [id]);
+        return marked ? [{ id, section: i }] : [];
+      });
+    });
+    r.assert(empties.length === (mask === 3 ? 2 : 1), `the empty paragraphs were not stored: ${JSON.stringify(empties)}`);
+    const before = await bodyState(pg.id);
+    const res = await writes[writer](r, pg.id, target), warnings = warningTexts(res.payload);
+    const held = await withStoredDoc(pg.id, doc => {
+      let section = null;
+      return noteBlocks(doc).flatMap(b => {
+        if (b.get("prop:type") === "h2") section = textOf(b).split(" ")[1];
+        return b.has("prop:background") ? [{ id: b.get("sys:id"), section, type: b.get("prop:type"), text: textOf(b), background: b.get("prop:background") }] : [];
+      });
+    });
+    r.output(`mask${mask} ${writer} ${target}`, { isError: res.isError, payload: res.payload, held });
+    if (res.isError) {
+      r.assert(same(await bodyState(pg.id), before), "the refused write changed the page");
+      return;
+    }
+    const wrong = held.filter(h => h.text !== "" || h.type !== "text" || h.background !== COLORS[Number(h.section)]);
+    r.assert(!wrong.length, `backgrounds sit on other blocks or sections: ${JSON.stringify(wrong)}`);
+    const silent = empties.filter(e => !held.some(h => h.background === COLORS[e.section]) && !warnings.some(w => w.includes(e.id)));
+    r.assert(!silent.length, `empty paragraphs ${JSON.stringify(silent)} lost their background with no warning naming them: ${JSON.stringify(warnings)}`);
+  });
+});
+
 // The UI script opens these two databases and compares the DOM with this expected state.
 if (f.source && f.legacy) {
   const optionTags = Object.fromEntries(optionProps.map(p => [p.name, p.options.map(o => ({ name: o.name, notion: o.color, tag: AFFINE_TAG[o.color] }))]));
