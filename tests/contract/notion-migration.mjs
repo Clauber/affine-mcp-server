@@ -913,6 +913,85 @@ await run.check("W53-update-view-keeps-title-stand-in", "affine_update_view with
   r.assert(fetched.properties.find(p => p.property_id === schema.Stage.id)?.visible === false, "Stage is not hidden");
 });
 
+// ---------- round 5: the native-state guard reports whatever a rewrite drops ----------
+
+await run.check("W55-promotion-keeps-own-reference", "title promotion keeps an existing reference's alias, params, underline, background and comment beside plain text equal to the title, with no warning; a reference to another page warns native_state_dropped naming the reference attribute", async r => {
+  r.need(workspaceId, "workspace");
+  const db = await legacyDatabase(r, "Legacy referenced rows", [{ name: "Name", type: "title" }]);
+  const own = await legacyRow(r, db, { Name: "Sales analytics" }, "Sales analytics");
+  const other = await legacyRow(r, db, { Name: "Other row" }, "Other row");
+  // The web app stores an alias as the reference's title and the link mode in its params.
+  const OWN = { underline: true, background: "var(--affine-text-highlight-yellow)", "comment-w55": true, reference: { type: "LinkedPage", pageId: own.docId, title: "Alias", params: { mode: "edgeless" } } };
+  await withStoredDoc(db.docId, (doc, Y) => {
+    const blocks = doc.getMap("blocks");
+    const write = (rowId, deltas) => {
+      const value = new Y.Text();
+      blocks.get(rowId).set("prop:text", value);
+      value.applyDelta(deltas);
+    };
+    write(own.rowBlockId, [{ insert: "Sales analytics" }, { insert: " ", attributes: OWN }]);
+    // The row keeps its own page, recorded as the contract records it, while its text links another page.
+    blocks.get(other.rowBlockId).set("prop:contractDocId", other.docId);
+    write(other.rowBlockId, [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: own.docId } } }]);
+  });
+  const res = await r.call("affine_update_data_source", promoteName(db.id));
+  r.output("result", res.payload);
+  const out = r.ok(res, "promote Name");
+  const rows = Object.fromEntries((await nativeRows(r, db.id)).map(x => [x.rowBlockId, x]));
+  const kept = rows[own.rowBlockId]?.titleDeltas, moved = rows[other.rowBlockId]?.titleDeltas;
+  r.output("row_text", { own: kept, other: moved });
+  const warnings = out.warnings ?? [];
+  r.assert(kept?.length === 1 && same(linkedPageIds(kept), [own.docId]), `the own row text is not one reference to ${own.docId}: ${JSON.stringify(kept)}`);
+  const carried = Object.fromEntries(Object.keys(OWN).map(key => [key, kept[0].attributes?.[key]]));
+  r.assert(same(carried, OWN) && Object.keys(kept[0].attributes).length === Object.keys(OWN).length, `the reference carries ${JSON.stringify(kept[0].attributes)}, expected ${JSON.stringify(OWN)}`);
+  r.assert(same(linkedPageIds(moved), [other.docId]), `the other row text is not its reference to ${other.docId}: ${JSON.stringify(moved)}`);
+  r.assert(same(warnings.map(w => w.code), ["native_state_dropped"]), `warnings are ${JSON.stringify(warnings)}, expected one native_state_dropped for row ${other.rowBlockId}`);
+  r.assert(warnings[0].message.includes(other.rowBlockId) && warnings[0].message.includes("text attribute reference"), `the warning does not name row ${other.rowBlockId} and its reference attribute: ${warnings[0].message}`);
+});
+
+await run.check("W56-column-removal-keeps-note-background", "removing a column group keeps a continuation note with a red or light and dark background and warns native_state_preserved naming prop:background; a background equal to the previous note's merges with no warning", async r => {
+  r.need(f.root, "root page");
+  for (const [name, background] of [["red", "var(--affine-note-background-red)"], ["light and dark", { light: "#ffe5e5", dark: "#4d1f1f" }], ["previous", undefined]]) {
+    const [pg] = (await r.tool("affine_create_pages", { parent: { page_id: f.root.id }, pages: [page(`Note background ${name}`, "Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n\nAfter\n")] }, SHAPES.create_pages)).pages;
+    // The web app stores a note's background on the note block; "previous" copies the note before it.
+    const noteId = await withStoredDoc(pg.id, doc => {
+      const blocks = doc.getMap("blocks"),
+        values = [...blocks.values()],
+        note = values.find(b => b.get(CONTINUATION));
+      if (!note) return null;
+      const previous = values.find(b => b.get("sys:flavour") === "affine:note" && b.get("sys:children").toArray().some(id => blocks.get(id)?.get("prop:text")?.toString() === "Before"));
+      if (!previous) return null;
+      const value = background ?? previous.get("prop:background");
+      if (value === undefined) note.delete("prop:background");
+      else note.set("prop:background", value?.toJSON?.() ?? value);
+      return note.get("sys:id");
+    });
+    r.need(noteId, `continuation note after the column group (${name})`);
+    const fetched = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch before removal")).markdown;
+    const group = r.need(fetched.match(/<columns>[\s\S]*<\/columns>/)?.[0], `column group in:\n${fetched}`);
+    const res = await r.call("affine_update_page", { page_id: pg.id, command: "update_content", content_updates: [{ old_str: `${group}\n\n`, new_str: "" }] });
+    r.output(`${name}_result`, res.payload);
+    const out = r.ok(res, `remove the column group (${name})`);
+    const stored = await withStoredDoc(pg.id, doc => {
+      const blocks = doc.getMap("blocks"), note = blocks.get(noteId), value = note?.get("prop:background");
+      return note ? { background: value?.toJSON?.() ?? value ?? null, text: note.get("sys:children").toArray().map(id => blocks.get(id)?.get("prop:text")?.toString()) } : null;
+    });
+    const markdown = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch after removal")).markdown;
+    const nativeWarnings = (out.warnings ?? []).filter(w => /^native_state/.test(w.code));
+    r.output(`${name}_stored_note`, stored);
+    r.output(`${name}_markdown`, markdown);
+    r.assert(!markdown.includes("<columns>") && /Before[\s\S]*After/.test(markdown), `fetch after removal is not Before then After (${name}):\n${markdown}`);
+    if (background === undefined) {
+      r.assert(stored === null, `note ${noteId} with the previous note's background was kept: ${JSON.stringify(stored)}`);
+      r.assert(!nativeWarnings.length, `merging an equal background warned: ${JSON.stringify(nativeWarnings)}`);
+      continue;
+    }
+    r.assert(stored, `note ${noteId} with a ${name} background was merged and its background dropped`);
+    r.assert(same(stored.background, background) && same(stored.text, ["After"]), `note ${noteId} holds ${JSON.stringify(stored)}, expected the ${name} background and After`);
+    r.assert(nativeWarnings.some(w => w.code === "native_state_preserved" && w.message.includes(noteId) && w.message.includes("prop:background")), `no native_state_preserved warning names note ${noteId} and prop:background: ${JSON.stringify(out.warnings)}`);
+  }
+});
+
 // The UI script opens these two databases and compares the DOM with this expected state.
 if (f.source && f.legacy) {
   const optionTags = Object.fromEntries(optionProps.map(p => [p.name, p.options.map(o => ({ name: o.name, notion: o.color, tag: AFFINE_TAG[o.color] }))]));

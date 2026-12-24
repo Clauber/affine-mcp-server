@@ -722,4 +722,87 @@ await run.check("W50-legacy-strict-formatted-and-double-links", "legacy append_m
   }
 });
 
+// ---------- round 5: the content guard keeps every Markdown write or reports it ----------
+
+// Runs every case and reports each failing one, so one failing case does not hide the others.
+async function eachCase(r, cases, check) {
+  const failed = [];
+  for (const c of cases)
+    try { await check(c); } catch (error) { failed.push(`${JSON.stringify(c)}: ${error.message}`); }
+  r.assert(!failed.length, failed.join("\n"));
+}
+
+// A strict legacy append that must be refused: the refusal names the change and the page stays as it was.
+async function strictRefused(r, name, markdown) {
+  const pg = await newPage(r, name, "Start.\n");
+  const before = { blocks: await childrenOf(r, pg.id), markdown: await exported(r, pg.id) };
+  const refused = await r.call("append_markdown", { docId: pg.id, markdown, strict: true });
+  const after = { blocks: await childrenOf(r, pg.id), markdown: await exported(r, pg.id) };
+  r.output(markdown, { isError: refused.isError, payload: refused.payload, after: after.markdown });
+  r.assert(refused.isError, `strict append succeeded: ${JSON.stringify(refused.payload).slice(0, 300)}`);
+  r.assert(/would change content/.test(JSON.stringify(refused.payload)), `the refusal does not carry the content guard warning: ${JSON.stringify(refused.payload).slice(0, 300)}`);
+  r.assert(JSON.stringify(after) === JSON.stringify(before), `the refused write changed the page:\n${after.markdown}`);
+}
+
+await run.check("W54-legacy-strict-multiline-link", "legacy append_markdown strict keeps a link label with a line break, soft, two-space or backslash, as one paragraph \"Alpha\\nBeta\" linked throughout, lossy false", async r => {
+  await eachCase(r, ["[Alpha\nBeta](https://example.com/a)", "[Alpha  \nBeta](https://example.com/a)", "[Alpha\\\nBeta](https://example.com/a)"], async markdown => {
+    const { out, item, md } = await strictAppend(r, "Multiline Link", markdown);
+    r.output(markdown, { lossy: out.lossy, warnings: out.warnings, block: { type: item.type, content: item.content }, markdown: md });
+    r.assert(out.lossy === false, `lossy: ${JSON.stringify(out.warnings)}`);
+    r.assert(item.type === "paragraph" && item.content?.text === "Alpha\nBeta", `stored ${item.type} ${JSON.stringify(item.content?.text)}, expected paragraph "Alpha\\nBeta"`);
+    r.assert(md.includes("[Alpha&#10;Beta](https://example.com/a)"), `export does not link all of Alpha, the break and Beta:\n${md}`);
+  });
+});
+
+await run.check("W57-legacy-create-formatted-h1", "legacy create_doc_from_markdown strict with no title gives a linked, bold or code H1 a plain title and keeps the H1 in the body, lossy false; a plain H1 becomes the title and leaves the body", async r => {
+  r.need(workspaceId, "workspace");
+  await eachCase(r, [["# [Title link](https://example.com/a)", "Title link"], ["# **Bold**", "Bold"], ["# `code`", "code"], ["# Title", "Title"]], async ([heading, title]) => {
+    const out = await r.tool("create_doc_from_markdown", { workspaceId, markdown: `${heading}\n\nBody text.`, strict: true }, undefined, `create ${heading}`);
+    const blocks = await childrenOf(r, r.need(out.docId, "created doc"));
+    const md = await exported(r, out.docId);
+    const headings = blocks.filter(b => b.content?.type === "h1");
+    r.output(heading, { title: out.title, lossy: out.lossy, warnings: out.warnings, blocks: blocks.map(b => ({ type: b.type, content: b.content })), markdown: md });
+    r.assert(out.title === title, `title is ${JSON.stringify(out.title)}, expected ${JSON.stringify(title)}`);
+    r.assert(out.lossy === false, `lossy: ${JSON.stringify(out.warnings)}`);
+    if (heading === "# Title") r.assert(!headings.length, `the plain H1 stayed in the body: ${JSON.stringify(headings.map(b => b.content))}`);
+    else {
+      r.assert(headings.length === 1 && headings[0].content?.text === title, `the body has H1s ${JSON.stringify(headings.map(b => b.content?.text))}, expected one ${title}`);
+      r.assert(md.includes(heading), `export lost the H1's formatting:\n${md}`);
+    }
+  });
+});
+
+await run.check("W58-legacy-strict-guard-refusals", "legacy append_markdown strict refuses a link title, an empty link label, an aligned table and a TIP alert with the content guard warning, and writes nothing", async r => {
+  await eachCase(r, ['[a](https://example.com/a "t")', "[](https://example.com/a)", "| a | b |\n|:--|--:|\n| 1 | 2 |", "> [!TIP]\n> Keep it short."], markdown => strictRefused(r, "Strict Guard", markdown));
+});
+
+await run.check("W59-legacy-hard-break-stored-plain", "legacy append_markdown stores \"Before  \\nAfter\" as \"Before\\nAfter\"", async r => {
+  const { out, item, md } = await strictAppend(r, "Hard Break", "Before  \nAfter");
+  r.output("block", { lossy: out.lossy, warnings: out.warnings, block: { type: item.type, content: item.content }, markdown: md });
+  r.assert(item.content?.text === "Before\nAfter", `stored ${JSON.stringify(item.content?.text)}, expected "Before\\nAfter"`);
+});
+
+await run.check("W60-summary-guard-refusals", "update_content refuses a toggle summary with a link title or an empty link label and leaves the page unchanged", async r => {
+  await eachCase(r, ['[a](https://example.com/a "t")', "[](https://example.com/a)"], async summary => {
+    const pg = await newPage(r, "Summary Guard", "Start.\n");
+    const before = await markdownOf(r, pg.id);
+    const res = await r.call("affine_update_page", { page_id: pg.id, command: "update_content", content_updates: [{ old_str: "Start.", new_str: `Start.\n\n<details><summary>${summary}</summary>\n\nBody\n\n</details>` }] });
+    const after = await markdownOf(r, pg.id);
+    r.output(summary, { isError: res.isError, payload: res.payload, after });
+    r.assert(res.isError, `the summary was written:\n${after}`);
+    r.assert(/would change content/.test(JSON.stringify(res.payload)), `the refusal does not carry the content guard warning: ${JSON.stringify(res.payload).slice(0, 300)}`);
+    r.assert(after === before, `the refused edit changed the page:\n${after}`);
+  });
+});
+
+await run.check("W61-legacy-bold-page-reference", "legacy append_markdown strict stores **[T](LinkedPage:id)** and [**T**](LinkedPage:id) as a bold page reference that exports as **[id](LinkedPage:id)**", async r => {
+  const id = r.need(f.createProbe?.id, "mention target page");
+  await eachCase(r, [`**[T](LinkedPage:${id})**`, `[**T**](LinkedPage:${id})`], async markdown => {
+    const { out, item, md } = await strictAppend(r, "Bold Reference", markdown);
+    r.output(markdown, { lossy: out.lossy, warnings: out.warnings, block: { type: item.type, content: item.content }, markdown: md });
+    r.assert(out.lossy === false, `lossy: ${JSON.stringify(out.warnings)}`);
+    r.assert(md.includes(`**[${id}](LinkedPage:${id})**`), `export is not the bold reference **[${id}](LinkedPage:${id})**:\n${md}`);
+  });
+});
+
 process.exit(await run.finish({ workspaceId }));

@@ -19,6 +19,12 @@ An agent edits page Markdown with exact search-and-replace, inserts content afte
 - `W48` makes the old `append_markdown` with `strict: true` refuse a horizontal rule inside a quote, alone and inside a list item, with a warning naming horizontal rules in blockquotes, and write nothing.
 - `W49` keeps a list item's later paragraph and a horizontal rule inside an item as native children with `lossy: false`.
 - `W50` keeps a bold link label and two links on one line as links with `lossy: false`.
+- `W54` keeps a link label with a soft, two-space or backslash line break as one paragraph `Alpha\nBeta` linked throughout, `lossy: false`.
+- `W57` makes the old `create_doc_from_markdown` with `strict: true` and no title give a linked, bold or code H1 a plain title and keep the H1 in the body, `lossy: false`; a plain H1 still becomes the title and leaves the body.
+- `W58` makes the old `append_markdown` with `strict: true` refuse a link title, an empty link label, an aligned table and a `[!TIP]` alert with the content guard warning, and write nothing.
+- `W59` stores `Before  \nAfter` as `Before\nAfter`.
+- `W60` makes `update_content` refuse a toggle summary with a link title or an empty link label and leave the page unchanged.
+- `W61` stores `**[T](LinkedPage:id)**` and `[**T**](LinkedPage:id)` as a bold page reference that exports as `**[id](LinkedPage:id)**`.
 - Audit units cover table row backgrounds, column widths and cell annotations following content, UI numbered-list swaps, copied child-link marker removal, current UI aliases, and mentions inside collapsed toggles.
 
 ## How to get to it (user POV)
