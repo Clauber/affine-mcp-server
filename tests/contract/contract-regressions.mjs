@@ -637,4 +637,39 @@ await run.check("W41-numbered-start-ordinal", "a numbered list starting at 5 kee
   r.assert((await starts()) === "5", `after editing the first item the list starts at ${await starts()}`);
 });
 
+// ---------- regressions from the 55115cc branch audit: legacy Markdown never flattens silently ----------
+
+const exported = async (r, docId) => (await r.tool("export_doc_markdown", { docId }, undefined, "legacy export")).markdown;
+
+await run.check("W46-legacy-markdown-strict-and-list-heading", "legacy append_markdown strict refuses an image in a list item and writes nothing; a heading in a list item becomes its native child", async r => {
+  const pg = await newPage(r, "Legacy Markdown", "Start.\n");
+  const before = { blocks: await childrenOf(r, pg.id), markdown: await exported(r, pg.id) };
+  const refused = await r.call("append_markdown", { docId: pg.id, markdown: "- ![x](https://example.com/x.png)", strict: true });
+  r.output("strict_image", { isError: refused.isError, payload: refused.payload });
+  r.assert(refused.isError, `strict append of an image in a list item succeeded: ${JSON.stringify(refused.payload).slice(0, 300)}`);
+  const afterRefusal = { blocks: await childrenOf(r, pg.id), markdown: await exported(r, pg.id) };
+  r.assert(JSON.stringify(afterRefusal) === JSON.stringify(before), `the refused write changed the page:\n${afterRefusal.markdown}`);
+
+  const out = await r.tool("append_markdown", { docId: pg.id, markdown: "- P\n\n  ## H", strict: true }, undefined, "strict append of a heading in a list item");
+  const item = r.need((await childrenOf(r, pg.id)).at(-1), "list item P");
+  const kids = item.has_children ? await childrenOf(r, item.id) : [];
+  const md = await exported(r, pg.id);
+  r.output("heading_child", { lossy: out.lossy, item: { id: item.id, type: item.type }, children: kids.map(b => ({ type: b.type, content: b.content })), markdown: md });
+  r.assert(out.lossy === false, `the heading append was lossy: ${JSON.stringify(out.warnings)}`);
+  // AFFiNE stores a heading as a paragraph block of type h2.
+  r.assert(kids.length === 1 && kids[0].content?.type === "h2" && kids[0].content?.text === "H", `list item P has children ${JSON.stringify(kids.map(b => b.content))}, expected one h2 H`);
+  r.assert(/- P\n\n {2}## H/.test(md), `the heading is not nested under P:\n${md}`);
+});
+
+await run.check("W47-legacy-append-after-columns", "legacy append_markdown to a page that ends in a column group lands after the group, in fetch and in page order", async r => {
+  const pg = await newPage(r, "Columns At The End", "Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n");
+  await r.tool("append_markdown", { docId: pg.id, markdown: "Tail" }, undefined, "legacy append");
+  const md = await markdownOf(r, pg.id);
+  const order = await exported(r, pg.id);
+  r.output("fetched", md);
+  r.output("exported", order);
+  r.assert(/<\/columns>\n\nTail$/.test(md.trim()), `Tail is not right after the column group in fetch:\n${md}`);
+  r.assert(order.indexOf("Right") >= 0 && order.indexOf("Right") < order.indexOf("Tail"), `Tail sits before the columns in page order:\n${order}`);
+});
+
 process.exit(await run.finish({ workspaceId }));

@@ -14,7 +14,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SHAPES, collectAll, config, createRun, freshWorkspaceServer, readValue, startServer, writeProperties, writeValue } from "./harness.mjs";
+import { FILE_REF, SHAPES, collectAll, config, createRun, freshWorkspaceServer, postMultipart, readValue, startServer, writeProperties, writeValue } from "./harness.mjs";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/notion-vibegate-features.json", import.meta.url), "utf8"));
 const run = createRun("notion-migration");
@@ -692,6 +692,129 @@ await run.check("P03-update-page-same", "AC5/spec 6: update_page replace_content
   r.assert(levels.every(n => n !== null) && levels[0] < levels[1] && levels[1] < levels[2], `list indents are ${JSON.stringify(levels)}`);
   r.assert((out.warnings ?? []).filter(w => w.code === "unsupported_markdown" && w.message.includes("HTML block")).length === 1, `warnings: ${JSON.stringify(out.warnings)}`);
   r.assert(markdown.includes(`\`\`\`html\n${HTML_LINE}\n\`\`\``), "the HTML block is not kept as an html code block");
+});
+
+// ---------- round 3: edits keep native state the contract cannot express ----------
+
+await run.check("W42-add-keeps-title-stand-in", "an additive update_data_source on the pilot shape keeps the web app's title stand-in view entry with its width and visibility", async r => {
+  r.need(workspaceId, "workspace");
+  const db = await legacyDatabase(r, "Legacy add property", [{ name: "Name", type: "title" }, { name: "Stage", type: "select", options: [{ name: "Idea" }] }]);
+  await legacyRow(r, db, { Name: "Sales analytics", Stage: "Idea" }, ZERO_WIDTH);
+  await asTheWebAppLeftIt(db);
+  const standIn = view => view.columns.find(c => c.id === PILOT_STAND_IN.id);
+  const before = await nativeColumns(r, db.id);
+  r.assert(before.views.every(v => standIn(v)?.width === PILOT_STAND_IN.width), `the pilot shape has no title stand-in: ${JSON.stringify(before.views.map(v => v.columns))}`);
+  await r.tool("affine_update_data_source", { data_source_id: db.id, add_properties: { Notes: { type: "rich_text" } } }, SHAPES.update_data_source, "add Notes");
+  const after = await nativeColumns(r, db.id);
+  const notesId = r.need(after.columns.find(c => c.name === "Notes")?.id, "new Notes column");
+  r.output("views", { before: before.views.map(v => v.columns), after: after.views.map(v => v.columns) });
+  r.assert(after.titleColumnId === null, `an additive call set the title column to ${after.titleColumnId}`);
+  for (const v of after.views) {
+    const was = before.views.find(x => x.id === v.id);
+    r.assert(same(standIn(v), standIn(was)), `view "${v.name}" title stand-in is ${JSON.stringify(standIn(v))}, was ${JSON.stringify(standIn(was))}`);
+    r.assert(same(v.columns.filter(c => c.id !== notesId), was.columns), `view "${v.name}" changed its existing entries: ${JSON.stringify(v.columns)}`);
+    r.assert(v.columns.some(c => c.id === notesId), `view "${v.name}" has no entry for the new Notes column`);
+  }
+});
+
+// The smallest MP4 a sniffer recognizes: one ftyp box (isom) and an empty mdat box.
+const MP4 = Buffer.from("000000186674797069736f6d0000020069736f6d6d70343100000008" + "6d646174", "hex");
+const CAPTION = "Caption with a comment";
+
+await run.check("W43-caption-keeps-native-paragraph", "repair_media move_captions keeps a next paragraph that has a comment and center alignment, and warns native_state_preserved", async r => {
+  r.need(f.root, "root page");
+  const upload = await r.tool("affine_create_file_upload", { filename: "clip.mp4", content_type: "video/mp4" }, SHAPES.create_file_upload);
+  const posted = await postMultipart(upload, MP4, "clip.mp4", "video/mp4");
+  r.assert(posted.status >= 200 && posted.status < 300, `multipart POST returned ${posted.status}`);
+  const ref = r.need(upload.suggested_markdown.match(FILE_REF)?.[0], `file:// ref in ${upload.suggested_markdown}`);
+  const [pg] = (await r.tool("affine_create_pages", { parent: { page_id: f.root.id }, pages: [page("Video caption", `<file src="${ref}">clip.mp4</file>\n\n${CAPTION}\n`)] }, SHAPES.create_pages)).pages;
+  // The web app stores a comment thread and an alignment on the block itself.
+  const paragraphOf = blocks => [...blocks.values()].find(b => b.get("prop:text")?.toString?.() === CAPTION);
+  const paragraphId = await withStoredDoc(pg.id, (doc, Y) => {
+    const paragraph = paragraphOf(doc.getMap("blocks"));
+    const comments = new Y.Map();
+    paragraph.set("prop:comments", comments);
+    comments.set("comment-w43", true);
+    paragraph.set("prop:textAlign", "center");
+    return paragraph.get("sys:id");
+  });
+  const res = await r.call("affine_update_page", { page_id: pg.id, command: "repair_media", move_captions: true });
+  r.output("result", res.payload);
+  const out = r.ok(res, "repair_media");
+  const stored = await withStoredDoc(pg.id, doc => {
+    const blocks = doc.getMap("blocks"), paragraph = blocks.get(paragraphId);
+    const note = [...blocks.values()].find(b => b.get("sys:children")?.toArray().includes(paragraphId));
+    const order = note?.get("sys:children").toArray().map(id => blocks.get(id)?.get("sys:flavour"));
+    return { text: paragraph?.get("prop:text")?.toString(), comments: paragraph?.get("prop:comments")?.toJSON(), textAlign: paragraph?.get("prop:textAlign"), order };
+  });
+  const markdown = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page)).markdown;
+  r.output("stored_paragraph", stored);
+  r.output("markdown", markdown);
+  const codes = (out.warnings ?? []).map(w => w.code);
+  r.assert(out.repaired?.length === 1 && out.repaired[0].embed === true && out.repaired[0].caption === "", `repaired is ${JSON.stringify(out.repaired)}, expected one inline video with no caption`);
+  r.assert(same(codes, ["native_state_preserved"]), `warnings are ${JSON.stringify(out.warnings)}, expected one native_state_preserved`);
+  r.assert(out.warnings[0].message.includes(paragraphId), "the warning does not name the kept paragraph");
+  r.assert(stored.text === CAPTION, `the paragraph after the video was ${stored.text === undefined ? "deleted" : `changed to ${JSON.stringify(stored.text)}`}`);
+  r.assert(same(stored.comments, { "comment-w43": true }) && stored.textAlign === "center", `the paragraph lost its comment or alignment: ${JSON.stringify(stored)}`);
+  r.assert(same(stored.order, ["affine:attachment", "affine:paragraph"]), `the note holds ${JSON.stringify(stored.order)}`);
+  r.assert(!markdown.includes("caption=") && markdown.includes(CAPTION), `fetched Markdown moved the paragraph into the caption:\n${markdown}`);
+});
+
+await run.check("W44-board-keeps-hidden-groups", "update_view on a board keeps its stored hidden group when group_by names the same property, and resets it when grouping moves to another property", async r => {
+  r.need(f.scratchHost, "scratch host page");
+  const db = await r.tool("affine_create_database", {
+    parent: { page_id: f.scratchHost.id }, title: "Board groups", is_inline: true,
+    properties: { Name: { type: "title" }, Stage: { type: "select", options: [{ name: "Open" }, { name: "Done" }] }, Area: { type: "select", options: [{ name: "Door" }] } },
+  }, SHAPES.create_database);
+  const board = await r.tool("affine_create_view", { database_id: db.database_id, data_source_id: db.data_source_id, name: "Board", type: "board", group_by: "Stage" }, SHAPES.create_view);
+  const schema = await schemaOf(r, db.data_source_id);
+  const open = r.need(schema.Stage.options.find(o => o.name === "Open")?.id, "Open option id");
+  const viewId = r.need((await nativeColumns(r, db.data_source_id)).views.find(v => v.name === "Board")?.id, "native board view id");
+  const { docId, databaseBlockId } = legacyRef(db.data_source_id);
+  // Reads the board's stored groupProperties; `edit` first changes the view as the web app does.
+  const groups = edit => withStoredDoc(docId, (doc, Y) => {
+    const view = doc.getMap("blocks").get(databaseBlockId).get("prop:views").toArray().find(v => v.get("id") === viewId);
+    edit?.(view, Y);
+    return view.get("groupProperties")?.toJSON() ?? null;
+  });
+  const hidden = await groups((view, Y) => {
+    const entry = new Y.Map();
+    entry.set("key", open);
+    entry.set("hide", true);
+    entry.set("manuallyCardSort", new Y.Array());
+    view.set("groupProperties", Y.Array.from([entry]));
+  });
+  r.output("hidden_group", hidden);
+  r.assert(same(hidden, [{ key: open, hide: true, manuallyCardSort: [] }]), `the hidden group was not stored: ${JSON.stringify(hidden)}`);
+  await r.tool("affine_update_view", { view_id: board.view_id, group_by: { property: "Stage", sort: "descending" } }, SHAPES.update_view, "regroup on Stage");
+  const same_property = await groups();
+  await r.tool("affine_update_view", { view_id: board.view_id, group_by: "Area" }, SHAPES.update_view, "regroup on Area");
+  const other_property = await groups();
+  const fetched = await r.tool("affine_fetch_view", { view_id: board.view_id }, SHAPES.view);
+  r.output("group_properties", { same_property, other_property, group_by: fetched.group_by });
+  r.assert(same(same_property, hidden), `group_by on the same property dropped the hidden group: ${JSON.stringify(same_property)}`);
+  r.assert(same(other_property, []), `group_by on another property kept Stage's groups: ${JSON.stringify(other_property)}`);
+  r.assert(fetched.group_by?.property === schema.Area.id, `the board groups by ${JSON.stringify(fetched.group_by)}, expected Area ${schema.Area.id}`);
+});
+
+await run.check("W45-legacy-empty-title-refused", "legacy update_database_row with cells.title \"\" on a linked row is an error and writes nothing: row text and doc title read back unchanged", async r => {
+  r.need(workspaceId, "workspace");
+  const db = await legacyDatabase(r, "Legacy empty title", [{ name: "Name", type: "title" }]);
+  const row = await legacyRow(r, db, { Name: "Sales analytics" }, "Sales analytics");
+  const read = async () => ({
+    row: (await nativeRows(r, db.id)).find(x => x.rowBlockId === row.rowBlockId),
+    doc_title: (await r.tool("affine_fetch", { id: row.docId }, SHAPES.fetch_page, "fetch row doc")).title,
+    clocks: [await storedClock(db.docId), await storedClock(row.docId)],
+  });
+  const before = await read();
+  const res = await r.call("update_database_row", { docId: db.docId, databaseBlockId: db.databaseBlockId, rowBlockId: row.rowBlockId, cells: { title: "" } });
+  const after = await read();
+  r.output("update_database_row", { isError: res.isError, payload: res.payload });
+  r.output("read_back", { before: { ...before, clocks: undefined }, after: { ...after, clocks: undefined } });
+  r.assert(res.isError, `an empty title on a linked row succeeded: ${JSON.stringify(res.payload).slice(0, 300)}`);
+  r.assert(same(after.row?.titleDeltas, before.row?.titleDeltas), `row text changed from ${JSON.stringify(before.row?.titleDeltas)} to ${JSON.stringify(after.row?.titleDeltas)}`);
+  r.assert(after.doc_title === before.doc_title, `doc title changed from ${JSON.stringify(before.doc_title)} to ${JSON.stringify(after.doc_title)}`);
+  r.assert(same(after.clocks, before.clocks), "the refused call wrote to the database doc or the row doc");
 });
 
 // The UI script opens these two databases and compares the DOM with this expected state.

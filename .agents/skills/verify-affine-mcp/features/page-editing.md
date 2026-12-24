@@ -14,6 +14,8 @@ An agent edits page Markdown with exact search-and-replace, inserts content afte
 - `W35` fetches bracketed page titles as structured `<mention-page>` tags.
 - `W36` permits removing the generated link of a trashed child.
 - `W37` permits deleting an uncaptioned image while adding a divider. Native state dropped by intended deletion must warn.
+- `W46` makes the old `append_markdown` with `strict: true` refuse an image inside a list item without writing, and keeps a heading inside a list item as the item's native child.
+- `W47` lands an old `append_markdown` after a column group that ends the page, in fetch and in page order.
 - Audit units cover table row backgrounds, column widths and cell annotations following content, UI numbered-list swaps, copied child-link marker removal, current UI aliases, and mentions inside collapsed toggles.
 
 ## How to get to it (user POV)
