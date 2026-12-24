@@ -209,15 +209,16 @@ function testDisplayMathInsideContainersBecomesInlineMath() {
 }
 
 function testListTextAfterDisplayMathIsPreserved() {
+  // The item's first paragraph is its text; a later paragraph is a native paragraph child.
   const cases = [
-    { markdown: '- Before\n  $$x$$\n  After', text: 'Before\n \nAfter' },
-    { markdown: '- $$x$$\n  After', text: ' \nAfter' },
-    { markdown: '- $$x$$\n\n  After', text: ' \nAfter' },
-    { markdown: '- Before\n  $$\n  x\n  $$\n  After', text: 'Before\n \nAfter' },
-    { markdown: '- [x] Before\n  $$x$$\n  After', text: 'Before\n \nAfter', checked: true },
-    { markdown: '- [ ]\n  $$x$$\n  After', text: ' \nAfter', checked: false },
+    { markdown: '- Before\n  $$x$$\n  After', text: 'Before\n ', children: ['After'] },
+    { markdown: '- $$x$$\n  After', text: ' \nAfter', children: [] },
+    { markdown: '- $$x$$\n\n  After', text: ' \nAfter', children: [] },
+    { markdown: '- Before\n  $$\n  x\n  $$\n  After', text: 'Before\n ', children: ['After'] },
+    { markdown: '- [x] Before\n  $$x$$\n  After', text: 'Before\n ', children: ['After'], checked: true },
+    { markdown: '- [ ]\n  $$x$$\n  After', text: ' ', children: ['After'], checked: false },
   ];
-  for (const { markdown, text, checked } of cases) {
+  for (const { markdown, text, children, checked } of cases) {
     const parsed = parseMarkdownToOperations(markdown);
     assert.equal(parsed.operations.length, 1, markdown);
     const operation = parsed.operations[0];
@@ -225,6 +226,7 @@ function testListTextAfterDisplayMathIsPreserved() {
     assert.equal(operation.text, text, markdown);
     assert.equal(operation.deltas.map(delta => delta.insert).join(''), text, markdown);
     assert.deepEqual(latexValues(operation.deltas), ['x'], markdown);
+    assert.deepEqual((operation.children ?? []).map(child => [child.type, child.text]), children.map(child => ['paragraph', child]), markdown);
     assert.equal(operation.style, checked === undefined ? 'bulleted' : 'todo', markdown);
     if (checked !== undefined) assert.equal(operation.checked, checked, markdown);
     assert.equal(parsed.lossy, true, 'display-to-inline conversion is still reported');
@@ -232,10 +234,10 @@ function testListTextAfterDisplayMathIsPreserved() {
 
   const nested = parseMarkdownToOperations('- Before\n  $$x$$\n  After\n  - Child $y$');
   assert.equal(nested.operations.length, 1);
-  assert.equal(nested.operations[0].text, 'Before\n \nAfter');
+  assert.equal(nested.operations[0].text, 'Before\n ');
   assert.deepEqual(latexValues(nested.operations[0].deltas), ['x']);
-  assert.equal(nested.operations[0].children[0].text, 'Child  ');
-  assert.deepEqual(latexValues(nested.operations[0].children[0].deltas), ['y']);
+  assert.deepEqual(nested.operations[0].children.map(child => [child.type, child.text]), [['paragraph', 'After'], ['list', 'Child  ']]);
+  assert.deepEqual(latexValues(nested.operations[0].children[1].deltas), ['y']);
 }
 
 function testLatexBlockExport() {
@@ -345,6 +347,9 @@ function testDisplayMathInsideQuoteReportsRootRelocation() {
   }
 }
 
+// Latex anywhere in a list item: its own text, then its paragraph children in order.
+const itemLatex = (operation) => latexValues([operation, ...(operation.children ?? [])].flatMap(part => part.deltas ?? []));
+
 function testDisplayMathInsideListsReportsInlineConversion() {
   for (const [type, marker, deep] of [
     ['bulleted', '-', false],
@@ -365,7 +370,9 @@ function testDisplayMathInsideListsReportsInlineConversion() {
     assert.equal(operation.type, 'list');
     assert.equal(operation.style, type);
     if (type === 'todo') assert.equal(operation.checked, true);
-    assert.deepEqual(latexValues(operation.deltas), ['x^2']);
+    // Math after the Continuation paragraph child stays after it, as inline math in its own child.
+    assert.deepEqual(itemLatex(operation), ['x^2']);
+    if (deep) assert.deepEqual(operation.children.map(child => child.type), ['paragraph', 'paragraph']);
     assert.equal(rendered.lossy, true);
     assert.equal(rendered.stats.unsupportedCount, 1);
     assert.equal(rendered.stats.unsupportedInlineAttributeCount, 0);
@@ -383,7 +390,7 @@ function testDisplayMathInsideListsReportsInlineConversion() {
     assert.ok(inline.markdown.endsWith(`$$${inlineLatex}$$`));
     const parsedInline = parseMarkdownToOperations(inline.markdown);
     assert.deepEqual(parsedInline.operations.map(operation => operation.type), ['list']);
-    assert.deepEqual(latexValues(parsedInline.operations[0].deltas).at(-1), inlineLatex);
+    assert.deepEqual(itemLatex(parsedInline.operations[0]).at(-1), inlineLatex);
     assert.equal(inline.lossy, true, 'one-line double-dollar math in a list child is re-read as display math');
     assert.equal(inline.stats.unsupportedCount, 1);
     assert.equal(inline.warnings.length, 1);
@@ -394,7 +401,7 @@ function testDisplayMathInsideListsReportsInlineConversion() {
       blocksById: new Map(blocksById).set(equation.id, { ...paragraph, textDeltas: [latexDelta('x^2')] }),
     });
     assert.equal(onlyOperation(simple.markdown).type, 'list');
-    assert.deepEqual(latexValues(onlyOperation(simple.markdown).deltas), ['x^2']);
+    assert.deepEqual(itemLatex(onlyOperation(simple.markdown)), ['x^2']);
     assert.equal(simple.lossy, false, 'single-dollar math in a list child stays inline on re-import');
     assert.equal(simple.stats.unsupportedCount, 0);
     assert.deepEqual(simple.warnings, []);
@@ -413,7 +420,7 @@ function testDisplayMathInsideListLayoutReportsRelocation() {
   assert.equal(rendered.markdown, '- Listed text\n\n  Continuation\n\n  $$\n  x^2\n  $$');
   const parsed = parseMarkdownToOperations(rendered.markdown);
   assert.deepEqual(parsed.operations.map(operation => operation.type), ['list']);
-  assert.deepEqual(latexValues(parsed.operations[0].deltas), ['x^2']);
+  assert.deepEqual(itemLatex(parsed.operations[0]), ['x^2']);
   assert.equal(rendered.lossy, true);
   assert.equal(rendered.stats.unsupportedCount, 1);
   assert.equal(rendered.stats.unsupportedInlineAttributeCount, 0);
@@ -441,8 +448,9 @@ function testNearestMathContainerControlsLoss() {
     assert.deepEqual(parsed.operations.map(operation => operation.type), outerQuote ? ['quote', 'list'] : ['list']);
     if (outerQuote) assert.deepEqual(latexValues(parsed.operations[1].deltas), ['x^2']);
     else {
-      assert.equal(parsed.operations[0].children[0].type, 'quote');
-      assert.deepEqual(latexValues(parsed.operations[0].deltas), ['x^2']);
+      // The math stays after the quote child, as inline math in a paragraph child.
+      assert.deepEqual(parsed.operations[0].children.map(child => child.type), ['quote', 'paragraph']);
+      assert.deepEqual(itemLatex(parsed.operations[0]), ['x^2']);
     }
     assert.equal(rendered.lossy, true);
     assert.equal(rendered.stats.unsupportedCount, 1);

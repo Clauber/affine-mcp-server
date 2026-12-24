@@ -42,10 +42,15 @@ export function orderViewColumns(columns: Column[], requested?: any[], current: 
   });
   if (new Set(listed.map((l) => l.column.id)).size !== listed.length) invalid("A view property is listed twice.");
   const order = [...listed.map((l) => l.column), ...columns.filter((c) => !listed.some((l) => l.column === c))];
-  return order.map((c) => {
+  const entries = order.map((c) => {
     const prior = current.find((x) => x?.id === c.id);
     return { ...(prior ?? { id: c.id, width: 200 }), hide: listed.find((l) => l.column === c)?.hide ?? prior?.hide ?? false };
   });
+  // AFFiNE keeps a {id: "title"} stand-in entry while no column is the title; only promotion removes it.
+  current.forEach((entry, at) => {
+    if (entry?.id === "title" && !columns.some((c) => c.id === "title")) entries.splice(at, 0, entry);
+  });
+  return entries;
 }
 export function setTitleColumn(views: Y.Array<any> | undefined, titleColumnId: string) {
   for (const view of views?.toArray() ?? []) {

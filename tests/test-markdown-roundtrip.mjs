@@ -6,6 +6,8 @@ import * as Y from 'yjs';
 import { parseMarkdownToOperations } from '../dist/markdown/parse.js';
 import { renderBlocksToMarkdown } from '../dist/markdown/render.js';
 import { richTextValueToDeltas } from '../dist/markdown/richText.js';
+import { markdownItMath } from '../dist/markdown/math.js';
+import MarkdownIt from 'markdown-it';
 
 function markdownBlock(overrides = {}) {
   return {
@@ -296,6 +298,148 @@ function testFlattenedStructureIsNativeOrReportedLossy() {
   const own = parseMarkdownToOperations('![image](https://example.com/a.png)');
   assert.deepEqual(own.operations.map(operation => operation.type), ['bookmark']);
   assert.ok(!own.warnings.some(w => /kept as Markdown text/.test(w)));
+}
+
+// What a Markdown document says, as one line per block in source order: the containers it sits in,
+// then its text with inline markup. A quote's paragraphs compare as lines of one quote block,
+// because AFFiNE stores a quote as one paragraph.
+const shapeParser = new MarkdownIt({ html: false, linkify: true, breaks: false }).use(markdownItMath);
+function inlineShape(children) {
+  const marks = { strong: '**', em: '*', s: '~~' };
+  const hrefs = [];
+  return children.map((token) => {
+    const mark = marks[token.type.replace(/_(open|close)$/, '')];
+    if (mark) return mark;
+    switch (token.type) {
+      case 'text': return token.content;
+      case 'code_inline': return `\`${token.content}\``;
+      case 'math_inline': return `$${token.content}$`;
+      case 'softbreak': case 'hardbreak': return '\n';
+      case 'image': return `img(${token.attrGet('src')})`;
+      case 'link_open': hrefs.push(token.attrGet('href')); return '[';
+      case 'link_close': return `](${hrefs.pop()})`;
+      default: return `<${token.type}>`;
+    }
+  }).join('').replace(/[ \t]+\n/g, '\n').trim();
+}
+function documentShape(markdown) {
+  const lines = [];
+  const path = [];
+  const quotes = [];
+  let quoteCount = 0;
+  for (const token of shapeParser.parse(markdown, {})) {
+    if (token.type === 'paragraph_open' || token.type === 'paragraph_close') continue;
+    if (token.nesting === 1) {
+      if (token.type === 'blockquote_open') quotes.push(++quoteCount);
+      path.push(token.type === 'heading_open' ? token.tag : token.type.replace(/_open$/, ''));
+      continue;
+    }
+    if (token.nesting === -1) {
+      if (token.type === 'blockquote_close') quotes.pop();
+      path.pop();
+      continue;
+    }
+    const where = path.filter((part) => !/^(thead|tbody|tr|th|td)$/.test(part)).join('>');
+    const quote = path.at(-1) === 'blockquote' ? quotes.at(-1) : undefined;
+    let text;
+    if (token.type === 'inline') text = inlineShape(token.children);
+    else if (token.type === 'fence' || token.type === 'code_block') text = `code(${(token.info ?? '').trim()}):${token.content.replace(/\n$/, '')}`;
+    else if (token.type === 'math_block') text = `math:${token.content.trim()}`;
+    else text = `<${token.type}>`;
+    const last = lines.at(-1);
+    if (quote !== undefined && last?.quote === quote && last.where === where) last.text += `\n${text}`;
+    else lines.push({ where, quote, text });
+  }
+  return lines.map(({ where, text }) => `${where} | ${text}`);
+}
+
+// The legacy writer's block for each operation, so the renderer reads back what a write stores.
+function readBack(operations) {
+  const blocksById = new Map();
+  let next = 0;
+  const add = (operation, parentId) => {
+    const id = `shape-${next++}`;
+    const text = { id, parentId, text: operation.text ?? null, textDeltas: operation.deltas ?? null };
+    const block = {
+      paragraph: () => markdownBlock({ ...text, type: 'text' }),
+      heading: () => markdownBlock({ ...text, type: `h${operation.level}` }),
+      quote: () => markdownBlock({ ...text, type: 'quote' }),
+      callout: () => markdownBlock({ id, parentId, flavour: 'affine:callout', type: null }),
+      list: () => markdownBlock({ ...text, flavour: 'affine:list', type: operation.style, checked: operation.checked ?? null }),
+      code: () => markdownBlock({ id, parentId, flavour: 'affine:code', type: null, text: operation.text, language: operation.language ?? null }),
+      divider: () => markdownBlock({ id, parentId, flavour: 'affine:divider', type: null }),
+      table: () => markdownBlock({ id, parentId, flavour: 'affine:table', type: null, tableData: operation.tableData, tableCellDeltas: operation.tableCellDeltas ?? null }),
+      bookmark: () => markdownBlock({ id, parentId, flavour: 'affine:bookmark', type: null, url: operation.url, caption: operation.caption ?? null }),
+      latex: () => markdownBlock({ id, parentId, flavour: 'affine:latex', type: null, latex: operation.latex }),
+    }[operation.type]();
+    blocksById.set(id, block);
+    if (operation.type === 'callout') block.childIds.push(add({ type: 'paragraph', text: operation.text, deltas: operation.deltas }, id));
+    for (const child of operation.children ?? []) block.childIds.push(add(child, id));
+    return id;
+  };
+  const rootBlockIds = operations.map((operation) => add(operation, null));
+  return renderBlocksToMarkdown({ rootBlockIds, blocksById }).markdown;
+}
+
+// AEK-415 round 4: the parser accounts for every token, so no shape can lose content and still
+// report lossy:false. Each case either reads back with the same blocks or reports lossy.
+function testEveryShapeIsKeptOrReportedLossy() {
+  const cases = [
+    ['> Before\n>\n> ---\n>\n> After', 'lossy'],
+    ['- Parent\n\n  > Before\n  >\n  > ---\n  >\n  > After', 'lossy'],
+    ['> [!NOTE]\n> before\n>\n> ---\n> after', 'lossy'],
+    ['- First\n\n  Second paragraph', 'kept'],
+    ['1. One\n\n   Two\n\n   Three\n2. Next', 'kept'],
+    ['- First\n\n  ---\n\n  After', 'kept'],
+    ['- [ ] Task\n\n  Details', 'kept'],
+    ['- Parent\n  - Child\n\n    Child detail\n- Next', 'kept'],
+    ['- Parent\n\n  ## Child heading\n\n  After', 'kept'],
+    ['- Parent\n\n  ```js\n  kept()\n  ```\n\n  After', 'kept'],
+    ['- Parent\n\n  > Quoted\n\n  After', 'kept'],
+    ['- Parent\n\n  | H | V |\n  | --- | --- |\n  | A | B |', 'lossy'],
+    ['- ![image](https://example.com/a.png)', 'lossy'],
+    ['> Reasons:\n> - first\n> - second', 'lossy'],
+    ['> quote\n>\n> ```js\n> const x = 1;\n> ```', 'lossy'],
+    ['> outer\n>\n> > inner', 'lossy'],
+    ['> q\n>\n> ## h', 'lossy'],
+    ['> one\n>\n> two', 'kept'],
+    ['> **bold** and [link](https://example.com)', 'kept'],
+    ['Text ![image](https://example.com/a.png) more', 'lossy'],
+    ['![image](https://example.com/a.png)', 'lossy'],
+    ['[Docs](https://example.com)', 'kept'],
+    ['[**Docs**](https://example.com)', 'kept'],
+    ['[a](https://a.example) [b](https://b.example)', 'kept'],
+    ['# Title [link](https://example.com) `code`', 'kept'],
+    ['Before\n\n---\n\nAfter', 'kept'],
+    ['```\nplain\n```\n\n    indented code', 'kept'],
+    ['| a | b |\n| - | - |\n| **x** | `y` |', 'kept'],
+    ['| a | b |\n| - | - |\n| ![x](https://example.com/x.png) | y |', 'lossy'],
+    ['- a\n\tb\n\n\n- c', 'kept'],
+    ['- tab\n\n\tindented paragraph', 'kept'],
+    ['Para one\nsoft line\n\n\n\nPara two', 'kept'],
+    ['1. x\n   - y\n     1. z\n\n        deep', 'kept'],
+    ['- item\n\n  > quote with ---\n  >\n  > ***', 'lossy'],
+    ['>', 'lossy'],
+  ];
+  const failures = [];
+  for (const [markdown, expected] of cases) {
+    const parsed = parseMarkdownToOperations(markdown);
+    const label = `${JSON.stringify(markdown)} warnings=${JSON.stringify(parsed.warnings)}`;
+    if (parsed.lossy && parsed.warnings.length === 0) failures.push(`lossy without a warning: ${label}`);
+    if (!parsed.lossy) {
+      const back = readBack(parsed.operations);
+      const [had, got] = [documentShape(markdown), documentShape(back)];
+      if (JSON.stringify(had) !== JSON.stringify(got))
+        failures.push(`lossy:false but content changed: ${label} source=${JSON.stringify(had)} readback=${JSON.stringify(got)}`);
+    }
+    if (parsed.lossy !== (expected === 'lossy')) failures.push(`expected ${expected}, got lossy=${parsed.lossy}: ${label}`);
+  }
+  assert.deepEqual(failures, [], failures.join('\n'));
+  // The rule inside a quote is named; the second list paragraph is a native child, not item text.
+  assert.ok(parseMarkdownToOperations('> Before\n>\n> ---\n>\n> After').warnings.some((w) => /Horizontal rules inside markdown blockquotes were dropped/.test(w)));
+  const second = parseMarkdownToOperations('- First\n\n  Second paragraph').operations[0];
+  assert.equal(second.text, 'First');
+  assert.deepEqual(second.children.map((child) => [child.type, child.text]), [['paragraph', 'Second paragraph']]);
 }
 
 // markdown-it runs with html:false, so block HTML is text and no parser branch handles html_block.
@@ -593,6 +737,7 @@ testMixedNestedListParserPreservesOrderAndTaskStates();
 testUnsupportedListContentRetainsTruthfulWarnings();
 testListItemQuotesBecomeNativeChildren();
 testFlattenedStructureIsNativeOrReportedLossy();
+testEveryShapeIsKeptOrReportedLossy();
 testBlockHtmlIsParagraphText();
 testMarkdownNestingLimitReportsPossibleLoss();
 testPlainTextExportCompatibility();
