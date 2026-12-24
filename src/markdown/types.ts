@@ -89,6 +89,8 @@ export type MarkdownRenderableBlock = {
   type: string | null;
   text: string | null;
   checked: boolean | null;
+  /** The number a numbered list item shows, when it does not continue from the item before it. */
+  order?: number | null;
   language: string | null;
   childIds: string[];
   url: string | null;

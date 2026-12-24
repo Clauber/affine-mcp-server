@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { isDeepStrictEqual as same } from "node:util";
 import { generateNKeysBetween } from "fractional-indexing";
 import { children, isTextNote, newBlock, pageFor } from "../affine/contractSession.js";
 import type { Warning } from "./errors.js";
@@ -21,6 +22,11 @@ const isNote = (block: unknown): block is Y.Map<any> => block instanceof Y.Map &
 const textOf = (block: Y.Map<any> | undefined) => {
   const text = prop(block, "text");
   return text instanceof Y.Text ? text.toString() : "";
+};
+const defaultBackground = "var(--affine-background-primary-color)";
+const background = (note: Y.Map<any>) => {
+  const value = prop(note, "background") ?? defaultBackground;
+  return value instanceof Y.AbstractType ? value.toJSON() : value;
 };
 const setProp = (block: Y.Map<any>, key: string, value: unknown) => {
   if (block.get("prop:" + key) !== value) block.set("prop:" + key, value);
@@ -115,7 +121,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
             xywh: "[0,0,800,100]",
             index: "a0",
             hidden: false,
-            background: prop(note, "background") ?? "var(--affine-background-primary-color)",
+            background: prop(note, "background") ?? defaultBackground,
             [continuationKey]: group,
           },
           id,
@@ -139,6 +145,9 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
     if (!group || (owners.has(group) && children(note).length)) continue;
     const previous = notesOnPage().slice(0, children(page).indexOf(note.get("sys:id"))).filter(isTextNote).at(-1);
     const state = droppedState(nativeSnapshot(note), previous && nativeSnapshot(previous));
+    // Merged content takes the previous note's background, so a difference either way is state, defaults included.
+    if (previous && children(note).length && !same(background(note), background(previous)) && !state.includes("property prop:background"))
+      state.push("property prop:background");
     if (state.length) {
       if (owners.has(group)) continue;
       note.delete("prop:" + continuationKey);
@@ -188,8 +197,9 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
     groupOf = (note: Y.Map<any>) => (owners.has(prop(note, columnGroupKey)) ? columns.get(prop(note, columnGroupKey))! : null);
   let y = titleHeight;
   notes.forEach((note, i) => {
-    setProp(note, "index", keys[i]);
+    // An edgeless-only note is not part of the page layout, so it keeps its own z-order.
     if (prop(note, "displayMode") === "edgeless") return;
+    setProp(note, "index", keys[i]);
     const group = groupOf(note);
     if (!group) {
       // The page title renders inside the first note in edgeless, so that note starts at the top.

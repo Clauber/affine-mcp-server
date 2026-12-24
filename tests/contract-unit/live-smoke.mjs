@@ -3,6 +3,10 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import path from "node:path";
+import * as Y from "yjs";
+import { loginWithPassword } from "../../dist/auth.js";
+import { GraphQLClient } from "../../dist/graphqlClient.js";
+import { ContractSession } from "../../dist/affine/contractSession.js";
 const root = path.resolve(import.meta.dirname, "../..");
 const transport = new StdioClientTransport({
   command: process.execPath,
@@ -434,6 +438,54 @@ try {
     }
   }
   console.log(JSON.stringify({ ok: true, check: "aek415-round4-strict-markdown-shapes" }));
+  // AEK-415 round 6: legacy lists keep their start, and partial page-label marks refuse under strict.
+  const ordered = { workspaceId: workspace_id, docId: (await call("create_doc", { workspaceId: workspace_id, title: "Ordered", content: "Start." })).docId };
+  assert.equal((await call("append_markdown", { ...ordered, markdown: "42. Alpha\n43. Beta", strict: true })).lossy, false);
+  assert.match(await exported(ordered), /42\. Alpha\n1\. Beta/);
+  assert.match((await call("affine_fetch", { id: ordered.docId })).markdown, /42\. Alpha\n43\. Beta/);
+  const partial = await client.callTool({ name: "append_markdown", arguments: { ...ordered, markdown: `[**Alpha** Beta](LinkedPage:${hub.id})`, strict: true } });
+  assert.equal(partial.isError, true, JSON.stringify(partial.content));
+  assert.match(JSON.stringify(partial.content), /strict=true refused/);
+  // A legacy replacement gives identical rebuilt text its native state back, and reports or refuses dropping it.
+  const stateRef = { workspaceId: workspace_id, docId: (await call("create_doc", { workspaceId: workspace_id, title: "Native state", content: "Retained text" })).docId };
+  const baseUrl = process.env.AFFINE_BASE_URL ?? "http://localhost:3412";
+  const { cookieHeader } = await loginWithPassword(
+    baseUrl,
+    process.env.AFFINE_ADMIN_EMAIL ?? process.env.AFFINE_EMAIL,
+    process.env.AFFINE_ADMIN_PASSWORD ?? process.env.AFFINE_PASSWORD,
+  );
+  const gql = new GraphQLClient({ endpoint: baseUrl + "/graphql", baseUrl, headers: { Cookie: cookieHeader } });
+  const withParagraph = async (fn, write = false) => {
+    const s = await ContractSession.open(gql, workspace_id);
+    try {
+      const { blocks } = await s.load(stateRef.docId);
+      const value = fn([...blocks.values()].find((b) => b.get("prop:text") instanceof Y.Text && b.get("prop:text").toString().endsWith(" text")));
+      if (write) await s.save(stateRef.docId);
+      return value;
+    } finally {
+      s.close();
+    }
+  };
+  await withParagraph((p) => {
+    p.get("prop:text").format(0, 8, { "comment-smoke": true });
+    p.set("prop:textAlign", "center");
+    p.set("prop:background", "red");
+  }, true);
+  const paragraphState = (p) => [p.get("prop:textAlign"), p.get("prop:background"), p.get("prop:text").toDelta()];
+  const identical = await call("replace_doc_with_markdown", { ...stateRef, markdown: "Retained text", strict: true });
+  assert.equal(identical.lossy, false, JSON.stringify(identical));
+  assert.deepEqual(identical.warnings, []);
+  assert.deepEqual(await withParagraph(paragraphState), ["center", "red", [{ insert: "Retained", attributes: { "comment-smoke": true } }, { insert: " text" }]]);
+  const beforeRefusal = await exported(stateRef);
+  const refused = await client.callTool({ name: "replace_doc_with_markdown", arguments: { ...stateRef, markdown: "Changed text", strict: true } });
+  assert.equal(refused.isError, true, JSON.stringify(refused.content));
+  assert.match(JSON.stringify(refused.content), /strict=true refused a replacement that would drop native state.*native_state_dropped/);
+  assert.equal(await exported(stateRef), beforeRefusal, "a refused strict replacement changes nothing");
+  assert.equal((await withParagraph(paragraphState))[0], "center");
+  const dropped = await call("replace_doc_with_markdown", { ...stateRef, markdown: "Changed text" });
+  assert.equal(dropped.lossy, true);
+  assert.ok(dropped.warnings.some((w) => /^native_state_dropped: Block ".+" lost .*prop:textAlign/.test(w)), JSON.stringify(dropped.warnings));
+  console.log(JSON.stringify({ ok: true, check: "aek415-round6-legacy-replace-state-and-list-start" }));
   console.log(JSON.stringify({ ok: true, contractTools: 30, workspace_id }));
 } finally {
   await client.close();

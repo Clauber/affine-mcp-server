@@ -26,7 +26,35 @@ type RenderState = {
   unsupportedInlineAttributeCount: number;
   inlineLossSet: Set<string>;
   visited: Set<string>;
+  /** Numbered items that start a list at a number other than 1, from listStarts. */
+  listStarts: Map<string, { number: number; blankBefore: boolean }>;
 };
+
+/**
+ * Finds each numbered item that starts a list at a number other than 1. CommonMark lets only a list
+ * that starts at 1 interrupt a paragraph, so one that follows its parent item's text or a sibling
+ * that is not a list needs a blank line before it.
+ */
+function listStarts(rootBlockIds: string[], blocksById: Map<string, MarkdownRenderableBlock>) {
+  const starts: RenderState["listStarts"] = new Map();
+  const visit = (ids: string[], parent?: MarkdownRenderableBlock) => {
+    let previous: MarkdownRenderableBlock | undefined;
+    for (const id of ids) {
+      const block = blocksById.get(id);
+      if (!block) continue;
+      const continues = previous?.flavour === "affine:list" && previous.type === "numbered";
+      if (block.flavour === "affine:list" && block.type === "numbered" && !continues && typeof block.order === "number" && block.order !== 1) {
+        // Top-level blocks are already joined with blank lines.
+        const blankBefore = previous ? previous.flavour !== "affine:list" && parent !== undefined : parent?.flavour === "affine:list";
+        starts.set(id, { number: block.order, blankBefore });
+      }
+      previous = block;
+    }
+  };
+  visit(rootBlockIds);
+  for (const block of blocksById.values()) visit(childList(block), block);
+  return starts;
+}
 
 type RenderChunk = {
   lines: string[];
@@ -479,7 +507,7 @@ function renderBlock(
       const style = type === "numbered" ? "numbered" : type === "todo" ? "todo" : "bulleted";
       const marker =
         style === "numbered"
-          ? "1."
+          ? `${state.listStarts.get(blockId)?.number ?? 1}.`
           : style === "todo"
             ? block.checked
               ? "- [x]"
@@ -487,9 +515,10 @@ function renderBlock(
             : "-";
       // CommonMark content starts after "1. " for ordered lists and "- "
       // for bullet/task lists. Accumulate columns, not a fixed two per level.
-      const contentIndent = listIndent + (style === "numbered" ? 3 : 2);
+      const contentIndent = listIndent + (style === "numbered" ? marker.length + 1 : 2);
       const [firstLine, ...continuationLines] = text.split(/\r\n|\r|\n/);
       const lines: string[] = [
+        ...(state.listStarts.get(blockId)?.blankBefore ? [""] : []),
         `${indent}${marker}${firstLine ? ` ${firstLine}` : ""}`,
         ...continuationLines.map(line => `${" ".repeat(contentIndent)}${line}`),
       ];
@@ -685,6 +714,7 @@ export function renderBlocksToMarkdown(input: {
     unsupportedInlineAttributeCount: 0,
     inlineLossSet: new Set<string>(),
     visited: new Set<string>(),
+    listStarts: listStarts(input.rootBlockIds, input.blocksById),
   };
 
   const chunks: RenderChunk[] = [];
