@@ -8,7 +8,7 @@ import {
   pendingFile,
   preserveTokenPattern,
 } from "./keys.js";
-import { parseMarkdownToOperations, parseInlineMarkdown } from "../markdown/parse.js";
+import { parseMarkdownToOperations, parseInlineMarkdown, inlineMarkdownLoss } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { renderMarkdownImage, escapeMarkdownLinkLabel, escapeMarkdownLinkDestination } from "../markdown/safety.js";
 import type { MarkdownRenderableBlock } from "../markdown/types.js";
@@ -235,8 +235,9 @@ export function parseContractMarkdown(
         return `[${escapeMarkdownLinkLabel(decoded).replace(/\|/g, "\\|")}](LinkedPage:${id})`;
       },
     );
+    const loss = inline ? inlineMarkdownLoss(transformed) : null;
     const parsed = inline
-      ? { operations: [{ type: "paragraph", deltas: parseInlineMarkdown(transformed) }], lossy: false, warnings: [] }
+      ? { operations: [{ type: "paragraph", deltas: parseInlineMarkdown(transformed) }], lossy: !!loss, warnings: loss ? [loss] : [] }
       : parseMarkdownToOperations(htmlBlocksAsCode(transformed));
     if (parsed.lossy) invalid(parsed.warnings.join(" "));
     const labelReferences = (operations: ContractBlock[]) => {

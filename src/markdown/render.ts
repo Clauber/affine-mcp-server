@@ -244,7 +244,10 @@ function renderTextDelta(
     const markerCount = /^[ \u200B]+$/.test(insert)
       ? insert.length
       : 1;
-    return link.repeat(markerCount);
+    if (attributes.code) {
+      recordInlineLoss(state, context, "code", "a page link cannot be inline code");
+    }
+    return applyInlineFormatting(link.repeat(markerCount), { ...attributes, link: null }, context, state);
   }
 
   let text = insert;

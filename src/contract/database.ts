@@ -22,6 +22,8 @@ import {
   type Column,
 } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
+import { droppedState, nativeSnapshot } from "./nativeState.js";
+import { isDeepStrictEqual as same } from "node:util";
 export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
   const row = cells?.get(rowId),
     cell = row instanceof Y.Map ? row.get(column.id) : row?.[column.id];
@@ -168,18 +170,25 @@ export async function promoteTitleRows(
       warnings.push({ code: "row_text_replaced", message: `Row ${rowId} text "${typed}" was replaced by the link to its page ${docId}.` });
     const linked = deltas.length === 1 && deltas[0].attributes?.reference?.type === "LinkedPage" && deltas[0].attributes.reference.pageId === docId;
     if (!linked) {
-      // Formatting and comments that cover the whole row text move onto the link; mixed ones cannot.
-      const rest = deltas.filter((d: any) => d.attributes?.reference?.pageId !== docId),
-        lost = [...new Set(rest.flatMap((d: any) => Object.keys(d.attributes ?? {})))],
-        carried = rest.length === 1 && !rest[0].attributes?.reference ? rest[0].attributes : undefined;
-      if (lost.length && !carried)
-        warnings.push({
-          code: "native_state_dropped",
-          message: `Row ${rowId} text lost ${lost.map((key) => "text attribute " + key).join(", ")} when it became the link to its page ${docId}.`,
-        });
+      // An existing link to the page keeps all its state, and formatting and comments that cover all of
+      // the other text move onto it. The native-state guard reports whatever else the rewrite drops.
+      const before = nativeSnapshot(row, { marks: true }),
+        own = deltas.find((d: any) => d.attributes?.reference?.type === "LinkedPage" && d.attributes.reference.pageId === docId),
+        text = deltas.filter((d: any) => d !== own && !d.attributes?.reference && String(d.insert).trim()),
+        shared = Object.entries(text[0]?.attributes ?? {}).filter(([key, value]) =>
+          text.every((d: any) => same(d.attributes?.[key], value)),
+        );
       const [link] = linkedPage(docId!);
       row.set("prop:text", textValue(""));
-      (row.get("prop:text") as Y.Text).applyDelta([{ ...link, attributes: { ...carried, ...link.attributes } }]);
+      (row.get("prop:text") as Y.Text).applyDelta([
+        { ...link, attributes: { ...Object.fromEntries(shared), ...own?.attributes, reference: own?.attributes.reference ?? link.attributes.reference } },
+      ]);
+      const lost = droppedState(before, nativeSnapshot(row, { marks: true }));
+      if (lost.length)
+        warnings.push({
+          code: "native_state_dropped",
+          message: `Row ${rowId} text lost ${lost.map((item) => item.replace(/^prop:text /, "")).join(", ")} when it became the link to its page ${docId}.`,
+        });
     }
     if (row.get("prop:contractDocId") !== docId) row.set("prop:contractDocId", docId);
     const page = session.entry(docId!, true);
@@ -249,10 +258,19 @@ export async function duplicateInlineRows(
         await session.save(copiedId);
       }
       row.set("prop:contractDocId", copiedId);
+      // The copied row keeps its text and state; only its link moves to the copied page.
+      const text = row.get("prop:text"),
+        deltas = (text instanceof Y.Text ? text.toDelta() : []).map((d: any) =>
+          d.attributes?.reference?.pageId === originalId
+            ? { ...d, attributes: { ...d.attributes, reference: { ...d.attributes.reference, pageId: copiedId } } }
+            : d,
+        );
       row.set("prop:text", textValue(""));
-      (row.get("prop:text") as Y.Text).applyDelta([
-        { insert: " ", attributes: { reference: { type: "LinkedPage", pageId: copiedId } } },
-      ]);
+      (row.get("prop:text") as Y.Text).applyDelta(
+        deltas.some((d: any) => d.attributes?.reference?.pageId === copiedId)
+          ? deltas
+          : [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: copiedId } } }],
+      );
       session
         .entry(copiedId)
         .set("contractParent", { data_source_id: session.format({ kind: "block", docId: targetDocId, blockId }).id });

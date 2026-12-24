@@ -33,7 +33,9 @@ import { normalized, siblingMatches, textOperations, type Operation } from "./te
 
 import {
   markdownProps,
+  droppedState,
   nativeBlockState,
+  nativeSnapshot,
   nativeTextState,
   mediaSystemProps,
   tableProp,
@@ -372,6 +374,8 @@ function operationPlan(
     const losses = new Map<string, { state: Set<string>; requiresPermission: boolean }>();
     const created = new Map<string, Y.Map<any>>();
     const removed = new Map<string, MarkdownSpan>();
+    // Blocks rewritten in place, with their native state before the rewrite, for the native-state guard.
+    const rewritten = new Map<string, ReturnType<typeof nativeSnapshot>>();
     const recordLoss = (id: string, state: string[], requiresPermission = false) => {
       if (!state.length) return;
       const lost = losses.get(id) ?? { state: new Set<string>(), requiresPermission: false };
@@ -420,6 +424,7 @@ function operationPlan(
       if (old.opaque || node.opaque) invalid("The selected blocks cannot be rebuilt losslessly.");
       const target = blocks.get(old.id)!,
         from = source.get(node.id)!;
+      rewritten.set(old.id, nativeSnapshot(target));
       if (target.has("prop:" + parentLinkMarker)) operations.push(() => target.delete("prop:" + parentLinkMarker));
       if (!same(ownShape(target, old.flavour), ownShape(from, node.flavour))) {
         const textEdits: Operation[] = [];
@@ -712,7 +717,7 @@ function operationPlan(
       }
     };
     references(nextRoots);
-    return { operations, losses, removed, referencedPages };
+    return { operations, losses, removed, referencedPages, rewritten };
   } finally {
     parsed.destroy();
   }
@@ -781,7 +786,7 @@ function reconcileMarkdown(
   if (markdown === rendered.markdown) return warnings;
   // Rendered Markdown escapes raw HTML, so an HTML block in the new Markdown came from this edit.
   warnings.push(...unsupportedMarkdownWarnings(markdown));
-  const { operations, losses, removed, referencedPages } = operationPlan(
+  const { operations, losses, removed, referencedPages, rewritten } = operationPlan(
     session,
     docId,
     doc,
@@ -800,7 +805,7 @@ function reconcileMarkdown(
     allowDeleting,
     transformed.replacing ?? false,
   );
-  // The sole state-loss guard runs after matching and text planning, before any native mutation.
+  // The planned state-loss guard runs after matching and text planning, before any native mutation.
   const describe = ([id, loss]: [string, { state: Set<string> }]) =>
     `Block "${id}" would lose ${[...loss.state].join(", ")}.`;
   const blocked = [...losses].filter(([, loss]) => loss.requiresPermission).map(describe);
@@ -817,6 +822,16 @@ function reconcileMarkdown(
     for (const operation of operations) operation();
     warnings.push(...layoutColumns(doc.getMap("blocks")));
   });
+  // The native-state guard: a rewritten block that lost state the plan did not report still warns.
+  const blocks = doc.getMap<Y.Map<any>>("blocks");
+  for (const [id, before] of rewritten) {
+    const block = blocks.get(id),
+      reported = losses.get(id)?.state ?? new Set<string>(),
+      lost = block
+        ? droppedState(before, nativeSnapshot(block)).filter((item) => !reported.has(item) && !reported.has(item.replace(/^\S+ /, "")))
+        : [];
+    if (lost.length) warnings.push({ code: "native_state_dropped", message: `Block "${id}" lost ${lost.join(", ")}.` });
+  }
   return warnings;
 }
 

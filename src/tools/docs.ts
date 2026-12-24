@@ -7284,7 +7284,8 @@ export function registerDocTools(
       const first = operations[0];
       if (first.type === "heading" && first.level === 1) {
         title = first.text.trim() || "Untitled";
-        operations = operations.slice(1);
+        // A title is plain text, so a heading with marks, links or embeds also stays in the body.
+        if ((first.deltas ?? []).every(delta => !delta.attributes)) operations = operations.slice(1);
       }
     }
     if (!title) {
