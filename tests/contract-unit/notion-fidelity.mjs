@@ -841,3 +841,77 @@ const snapshot = (db) => JSON.stringify(db.toJSON());
   assert.deepEqual(children(item).map((id) => [blocks.get(id).get("prop:type"), blocks.get(id).get("prop:text").toString()]), [["h2", "Child heading"]]);
   console.log("PASS notion-fidelity: headings inside list items are native children through the contract tools");
 }
+
+// AEK-415 round 4, audit 2 finding 4: update_view keeps the title stand-in, in its place, until promotion.
+{
+  const s = workspace(),
+    call = tools(s),
+    legacy = await legacyDatabase(s);
+  await legacy.row("Sales analytics", "opt-idea");
+  const view = legacy.db.get("prop:views").get(0),
+    standIn = new Y.Map();
+  for (const [k, v] of Object.entries({ id: "title", width: 413, hide: true })) standIn.set(k, v);
+  view.get("columns").insert(1, [standIn]);
+  const viewId = s.format({ kind: "view", docId: legacy.docId, blockId: "legacy-db", viewId: "legacy-view" }).id;
+  ok(await call("affine_update_view", { view_id: viewId, properties: [{ property_id: "Stage", visible: false }] }));
+  assert.deepEqual(view.get("columns").toJSON(), [
+    { id: "stage-col", width: 200, hide: true },
+    { id: "title", width: 413, hide: true },
+    { id: "name-col", width: 200, hide: false },
+  ]);
+  ok(await call("affine_update_data_source", { data_source_id: legacy.id, update_properties: { Name: { type: "title" } } }));
+  ok(await call("affine_update_view", { view_id: viewId, properties: [{ property_id: "Stage", visible: true }] }));
+  assert.deepEqual(view.get("columns").toJSON().map((c) => c.id), ["stage-col", "name-col"], "promotion alone removes it");
+  console.log("PASS notion-fidelity: update_view keeps the native title stand-in of a database with no title");
+}
+
+// AEK-415 round 4, audit 2 finding 2: promotion keeps row-text formatting and comments on the link,
+// or names what it could not keep.
+{
+  const s = workspace(),
+    call = tools(s),
+    legacy = await legacyDatabase(s);
+  const whole = await legacy.row("Migration name", "opt-idea"),
+    mixed = await legacy.row("Mixed name", "opt-idea");
+  legacy.blocks.get(whole.rowId).get("prop:text").insert(0, "Migration name", { underline: true, background: "yellow", "comment-audit": true });
+  const text = legacy.blocks.get(mixed.rowId).get("prop:text");
+  text.insert(0, "Mixed ");
+  text.insert(6, "name", { underline: true });
+  const promoted = ok(await call("affine_update_data_source", { data_source_id: legacy.id, update_properties: { Name: { type: "title" } } }));
+  const [link] = legacy.blocks.get(whole.rowId).get("prop:text").toDelta();
+  assert.deepEqual(link.attributes, {
+    underline: true,
+    background: "yellow",
+    "comment-audit": true,
+    reference: { type: "LinkedPage", pageId: legacy.blocks.get(whole.rowId).get("prop:contractDocId") },
+  });
+  const dropped = promoted.warnings.filter((w) => w.code === "native_state_dropped");
+  assert.equal(dropped.length, 1, JSON.stringify(promoted.warnings));
+  assert.match(dropped[0].message, new RegExp(`^Row ${mixed.rowId} text lost text attribute underline when it became the link`));
+  console.log("PASS notion-fidelity: title promotion carries row-text annotations to the link or warns native_state_dropped");
+}
+
+// AEK-415 round 4, audit 2 finding 3: removing a column group keeps a continuation note that has its own comments.
+{
+  const { doc, blocks } = page("Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n\nAfter");
+  layoutColumns(blocks);
+  const note = [...blocks.values()].find((b) => b.get("sys:flavour") === "affine:note" && b.get("prop:" + continuationKey)),
+    noteId = note.get("sys:id"),
+    after = children(note);
+  note.set("prop:comments", { review: "Retain this note comment" });
+  const markdown = markdownOf(pageSession, doc, pageDocId).markdown;
+  const warnings = replaceMarkdown(pageSession, pageDocId, doc, markdown.replace(/<columns>[\s\S]*<\/columns>\n\n/, ""));
+  assert.equal(blocks.get(noteId)?.get("prop:comments")?.review, "Retain this note comment");
+  assert.equal(blocks.get(noteId).get("prop:" + continuationKey), undefined, "it is an ordinary text note now");
+  assert.deepEqual(children(blocks.get(noteId)), after);
+  assert.deepEqual(warnings.filter((w) => w.code === "native_state_preserved").map((w) => w.message), [
+    `Note "${noteId}" stays a separate text note after its column group was removed, because it carries property prop:comments.`,
+  ]);
+  assert.equal(markdownOf(pageSession, doc, pageDocId).markdown, "Before\n\nAfter");
+  // Without its own state the continuation still merges into the note before it.
+  const plain = page("Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n\nAfter");
+  layoutColumns(plain.blocks);
+  replaceMarkdown(pageSession, pageDocId, plain.doc, markdownOf(pageSession, plain.doc, pageDocId).markdown.replace(/<columns>[\s\S]*<\/columns>\n\n/, ""));
+  assert.equal(children(plain.blocks.get("root")).filter((id) => plain.blocks.get(id).get("sys:flavour") === "affine:note").length, 1);
+  console.log("PASS notion-fidelity: column removal keeps continuation-note comments");
+}

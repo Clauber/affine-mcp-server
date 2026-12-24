@@ -409,6 +409,30 @@ try {
   const nativeOrder = await exported(columnsRef);
   assert.ok(nativeOrder.indexOf("Right") < nativeOrder.indexOf("Tail"), nativeOrder);
   console.log(JSON.stringify({ ok: true, check: "aek415-round3-legacy-title-markdown-and-append" }));
+  // AEK-415 round 4: strict legacy writes keep each shape natively, or refuse and name what they would lose.
+  const shapes = [
+    ["- First\n\n  Second paragraph", /- First\n\n {2}Second paragraph/],
+    ["- First\n\n  ---\n\n  After", /- First\n\n {2}---\n\n {2}After/],
+    ["[**Docs**](https://example.com)", /\[\*\*Docs\*\*\]\(https:\/\/example\.com\)/],
+    ["[a](https://a.example) [b](https://b.example)", /\[a\]\(https:\/\/a\.example\) \[b\]\(https:\/\/b\.example\)/],
+    ["> Before\n>\n> ---\n>\n> After", /Horizontal rules inside markdown blockquotes were dropped/],
+    ["- Parent\n\n  > Before\n  >\n  > ---\n  >\n  > After", /Horizontal rules inside markdown blockquotes were dropped/],
+  ];
+  for (const [markdown, expected] of shapes) {
+    const shapeRef = { workspaceId: workspace_id, docId: (await call("create_doc", { workspaceId: workspace_id, title: "Shape", content: "Start." })).docId };
+    const before = await exported(shapeRef);
+    const result = await client.callTool({ name: "append_markdown", arguments: { ...shapeRef, markdown, strict: true } });
+    if (/Horizontal rules/.test(expected.source)) {
+      assert.equal(result.isError, true, markdown);
+      assert.match(JSON.stringify(result.content), expected);
+      assert.equal(await exported(shapeRef), before, "a refused strict write changes nothing");
+    } else {
+      assert.notEqual(result.isError, true, `${markdown}: ${JSON.stringify(result.content)}`);
+      assert.equal(JSON.parse(result.content[0].text).lossy, false, markdown);
+      assert.match(await exported(shapeRef), expected, markdown);
+    }
+  }
+  console.log(JSON.stringify({ ok: true, check: "aek415-round4-strict-markdown-shapes" }));
   console.log(JSON.stringify({ ok: true, contractTools: 30, workspace_id }));
 } finally {
   await client.close();

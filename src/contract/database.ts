@@ -168,8 +168,18 @@ export async function promoteTitleRows(
       warnings.push({ code: "row_text_replaced", message: `Row ${rowId} text "${typed}" was replaced by the link to its page ${docId}.` });
     const linked = deltas.length === 1 && deltas[0].attributes?.reference?.type === "LinkedPage" && deltas[0].attributes.reference.pageId === docId;
     if (!linked) {
+      // Formatting and comments that cover the whole row text move onto the link; mixed ones cannot.
+      const rest = deltas.filter((d: any) => d.attributes?.reference?.pageId !== docId),
+        lost = [...new Set(rest.flatMap((d: any) => Object.keys(d.attributes ?? {})))],
+        carried = rest.length === 1 && !rest[0].attributes?.reference ? rest[0].attributes : undefined;
+      if (lost.length && !carried)
+        warnings.push({
+          code: "native_state_dropped",
+          message: `Row ${rowId} text lost ${lost.map((key) => "text attribute " + key).join(", ")} when it became the link to its page ${docId}.`,
+        });
+      const [link] = linkedPage(docId!);
       row.set("prop:text", textValue(""));
-      (row.get("prop:text") as Y.Text).applyDelta(linkedPage(docId!));
+      (row.get("prop:text") as Y.Text).applyDelta([{ ...link, attributes: { ...carried, ...link.attributes } }]);
     }
     if (row.get("prop:contractDocId") !== docId) row.set("prop:contractDocId", docId);
     const page = session.entry(docId!, true);

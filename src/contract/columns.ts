@@ -3,6 +3,7 @@ import { generateNKeysBetween } from "fractional-indexing";
 import { children, isTextNote, newBlock, pageFor } from "../affine/contractSession.js";
 import type { Warning } from "./errors.js";
 import { columnAnchorKey, columnGroupKey, columnIndexKey, continuationKey, layoutPendingKey } from "./keys.js";
+import { nativeBlockState } from "./nativeState.js";
 
 // AFFiNE 0.27.4 has no column block, so a Notion column group is one note per column. Page mode shows
 // notes one after another in page order, so the text note is split at each group: the text before a
@@ -129,10 +130,22 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
     }
   }
   // 2. A continuation whose group is gone merges into the text note before it; an empty one is removed.
-  const owners = anchors();
+  // One that carries its own native state, such as comments, stays as an ordinary text note instead.
+  const owners = anchors(),
+    warnings: Warning[] = [];
   for (const note of notesOnPage()) {
     const group = prop(note, continuationKey);
     if (!group || (owners.has(group) && children(note).length)) continue;
+    const state = nativeBlockState(note);
+    if (state.length) {
+      if (owners.has(group)) continue;
+      note.delete("prop:" + continuationKey);
+      warnings.push({
+        code: "native_state_preserved",
+        message: `Note "${note.get("sys:id")}" stays a separate text note after its column group was removed, because it carries ${state.join(", ")}.`,
+      });
+      continue;
+    }
     const previous = notesOnPage().slice(0, children(page).indexOf(note.get("sys:id"))).filter(isTextNote).at(-1);
     if (children(note).length && !previous) {
       note.delete("prop:" + continuationKey);
@@ -195,7 +208,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
   const groups = [...owners.keys()].sort(
     (a, b) => order.indexOf(columns.get(a)![0].get("sys:id")) - order.indexOf(columns.get(b)![0].get("sys:id")),
   );
-  return groups.flatMap((group, i) =>
+  return warnings.concat(groups.flatMap((group, i) =>
     before.get(group) === signature(group, owners.get(group))
       ? []
       : [
@@ -207,5 +220,5 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
               .join(", ")}). AFFiNE has no column block, so each column is its own note: edgeless shows them side by side, and page mode shows them stacked, one after another.`,
           },
         ],
-  );
+  ));
 }

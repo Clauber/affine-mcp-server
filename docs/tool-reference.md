@@ -154,11 +154,14 @@ including supported inline formatting and checked states. Export uses the
 parent's list marker width for indentation, so mixed list hierarchies survive
 re-import. Parsed and applied block counts include nested items. Other import
 losses remain reported; nested list structure alone no longer produces a
-flattening warning. Headings, quotes and code blocks inside a list item become
-native children of the item. A code block or heading inside a quote, and an
-image inside text, a list item, a quote or a table, stay as literal text, so
-the result reports `lossy: true` with a warning and `strict: true` refuses the
-write.
+flattening warning. Headings, quotes, code blocks, horizontal rules and later
+paragraphs inside a list item become native children of the item. The parser
+accounts for every Markdown token: anything the written blocks do not hold,
+such as a horizontal rule or code block inside a quote, or an image inside
+text, a list item, a quote or a table, gets a warning that names it, the
+result reports `lossy: true`, and `strict: true` refuses the write. A link
+alone on a line becomes a bookmark only when its label is plain text; a
+formatted label stays a paragraph with a link.
 
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline
