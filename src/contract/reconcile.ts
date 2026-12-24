@@ -344,13 +344,20 @@ function operationPlan(
       return !!block && (linkTargets().has(id) || nativeBlockState(block).length > 0 || children(block).some(carriesState));
     };
     // Everything a block and its subtree show beyond Markdown, so copies with equal signatures are interchangeable.
+    // Inline state counts with its exact ranges and a link target with its own ID, so copies whose comments
+    // select different text, or that other blocks link to, never are.
     const stateSignature = (node: MarkdownSpan): string => {
       const block = blocks.get(node.id);
+      const inline = block
+        ? [...block.entries()]
+            .filter(([, value]) => value instanceof Y.Text && value.toDelta().some((d: any) => d.attributes))
+            .map(([key, value]) => [key, (value as Y.Text).toDelta()])
+        : [];
       return JSON.stringify([
-        node.opaque ? node.id : "",
+        node.opaque || linkTargets().has(node.id) ? node.id : "",
         block ? [...nativeSnapshot(block)].map(([item, values]) => [item, [...values]]) : [],
+        inline,
         shownBefore.get(node.id) ?? "",
-        linkTargets().has(node.id),
         node.children.map(stateSignature),
       ]);
     };
