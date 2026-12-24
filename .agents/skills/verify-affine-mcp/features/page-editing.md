@@ -16,6 +16,9 @@ An agent edits page Markdown with exact search-and-replace, inserts content afte
 - `W37` permits deleting an uncaptioned image while adding a divider. Native state dropped by intended deletion must warn.
 - `W46` makes the old `append_markdown` with `strict: true` refuse an image inside a list item without writing, and keeps a heading inside a list item as the item's native child.
 - `W47` lands an old `append_markdown` after a column group that ends the page, in fetch and in page order.
+- `W48` makes the old `append_markdown` with `strict: true` refuse a horizontal rule inside a quote, alone and inside a list item, with a warning naming horizontal rules in blockquotes, and write nothing.
+- `W49` keeps a list item's later paragraph and a horizontal rule inside an item as native children with `lossy: false`.
+- `W50` keeps a bold link label and two links on one line as links with `lossy: false`.
 - Audit units cover table row backgrounds, column widths and cell annotations following content, UI numbered-list swaps, copied child-link marker removal, current UI aliases, and mentions inside collapsed toggles.
 
 ## How to get to it (user POV)

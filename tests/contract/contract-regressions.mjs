@@ -672,4 +672,54 @@ await run.check("W47-legacy-append-after-columns", "legacy append_markdown to a 
   r.assert(order.indexOf("Right") >= 0 && order.indexOf("Right") < order.indexOf("Tail"), `Tail sits before the columns in page order:\n${order}`);
 });
 
+// ---------- regressions from the 40f7b95 branch audit: every parsed token is kept or reported ----------
+
+// One strict legacy append on a fresh page; returns the page, the result and the last top-level block's children.
+async function strictAppend(r, name, markdown) {
+  const pg = await newPage(r, name, "Start.\n");
+  const out = await r.tool("append_markdown", { docId: pg.id, markdown, strict: true }, undefined, `strict append ${JSON.stringify(markdown)}`);
+  const item = r.need((await childrenOf(r, pg.id)).at(-1), "appended block");
+  const kids = item.has_children ? await childrenOf(r, item.id) : [];
+  return { pg, out, item, kids, md: await exported(r, pg.id) };
+}
+
+await run.check("W48-legacy-strict-quote-rule-refused", "legacy append_markdown strict refuses a horizontal rule inside a quote, alone and inside a list item, names it, and writes nothing", async r => {
+  for (const markdown of ["> Before\n>\n> ---\n>\n> After", "- Parent\n\n  > Before\n  >\n  > ---\n  >\n  > After"]) {
+    const pg = await newPage(r, "Quote Rule", "Start.\n");
+    const before = { blocks: await childrenOf(r, pg.id), markdown: await exported(r, pg.id) };
+    const refused = await r.call("append_markdown", { docId: pg.id, markdown, strict: true });
+    const after = { blocks: await childrenOf(r, pg.id), markdown: await exported(r, pg.id) };
+    r.output(markdown, { isError: refused.isError, payload: refused.payload, after: after.markdown });
+    r.assert(refused.isError, `strict append of ${JSON.stringify(markdown)} succeeded: ${JSON.stringify(refused.payload).slice(0, 300)}`);
+    r.assert(/Horizontal rules inside markdown blockquotes/.test(JSON.stringify(refused.payload)), `the refusal does not name horizontal rules in blockquotes: ${JSON.stringify(refused.payload).slice(0, 300)}`);
+    r.assert(JSON.stringify(after) === JSON.stringify(before), `the refused write changed the page:\n${after.markdown}`);
+  }
+});
+
+await run.check("W49-legacy-strict-list-paragraph-and-rule", "legacy append_markdown strict keeps a list item's later paragraph and a horizontal rule as native children, lossy false", async r => {
+  const para = await strictAppend(r, "List Paragraph", "- First\n\n  Second paragraph");
+  r.output("paragraph", { lossy: para.out.lossy, warnings: para.out.warnings, children: para.kids.map(b => ({ type: b.type, content: b.content })), markdown: para.md });
+  r.assert(para.out.lossy === false, `the later paragraph append was lossy: ${JSON.stringify(para.out.warnings)}`);
+  r.assert(para.kids.length === 1 && para.kids[0].content?.text === "Second paragraph", `item First has children ${JSON.stringify(para.kids.map(b => b.content))}, expected one paragraph Second paragraph`);
+  r.assert(/- First\n\n {2}Second paragraph/.test(para.md), `the paragraph is not nested under First:\n${para.md}`);
+
+  const rule = await strictAppend(r, "List Rule", "- First\n\n  ---\n\n  After");
+  r.output("rule", { lossy: rule.out.lossy, warnings: rule.out.warnings, children: rule.kids.map(b => ({ type: b.type, content: b.content })), markdown: rule.md });
+  r.assert(rule.out.lossy === false, `the rule append was lossy: ${JSON.stringify(rule.out.warnings)}`);
+  r.assert(rule.kids.length === 2 && /divider/.test(rule.kids[0].type) && rule.kids[1].content?.text === "After", `item First has children ${JSON.stringify(rule.kids.map(b => [b.type, b.content]))}, expected a divider then After`);
+  r.assert(/- First\n\n {2}---\n\n {2}After/.test(rule.md), `the divider is not nested under First:\n${rule.md}`);
+});
+
+await run.check("W50-legacy-strict-formatted-and-double-links", "legacy append_markdown strict keeps a bold link label and two links on one line as links, lossy false", async r => {
+  for (const [markdown, expected] of [
+    ["[**Docs**](https://example.com/docs)", "[**Docs**](https://example.com/docs)"],
+    ["[a](https://example.com/a) [b](https://example.com/b)", "[a](https://example.com/a) [b](https://example.com/b)"],
+  ]) {
+    const { out, item, md } = await strictAppend(r, "Links", markdown);
+    r.output(markdown, { lossy: out.lossy, warnings: out.warnings, block: { type: item.type, content: item.content }, markdown: md });
+    r.assert(out.lossy === false, `${markdown} was lossy: ${JSON.stringify(out.warnings)}`);
+    r.assert(md.includes(expected), `export lost the bold or a link of ${markdown}:\n${md}`);
+  }
+});
+
 process.exit(await run.finish({ workspaceId }));

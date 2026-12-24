@@ -88,11 +88,14 @@ async function legacyRow(r, db, cells, linkedDocTitle) {
 }
 // Opens the stored doc over the workspace socket, as the AFFiNE web app does. `edit` runs in one
 // transaction, its changes are pushed, and its return value is returned.
+// AFFiNE rate-limits sign-in, so every call reuses one session cookie.
+let storedDocCookie;
 async function withStoredDoc(docId, edit) {
   const repo = path.resolve(path.dirname(config.entry), "..");
   const load = file => import(pathToFileURL(path.join(repo, file)).href);
   const [Y, { loginWithPassword }, ws] = await Promise.all([load("node_modules/yjs/dist/yjs.mjs"), load("dist/auth.js"), load("dist/ws.js")]);
-  const { cookieHeader } = await loginWithPassword(config.baseUrl, config.email, config.password);
+  storedDocCookie ??= (await loginWithPassword(config.baseUrl, config.email, config.password)).cookieHeader;
+  const cookieHeader = storedDocCookie;
   const socket = await ws.connectWorkspaceSocket(ws.wsUrlFromGraphQLEndpoint(`${config.baseUrl}/graphql`), cookieHeader);
   try {
     await ws.joinWorkspace(socket, workspaceId);
@@ -815,6 +818,99 @@ await run.check("W45-legacy-empty-title-refused", "legacy update_database_row wi
   r.assert(same(after.row?.titleDeltas, before.row?.titleDeltas), `row text changed from ${JSON.stringify(before.row?.titleDeltas)} to ${JSON.stringify(after.row?.titleDeltas)}`);
   r.assert(after.doc_title === before.doc_title, `doc title changed from ${JSON.stringify(before.doc_title)} to ${JSON.stringify(after.doc_title)}`);
   r.assert(same(after.clocks, before.clocks), "the refused call wrote to the database doc or the row doc");
+});
+
+// ---------- round 4: promotion, column cleanup and view edits keep native state ----------
+
+// The web app stores underline, highlight and comment marks as attributes on the text they cover.
+const UNIFORM = { underline: true, background: "var(--affine-text-highlight-yellow)", "comment-w51": true };
+
+await run.check("W51-promotion-keeps-row-formatting", "title promotion moves underline, background and a comment covering a row's whole text onto its linked-page reference with no warning; mixed formatting warns native_state_dropped naming the row and attribute", async r => {
+  r.need(workspaceId, "workspace");
+  const db = await legacyDatabase(r, "Legacy formatted rows", [{ name: "Name", type: "title" }]);
+  const uniform = await legacyRow(r, db, { Name: "Sales analytics" });
+  const mixed = await legacyRow(r, db, { Name: "Mixed row" });
+  await withStoredDoc(db.docId, (doc, Y) => {
+    const blocks = doc.getMap("blocks");
+    for (const [rowId, text, length, attributes] of [[uniform.rowBlockId, "Sales analytics", 15, UNIFORM], [mixed.rowBlockId, "Mixed row", 5, { underline: true }]]) {
+      const value = new Y.Text();
+      blocks.get(rowId).set("prop:text", value);
+      value.insert(0, text);
+      value.format(0, length, attributes);
+    }
+  });
+  const res = await r.call("affine_update_data_source", promoteName(db.id));
+  r.output("result", res.payload);
+  const out = r.ok(res, "promote Name");
+  const rows = Object.fromEntries((await nativeRows(r, db.id)).map(x => [x.rowBlockId, x]));
+  const kept = rows[uniform.rowBlockId]?.titleDeltas, lost = rows[mixed.rowBlockId]?.titleDeltas;
+  r.output("row_text", { uniform: kept, mixed: lost });
+  const warnings = out.warnings ?? [];
+  r.assert(kept?.length === 1 && linkedPageIds(kept).length === 1, `the uniform row text is not one LinkedPage reference: ${JSON.stringify(kept)}`);
+  const carried = Object.fromEntries(Object.keys(UNIFORM).map(key => [key, kept[0].attributes?.[key]]));
+  r.assert(same(carried, UNIFORM), `the reference carries ${JSON.stringify(carried)}, expected ${JSON.stringify(UNIFORM)}`);
+  r.assert(linkedPageIds(lost).length === 1, `the mixed row text is not its LinkedPage reference: ${JSON.stringify(lost)}`);
+  r.assert(same(warnings.map(w => w.code), ["native_state_dropped"]), `warnings are ${JSON.stringify(warnings)}, expected one native_state_dropped for the mixed row`);
+  r.assert(warnings[0].message.includes(mixed.rowBlockId) && warnings[0].message.includes("underline"), `the warning does not name row ${mixed.rowBlockId} and underline: ${warnings[0].message}`);
+});
+
+const CONTINUATION = "prop:contractColumnContinuation";
+
+await run.check("W52-column-removal-keeps-commented-note", "removing a column group whose continuation note has comments keeps the note and its comments, warns native_state_preserved naming it, and fetch returns the text before and after", async r => {
+  r.need(f.root, "root page");
+  const [pg] = (await r.tool("affine_create_pages", { parent: { page_id: f.root.id }, pages: [page("Commented continuation", "Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n\nAfter\n")] }, SHAPES.create_pages)).pages;
+  // The web app stores a note's comment threads on the note block.
+  const noteId = await withStoredDoc(pg.id, (doc, Y) => {
+    const note = [...doc.getMap("blocks").values()].find(b => b.get(CONTINUATION));
+    if (!note) return null;
+    const comments = new Y.Map();
+    note.set("prop:comments", comments);
+    comments.set("comment-w52", true);
+    return note.get("sys:id");
+  });
+  r.need(noteId, "continuation note after the column group");
+  const fetched = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch before removal")).markdown;
+  const group = r.need(fetched.match(/<columns>[\s\S]*<\/columns>/)?.[0], `column group in:\n${fetched}`);
+  const res = await r.call("affine_update_page", { page_id: pg.id, command: "update_content", content_updates: [{ old_str: `${group}\n\n`, new_str: "" }] });
+  r.output("result", res.payload);
+  const out = r.ok(res, "remove the column group");
+  const stored = await withStoredDoc(pg.id, doc => {
+    const blocks = doc.getMap("blocks"), note = blocks.get(noteId);
+    return note && { comments: note.get("prop:comments")?.toJSON(), continuation: note.get(CONTINUATION) ?? null, text: note.get("sys:children").toArray().map(id => blocks.get(id)?.get("prop:text")?.toString()) };
+  });
+  const markdown = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch after removal")).markdown;
+  r.output("stored_note", stored ?? null);
+  r.output("markdown", markdown);
+  r.assert(stored, `note ${noteId} was deleted`);
+  r.assert(same(stored.comments, { "comment-w52": true }), `note ${noteId} lost its comments: ${JSON.stringify(stored.comments)}`);
+  r.assert(same(stored.text, ["After"]), `note ${noteId} holds ${JSON.stringify(stored.text)}, expected After`);
+  r.assert((out.warnings ?? []).some(w => w.code === "native_state_preserved" && w.message.includes(noteId)), `no native_state_preserved warning names note ${noteId}: ${JSON.stringify(out.warnings)}`);
+  r.assert(!markdown.includes("<columns>") && /Before[\s\S]*After/.test(markdown), `fetch after removal is not Before then After:\n${markdown}`);
+});
+
+await run.check("W53-update-view-keeps-title-stand-in", "affine_update_view with properties on the unpromoted pilot shape keeps the title stand-in's position, width and visibility", async r => {
+  r.need(workspaceId, "workspace");
+  const db = await legacyDatabase(r, "Legacy view edit", [{ name: "Name", type: "title" }, { name: "Stage", type: "select", options: [{ name: "Idea" }] }, { name: "Notes", type: "rich_text" }]);
+  await legacyRow(r, db, { Name: "Sales analytics", Stage: "Idea" }, ZERO_WIDTH);
+  await asTheWebAppLeftIt(db);
+  const schema = await schemaOf(r, db.id);
+  const [view] = await viewsOf(r, db.id);
+  r.need(view, "legacy view");
+  const before = await nativeColumns(r, db.id);
+  const at = v => v.columns.findIndex(c => c.id === PILOT_STAND_IN.id);
+  r.assert(before.views.every(v => at(v) >= 0 && v.columns[at(v)].width === PILOT_STAND_IN.width), `the pilot shape has no title stand-in: ${JSON.stringify(before.views.map(v => v.columns))}`);
+  await r.tool("affine_update_view", { view_id: view.view_id, properties: [{ property_id: schema.Notes.id, visible: true }, { property_id: schema.Stage.id, visible: false }] }, SHAPES.update_view);
+  const after = await nativeColumns(r, db.id);
+  const fetched = await r.tool("affine_fetch_view", { view_id: view.view_id }, SHAPES.view);
+  r.output("views", { before: before.views.map(v => v.columns), after: after.views.map(v => v.columns) });
+  r.assert(after.titleColumnId === null, `a view edit set the title column to ${after.titleColumnId}`);
+  for (const v of after.views) {
+    const was = before.views.find(x => x.id === v.id);
+    r.assert(at(v) === at(was) && same(v.columns[at(v)], was.columns[at(was)]), `view "${v.name}" title stand-in is ${JSON.stringify(v.columns[at(v)])} at ${at(v)}, was ${JSON.stringify(was.columns[at(was)])} at ${at(was)}`);
+  }
+  const order = after.views.find(v => v.id === before.views[0].id).columns.filter(c => c.id !== PILOT_STAND_IN.id).map(c => c.name);
+  r.assert(same(order, ["Notes", "Stage", "Name"]), `view order is ${JSON.stringify(order)}`);
+  r.assert(fetched.properties.find(p => p.property_id === schema.Stage.id)?.visible === false, "Stage is not hidden");
 });
 
 // The UI script opens these two databases and compares the DOM with this expected state.
