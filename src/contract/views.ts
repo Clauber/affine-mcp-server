@@ -14,7 +14,9 @@ export function viewResult(s: ContractSession, docId: string, blockId: string, v
     type: raw.mode === "kanban" ? "board" : raw.mode,
     filter: raw.contractFilter ?? null,
     sorts: raw.contractSorts ?? [],
-    group_by: raw.contractGroupBy ?? raw.groupBy?.columnId ?? null,
+    group_by: raw.groupBy
+      ? { property: raw.groupBy.columnId, hide_empty: raw.groupBy.hideEmpty ?? true, sort: raw.groupBy.sort?.desc ? "descending" : "ascending" }
+      : null,
     properties: (raw.columns ?? []).map((c: any) => ({ property_id: c.id, visible: !(c.hide ?? false) })),
   };
 }
@@ -60,18 +62,9 @@ export function buildView(block: Y.Map<any>, input: any, id: string = crypto.ran
   const columns = columnsOf(block);
   const filter = compileFilter(input.filter, columns);
   const sorts = compileSorts(input.sorts, columns);
-  const property = (key: string) => {
-    const c = columns.find((c) => c.id === key || c.name === key);
-    if (!c) invalid(`Unknown view property "${key}".`);
-    return c;
-  };
   const viewColumns = orderViewColumns(columns, input.properties);
-  const group = input.group_by
-    ? typeof input.group_by === "string"
-      ? property(input.group_by)
-      : property(input.group_by.property ?? input.group_by.property_id)
-    : null;
-  if (input.type === "board" && (!group || !propertyCodecs[columnType(group)!]?.acceptsOptions))
+  const group = groupByOf(columns, input.group_by);
+  if (input.type === "board" && (!group || !propertyCodecs[columnType(group.column)!]?.acceptsOptions))
     invalid("Board views require a select or multi_select group_by.");
   const raw = {
     id,
@@ -80,11 +73,28 @@ export function buildView(block: Y.Map<any>, input: any, id: string = crypto.ran
     columns: viewColumns,
     filter: filter.native(),
     sort: sorts.native(),
-    groupBy: group ? { columnId: group.id, name: group.type, type: "groupBy" } : null,
+    groupBy: group
+      ? { type: "groupBy", columnId: group.column.id, name: group.column.type, sort: { desc: group.desc }, hideEmpty: group.hideEmpty }
+      : null,
+    // AFFiNE 0.27.4 KanbanSingleView maps groupProperties with no fallback; a missing list hides the database.
+    groupProperties: [],
     header: { titleColumn: columns.find((c) => columnType(c) === "title")?.id ?? null, iconColumn: "type" },
     contractFilter: input.filter ?? null,
     contractSorts: input.sorts ?? [],
-    contractGroupBy: input.group_by ?? null,
   };
   return yValue(raw) as Y.Map<any>;
+}
+// group_by is a property name or ID, or {property, hide_empty?, sort?: "ascending" | "descending"}.
+// Empty groups stay hidden unless hide_empty is false, as in AFFiNE when the flag is absent.
+function groupByOf(columns: Column[], input: any) {
+  if (input == null) return null;
+  const spec = typeof input === "string" ? { property: input } : input;
+  if (typeof spec !== "object" || Array.isArray(spec)) invalid("group_by must be a property or {property, hide_empty, sort}.");
+  const key = spec.property ?? spec.property_id;
+  const column = columns.find((c) => c.id === key || c.name === key);
+  if (!column) invalid(`Unknown view property "${key}".`);
+  if (spec.hide_empty !== undefined && typeof spec.hide_empty !== "boolean") invalid("group_by.hide_empty must be a boolean.");
+  if (spec.sort !== undefined && !["ascending", "descending"].includes(spec.sort))
+    invalid("group_by.sort must be ascending or descending.");
+  return { column, hideEmpty: spec.hide_empty ?? true, desc: spec.sort === "descending" };
 }

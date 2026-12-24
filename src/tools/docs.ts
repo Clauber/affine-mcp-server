@@ -510,6 +510,15 @@ const MARKDOWN_IMPORT_KNOWN_LOSSES = [
 ] as const;
 const MARKDOWN_IMPORT_IS_LOSSY = MARKDOWN_IMPORT_KNOWN_LOSSES.length > 0;
 
+// An explicit strict=true never applies a lossy parse. Omitted strict keeps applying it with warnings.
+function parseMarkdownForImport(parsed: { markdown: string; strict?: boolean }) {
+  const result = parseMarkdownToOperations(parsed.markdown);
+  if (parsed.strict === true && result.lossy) {
+    throw new Error(`strict=true refused Markdown that would lose content; nothing was written. ${result.warnings.join(" ")}`);
+  }
+  return result;
+}
+
 const MARKDOWN_EXPORT_SUPPORTED_FLAVOURS = new Set<string>([
   "affine:paragraph",
   "affine:list",
@@ -1899,6 +1908,25 @@ export function registerDocTools(
     return noteId;
   }
 
+  // The contract's column layout splits page text into several notes (see contract/columns.ts).
+  function contractLayoutNoteIds(blocks: Y.Map<any>): { text: string[]; layout: string[] } {
+    const pageId = findBlockIdByFlavour(blocks, "affine:page");
+    const ids = pageId ? childIdsFrom(findBlockById(blocks, pageId)?.get("sys:children")) : [];
+    const notes = ids.map(id => [id, findBlockById(blocks, id)] as const).filter(([, b]) => b?.get("sys:flavour") === "affine:note");
+    return {
+      text: notes.filter(([, b]) => !b!.get("prop:contractColumnGroup") && b!.get("prop:displayMode") !== "edgeless").map(([id]) => id),
+      layout: notes.filter(([, b]) => b!.get("prop:contractColumnGroup") || b!.get("prop:contractColumnContinuation")).map(([id]) => id),
+    };
+  }
+
+  /** Default append target: the page's last text note when the contract split the page, else the main note. */
+  function appendNoteBlock(blocks: Y.Map<any>): string {
+    const notes = contractLayoutNoteIds(blocks);
+    return notes.layout.some(id => findBlockById(blocks, id)?.get("prop:contractColumnContinuation"))
+      ? notes.text[notes.text.length - 1]
+      : ensureNoteBlock(blocks);
+  }
+
   function buildDefaultNoteBackground(): Y.Map<any> {
     const map = new Y.Map<any>();
     map.set("light", "#ffffff");
@@ -2452,7 +2480,7 @@ export function registerDocTools(
         // children of the surface block, not inside a note.
         parentId = ensureSurfaceBlock(blocks);
       } else {
-        parentId = ensureNoteBlock(blocks);
+        parentId = appendNoteBlock(blocks);
       }
     }
     const parentBlock = findBlockById(blocks, parentId);
@@ -3859,6 +3887,7 @@ export function registerDocTools(
     doc: Y.Doc,
     tagOptionsById: Map<string, WorkspaceTagOption> = new Map(),
     workspaceTags?: readonly string[],
+    pageTitles: ReadonlyMap<string, string | null> = new Map(),
   ): {
     title: string;
     tags: string[];
@@ -3921,6 +3950,8 @@ export function registerDocTools(
         tableData: table?.tableData ?? null,
         tableCellDeltas: table?.tableCellDeltas ?? null,
         latex: asStringOrNull(block.get("prop:latex")),
+        pageId: asStringOrNull(block.get("prop:pageId")),
+        pageTitle: pageTitles.get(asStringOrNull(block.get("prop:pageId")) ?? "") ?? null,
       };
       blocksById.set(blockId, entry);
 
@@ -4408,6 +4439,19 @@ export function registerDocTools(
       }
       if (noteChildren.length > 0) {
         noteChildren.delete(0, noteChildren.length);
+      }
+      // Column and continuation notes hold the rest of a contract-split page, so they go too.
+      const pageBlock = findBlockById(blocks, findBlockIdByFlavour(blocks, "affine:page") ?? "");
+      const pageChildren = pageBlock?.get("sys:children");
+      for (const layoutId of contractLayoutNoteIds(blocks).layout) {
+        for (const id of [layoutId, ...collectDescendantBlockIds(blocks, childIdsFrom(findBlockById(blocks, layoutId)?.get("sys:children")))]) {
+          if (findBlockById(blocks, id)) removedCount += 1;
+          blocks.delete(id);
+        }
+        if (pageChildren instanceof Y.Array) {
+          const at = childIdsFrom(pageChildren).indexOf(layoutId);
+          if (at >= 0) pageChildren.delete(at, 1);
+        }
       }
     }
 
@@ -6186,12 +6230,14 @@ export function registerDocTools(
       let tagOptionsById = new Map<string, WorkspaceTagOption>();
       let workspaceTags: string[] | undefined;
       let registered = false;
+      let pageTitles = new Map<string, string | null>();
       const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
       if (workspaceSnapshot.missing) {
         const workspaceDoc = new Y.Doc();
         Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
         const workspaceMeta = workspaceDoc.getMap("meta");
         tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
+        pageTitles = new Map(getWorkspacePageEntries(workspaceMeta).map(page => [page.id, page.title]));
         const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
         if (workspacePage) {
           workspaceTags = getStringArray(workspacePage.tagsArray);
@@ -6235,6 +6281,7 @@ export function registerDocTools(
         tableCellDeltas?: TextDelta[][][];
         tableColumnWidths?: Array<number | null>;
         linkedDocIds: string[];
+        linkedDocs: Array<{ docId: string; title: string | null }>;
         checked: boolean | null;
         language: string | null;
         preview: boolean | null;
@@ -6257,7 +6304,11 @@ export function registerDocTools(
         const textValue = asText(propText);
         const deltas = richTextValueToDeltas(propText) ?? [];
         const table = flavour === "affine:table" ? extractTableData(raw) : null;
-        const linkedDocIds = extractLinkedPageRefs(propText);
+        // A linked-doc or synced-doc card names its target in prop:pageId, not in text.
+        const cardTarget = flavour === "affine:embed-linked-doc" || flavour === "affine:embed-synced-doc"
+          ? asStringOrNull(raw.get("prop:pageId"))
+          : null;
+        const linkedDocIds = cardTarget ? [cardTarget] : extractLinkedPageRefs(propText);
         const language = raw.get("prop:language");
         const preview = raw.get("prop:preview");
         const checked = raw.get("prop:checked");
@@ -6283,6 +6334,7 @@ export function registerDocTools(
             tableColumnWidths: table.columnWidths,
           } : {}),
           linkedDocIds,
+          linkedDocs: linkedDocIds.map(docId => ({ docId, title: pageTitles.get(docId) ?? null })),
           checked: typeof checked === "boolean" ? checked : null,
           language: typeof language === "string" ? language : null,
           preview: typeof preview === "boolean" ? preview : null,
@@ -6316,7 +6368,7 @@ export function registerDocTools(
       // If includeMarkdown is requested, reuse the same render path as export_doc_markdown
       let markdown: string | undefined;
       if (parsed.includeMarkdown) {
-        const collected = collectDocForMarkdown(doc, new Map(), workspaceTags);
+        const collected = collectDocForMarkdown(doc, new Map(), workspaceTags, pageTitles);
         const rendered = renderBlocksToMarkdown({
           rootBlockIds: collected.rootBlockIds,
           blocksById: collected.blocksById,
@@ -7038,12 +7090,14 @@ export function registerDocTools(
       await joinWorkspace(socket, workspaceId);
       let tagOptionsById = new Map<string, WorkspaceTagOption>();
       let workspaceTags: string[] | undefined;
+      let pageTitles = new Map<string, string | null>();
       const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
       if (workspaceSnapshot.missing) {
         const wsDoc = new Y.Doc();
         Y.applyUpdate(wsDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
         const workspaceMeta = wsDoc.getMap("meta");
         tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
+        pageTitles = new Map(getWorkspacePageEntries(workspaceMeta).map(page => [page.id, page.title]));
         const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
         if (workspacePage) {
           workspaceTags = getStringArray(workspacePage.tagsArray);
@@ -7070,7 +7124,7 @@ export function registerDocTools(
 
       const doc = new Y.Doc();
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-      const collected = collectDocForMarkdown(doc, tagOptionsById, workspaceTags);
+      const collected = collectDocForMarkdown(doc, tagOptionsById, workspaceTags, pageTitles);
       const rendered = renderBlocksToMarkdown({
         rootBlockIds: collected.rootBlockIds,
         blocksById: collected.blocksById,
@@ -7221,7 +7275,7 @@ export function registerDocTools(
     parentDocId?: string;
     folderId?: string;
   }) => {
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
+    const parsedMarkdown = parseMarkdownForImport(parsed);
     let operations = [...parsedMarkdown.operations];
     let title = (parsed.title ?? "").trim();
     if (!title && operations.length > 0) {
@@ -7314,7 +7368,7 @@ export function registerDocTools(
       folderLinked: folderPlacement.folderLinked,
       folderNodeId: folderPlacement.folderNodeId,
       warnings,
-      lossy: MARKDOWN_IMPORT_IS_LOSSY || parsedMarkdown.lossy || applied.skippedCount > 0,
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0,
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7351,7 +7405,7 @@ export function registerDocTools(
         workspaceId: WorkspaceId.optional(),
         title: z.string().optional(),
         markdown: MarkdownContent.describe("Markdown content to import"),
-        strict: z.boolean().optional(),
+        strict: z.boolean().optional().describe("true refuses Markdown that would lose content and writes nothing; omitted applies it and reports lossy with warnings"),
         parentDocId: z.string().optional().describe("If provided, the new doc is automatically embedded into this parent doc as a linked child (visible in sidebar)."),
         folderId: z.string().optional().describe("Optional folder ID to place the doc in. Use list_organize_nodes to find folder IDs."),
       },
@@ -7430,7 +7484,7 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
+    const parsedMarkdown = parseMarkdownForImport(parsed);
     const applied = await applyMarkdownOperationsInternal({
       workspaceId,
       docId: parsed.docId,
@@ -7451,7 +7505,7 @@ export function registerDocTools(
       appendedCount: applied.appendedCount,
       blockIds: applied.blockIds,
       warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings),
-      lossy: MARKDOWN_IMPORT_IS_LOSSY || parsedMarkdown.lossy || applied.skippedCount > 0,
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0,
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7470,7 +7524,7 @@ export function registerDocTools(
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         markdown: MarkdownContent.describe("Markdown content to append"),
-        strict: z.boolean().optional(),
+        strict: z.boolean().optional().describe("true refuses Markdown that would lose content and writes nothing; omitted applies it and reports lossy with warnings"),
         placement: z
           .object({
             parentId: z.string().optional(),
@@ -7497,7 +7551,7 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
+    const parsedMarkdown = parseMarkdownForImport(parsed);
     if (parsedMarkdown.operations.length === 0 && parsed.allowEmpty !== true) {
       throw new Error(
         "Refusing to replace the document with empty Markdown. Pass allowEmpty=true to confirm clearing the main note.",
@@ -7525,7 +7579,7 @@ export function registerDocTools(
       docId: parsed.docId,
       replaced: true,
       warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings),
-      lossy: MARKDOWN_IMPORT_IS_LOSSY || parsedMarkdown.lossy || applied.skippedCount > 0,
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0,
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7544,7 +7598,7 @@ export function registerDocTools(
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         markdown: MarkdownContent.describe("Markdown content to replace with"),
-        strict: z.boolean().optional(),
+        strict: z.boolean().optional().describe("true refuses Markdown that would lose content and writes nothing; omitted applies it and reports lossy with warnings"),
         allowEmpty: z.boolean().optional().describe("Set true to explicitly allow clearing the main note when Markdown produces no blocks."),
       },
     },
@@ -9124,6 +9178,10 @@ export function registerDocTools(
       const linkedTitle = titleValue === null
         ? ""
         : (typeof titleValue === "string" ? titleValue : titleValue.map(delta => delta.insert).join("")).trim();
+      // The rename would fail after the cells were pushed, so a missing linked doc fails before any write.
+      if (linkedDocId && linkedTitle && !workspacePageById(await loadWorkspaceMetadataDoc(ctx.socket, workspaceId), linkedDocId)) {
+        throw new Error(`Row '${parsed.rowBlockId}' links to document ${linkedDocId}, which is not in workspace ${workspaceId}; nothing was written.`);
+      }
       if (parsed.linkedDocId) {
         rowBlock.set("prop:text", makeLinkedDocText(parsed.linkedDocId));
       } else if (titleValue !== null && !linkedDocId) {

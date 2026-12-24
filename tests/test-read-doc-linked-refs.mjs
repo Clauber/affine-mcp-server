@@ -273,6 +273,50 @@ async function main() {
     expectTruthy(plainBlock, "plain paragraph block");
     expectDeepEqual(plainBlock.linkedDocIds, [], "plain paragraph linkedDocIds");
 
+    // AEK-415: linked-doc and synced-doc cards name their target page and its title in place.
+    const linkedCard = await call("append_block", { workspaceId, docId: hostDocId, type: "embed_linked_doc", pageId: firstTargetDocId });
+    const syncedCard = await call("append_block", { workspaceId, docId: hostDocId, type: "embed_synced_doc", pageId: secondTargetDocId });
+    await call("append_block", { workspaceId, docId: hostDocId, type: "paragraph", text: "After cards" });
+    const cardRead = await readUntil(workspaceId, hostDocId, result =>
+      result?.blocks?.some(block => block.id === syncedCard.blockId), "read_doc cards");
+    const cards = cardRead.blocks.filter(block => [linkedCard.blockId, syncedCard.blockId].includes(block.id));
+    expectDeepEqual(cards.map(block => block.id), [linkedCard.blockId, syncedCard.blockId], "cards in document order");
+    expectDeepEqual(cards.map(block => block.linkedDocIds), [[firstTargetDocId], [secondTargetDocId]], "card linkedDocIds");
+    expectDeepEqual(cards.map(block => block.linkedDocs), [
+      [{ docId: firstTargetDocId, title: "Linked Target One" }],
+      [{ docId: secondTargetDocId, title: "Linked Target Two" }],
+    ], "card linkedDocs with titles");
+
+    const exported = (await call("export_doc_markdown", { workspaceId, docId: hostDocId })).markdown;
+    const order = [
+      "Plain paragraph",
+      `[Linked Target One](LinkedPage:${firstTargetDocId})`,
+      `[Linked Target Two](LinkedPage:${secondTargetDocId})`,
+      "After cards",
+    ].map(part => exported.indexOf(part));
+    expectTruthy(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `export keeps each card's target in place:\n${exported}`);
+
+    const fetchMarkdown = async () => (await call("affine_fetch", { workspace_id: workspaceId, id: hostDocId })).markdown;
+    const fetched = await fetchMarkdown();
+    const firstAt = fetched.indexOf(`title="Linked Target One"`), secondAt = fetched.indexOf(`title="Linked Target Two"`);
+    expectTruthy(firstAt > fetched.indexOf("Plain paragraph") && secondAt > firstAt && fetched.indexOf("After cards") > secondAt,
+      `fetch keeps each card's target in place:\n${fetched}`);
+    expectTruthy(fetched.includes(firstTargetDocId) && fetched.includes(secondTargetDocId), "fetch names both target doc IDs");
+
+    // The card form round-trips through update_content and replace_content without loss or duplication.
+    const cardIds = async () => (await call("read_doc", { workspaceId, docId: hostDocId })).blocks
+      .filter(block => ["affine:embed-linked-doc", "affine:embed-synced-doc"].includes(block.flavour)).map(block => block.id);
+    const span = fetched.slice(fetched.indexOf("Plain paragraph"), fetched.indexOf("After cards") + "After cards".length);
+    await call("affine_update_page", {
+      workspace_id: workspaceId, page_id: hostDocId, command: "update_content",
+      content_updates: [{ old_str: span, new_str: span.replace("Plain paragraph", "Plain paragraph edited").replace(/After cards$/, "After cards edited") }],
+    });
+    expectDeepEqual(await cardIds(), [linkedCard.blockId, syncedCard.blockId], "update_content keeps both cards once");
+    const edited = await fetchMarkdown();
+    await call("affine_update_page", { workspace_id: workspaceId, page_id: hostDocId, command: "replace_content", new_str: edited });
+    expectDeepEqual(await cardIds(), [linkedCard.blockId, syncedCard.blockId], "replace_content keeps both cards once");
+    expectDeepEqual(await fetchMarkdown(), edited, "replace_content with fetched Markdown changes nothing");
+
     console.log();
     console.log("=== read_doc LinkedPage reference integration test passed ===");
   } finally {

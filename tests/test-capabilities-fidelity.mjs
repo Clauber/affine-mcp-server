@@ -141,7 +141,8 @@ async function main() {
       markdown: markdownInput,
     });
     expectTruthy(imported?.docId, 'create_doc_from_markdown docId');
-    expectEqual(imported?.lossy, true, 'create_doc_from_markdown lossy');
+    // Whitespace normalization is advertised in knownLosses; lossy marks dropped content and always has a warning.
+    expectEqual(imported?.lossy, false, 'create_doc_from_markdown lossy');
     expectEqual(imported?.stats?.skippedBlocks, 0, 'create_doc_from_markdown skippedBlocks');
     expectEqual(imported?.stats?.removedBlocks, 0, 'create_doc_from_markdown removedBlocks');
 
@@ -166,7 +167,7 @@ async function main() {
       docId: replacementDoc.docId,
       markdown: 'Replacement paragraph.',
     });
-    expectEqual(replaced?.lossy, true, 'replace_doc_with_markdown lossy');
+    expectEqual(replaced?.lossy, false, 'replace_doc_with_markdown lossy');
     expectEqual(replaced?.stats?.skippedBlocks, 0, 'replace skippedBlocks');
     expectTruthy(replaced?.stats?.removedBlocks >= 1, 'replace removedBlocks');
     expectTruthy(replaced?.stats?.removedEmptyParagraphs >= 1, 'replace removedEmptyParagraphs');
@@ -180,7 +181,46 @@ async function main() {
       docId: replacementDoc.docId,
       markdown: 'Appended paragraph.',
     });
-    expectEqual(appended?.lossy, true, 'append_markdown lossy');
+    expectEqual(appended?.lossy, false, 'append_markdown lossy');
+    expectEqual(appended?.warnings?.length, 0, 'append_markdown warnings');
+
+    // AEK-415: each numbered item holds a quote with a link; strict=true must keep them as native children.
+    const quoteItems = [1, 2, 3].map(n =>
+      `${n}. Pain point ${n}\n\n   > "Review ${n}." Source: [review ${n}](https://example.com/review-${n})`,
+    ).join('\n\n');
+    const nestedList = '- Plan A\n  - Step A1\n  - Step A2\n- Plan B\n  - Step B1';
+    // The Notion export shape: inline HTML titles, <br /> inside each quote, escaped pipes, tab indents.
+    const notionItems = [1, 2, 3].map(n =>
+      `${n}. <b>Title ${n} \\| role \\| date</b>\n\t> Quoted line ${n}<br />Source: [https://example.com/${n}](https://example.com/${n})`,
+    ).join('\n');
+    for (const [name, markdown, quotes, links, children] of [
+      ['quotes', quoteItems, 3, 3, 3],
+      ['notion html quotes', notionItems, 3, 3, 3],
+      ['nested list', nestedList, 0, 0, 3],
+    ]) {
+      const target = await call('create_doc', { workspaceId, title: `List children ${name}`, content: '' });
+      const result = await call('append_markdown', { workspaceId, docId: target.docId, markdown, strict: true });
+      expectEqual(result?.lossy, false, `${name}: strict append lossy`);
+      expectEqual(result?.warnings?.length, 0, `${name}: strict append warnings`);
+      const read = await call('read_doc', { workspaceId, docId: target.docId });
+      const blocks = read?.blocks ?? [];
+      const lists = blocks.filter(block => block.flavour === 'affine:list');
+      const nativeChildren = lists.flatMap(list => list.childIds ?? []).map(id => blocks.find(block => block.id === id));
+      expectEqual(nativeChildren.length, children, `${name}: native children under list items`);
+      expectEqual(nativeChildren.filter(block => block?.type === 'quote').length, quotes, `${name}: native quote children`);
+      const exported = await call('export_doc_markdown', { workspaceId, docId: target.docId });
+      expectEqual((exported.markdown.match(/^ {3}> /gm) ?? []).length, quotes, `${name}: exported nested quotes`);
+      expectEqual((exported.markdown.match(/\]\(https:/g) ?? []).length, links, `${name}: exported links`);
+    }
+
+    const refused = await client.callTool({
+      name: 'append_markdown',
+      arguments: { workspaceId, docId: replacementDoc.docId, markdown: '> Reasons:\n> - first\n> - second', strict: true },
+    }, undefined, { timeout: TOOL_TIMEOUT_MS });
+    expectTruthy(refused?.isError, 'strict=true refuses a lossy quote that holds a list');
+    expectTruthy(/Lists inside markdown blockquotes/.test(refused?.content?.[0]?.text ?? ''), 'strict refusal names the loss');
+    const afterRefusal = await call('export_doc_markdown', { workspaceId, docId: replacementDoc.docId });
+    expectTruthy(!afterRefusal.markdown.includes('Reasons'), 'strict refusal writes nothing');
 
     const doc = await call('create_doc', {
       workspaceId,

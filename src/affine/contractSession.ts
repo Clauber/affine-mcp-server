@@ -17,6 +17,7 @@ import { makeWorkspacePageEntry, pageIsTrashed } from "./metadata.js";
 import { invalid, missing } from "../contract/errors.js";
 import { parseContractRef, formatContractRef, type ContractRef } from "../contract/ids.js";
 import { yValue } from "../contract/schema.js";
+import { blobLookup, completePendingFiles, type BlobLookup } from "../contract/attachments.js";
 export type LoadedDoc = {
   doc: Y.Doc;
   blocks: Y.Map<any>;
@@ -99,6 +100,20 @@ export function ensureNote(blocks: Y.Map<any>, prepared?: Y.Map<any>) {
   return note;
 }
 
+/** The note that ends the page text: column layout splits the page into several text notes. */
+export function pageEndNote(blocks: Y.Map<any>) {
+  const first = ensureNote(blocks);
+  const text = children(pageFor(blocks))
+    .map((id) => blocks.get(id))
+    .filter(
+      (b) =>
+        b?.get("sys:flavour") === "affine:note" &&
+        !b.get("prop:contractColumnGroup") &&
+        b.get("prop:displayMode") !== "edgeless",
+    );
+  return text.at(-1) ?? first;
+}
+
 export function pageFor(blocks: Y.Map<any>) {
   for (const b of blocks.values()) if (b.get("sys:flavour") === "affine:page") return b as Y.Map<any>;
   return missing("Page root not found.");
@@ -123,6 +138,7 @@ export class ContractSession {
   writeAttempts = 0;
   readonly loaded = new Map<string, LoadedDoc>();
   resolveFile: (reference: string) => string = (reference) => reference.replace(/^file:\/\//, "");
+  blobs?: BlobLookup;
   private constructor(
     readonly gql: GraphQLClient,
     readonly workspaceId: string,
@@ -228,6 +244,7 @@ export class ContractSession {
   async save(docId: string) {
     const loaded = this.loaded.get(docId);
     if (!loaded) return;
+    await completePendingFiles(loaded.blocks, (this.blobs ??= blobLookup(this.gql, this.workspaceId)));
     const update = loaded.fresh ? Y.encodeStateAsUpdate(loaded.doc) : loaded.capture.finish();
     this.writeAttempts++;
     await (loaded.fresh ? pushDocUpdate : pushPageDocUpdate)(

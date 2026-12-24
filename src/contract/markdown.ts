@@ -9,6 +9,7 @@ import { attach, children, newBlock, pageFor, textValue, type ContractSession } 
 import { invalid, type Warning } from "./errors.js";
 import { plain } from "./properties.js";
 import { normalizeBlockUrl } from "../urlSafety.js";
+import { pendingFile } from "./attachments.js";
 export type ContractBlock = {
   type: string;
   text?: string;
@@ -21,6 +22,11 @@ export type ContentUpdate = {
   replace_all_matches?: boolean;
 };
 const padding = (text: string) => [text.match(/^\s*/)?.[0] ?? "", text.match(/\s*$/)?.[0] ?? ""];
+// Tag attributes hold free text such as a caption, so quotes and angle brackets are entities.
+const escapeAttribute = (text: string) =>
+  text.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const unescapeAttribute = (text: string) =>
+  text.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 const attrs = (s: string) => Object.fromEntries([...s.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
 /** Inline Yjs attributes that Markdown can express; every other attribute is native-only state. */
 export const inlineMarkdownAttributes = new Set(["bold", "italic", "strike", "code", "link", "reference", "latex"]);
@@ -302,7 +308,8 @@ export function parseContractMarkdown(
       const columns = columnBodies.map((column) => parseContractMarkdown(column, session, preservedTokens));
       const columnPadding = columnBodies.map(padding);
       result.push({ type: "columns", columns, columnPadding });
-    } else if (tag === "file") result.push({ type: "file", source: at.src, name: body });
+    } else if (tag === "file")
+      result.push({ type: "file", source: at.src, name: body, caption: at.caption && unescapeAttribute(at.caption) });
     else result.push({ type: "database", url: at.url, text: body });
     start = closing.lastIndex;
     special.lastIndex = start;
@@ -414,6 +421,8 @@ export function insertContractBlocks(
           size: 0,
           type: o.content_type ?? "application/octet-stream",
           style: "horizontalThin",
+          caption: o.caption || undefined,
+          [pendingFile]: true,
         });
         break;
       case "link":
@@ -726,7 +735,8 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
             : "file://" + sourceId;
       let content: string;
       if (type === "affine:attachment") {
-        content = `<file src="${mediaUrl}">${block.get("prop:name") ?? "file"}</file>`;
+        const caption = block.get("prop:caption");
+        content = `<file src="${mediaUrl}"${caption ? ` caption="${escapeAttribute(caption)}"` : ""}>${block.get("prop:name") ?? "file"}</file>`;
       } else if (type === "affine:image") {
         const alt = block.get("prop:caption") ?? "";
         content = sourceId
@@ -735,6 +745,12 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
             : canonicalInline(renderMarkdownImage(alt, mediaUrl) ?? "")
           : "";
         if (!content) node.opaque = true;
+      } else if (type === "affine:embed-linked-doc" || type === "affine:embed-synced-doc") {
+        // A card has no Markdown form, so it stays a protected token that names its target page in place.
+        const pageId = String(block.get("prop:pageId") ?? ""),
+          title = String(session.pages?.().find((page) => page.get("id") === pageId)?.get("title") ?? "");
+        node.opaque = true;
+        content = `<!-- unsupported: flavour=${type} blockId=${id} page="${pageId && session.format({ kind: "page", docId: pageId }).url}" title="${escapeAttribute(title)}" -->`;
       } else if (type === "affine:code") {
         const raw = text?.toString() ?? "";
         const length = Math.max(3, ...[...raw.matchAll(/`+/g)].map((m) => m[0].length + 1));

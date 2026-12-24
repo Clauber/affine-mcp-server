@@ -460,6 +460,15 @@ function parseTable(tokens: TokenLike[], start: number, end: number): {
   };
 }
 
+// A quote is one native paragraph, so these blocks keep their text but lose their structure.
+const QUOTE_FLATTENED_BLOCKS: Record<string, string> = {
+  bullet_list_open: "Lists",
+  ordered_list_open: "Lists",
+  table_open: "Tables",
+  blockquote_open: "Nested blockquotes",
+  heading_open: "Headings",
+};
+
 function collectQuoteText(
   tokens: TokenLike[],
   start: number,
@@ -500,6 +509,11 @@ function collectQuoteText(
       lines.push(AFFINE_INLINE_LATEX_NODE);
       firstLine = false;
     }
+    const flattened = QUOTE_FLATTENED_BLOCKS[token.type];
+    if (flattened) {
+      state.unsupportedCount += 1;
+      addWarning(state, `${flattened} inside markdown blockquotes were flattened to quote text.`);
+    }
   }
 
   return { text: lines.join("\n"), deltas: allDeltas };
@@ -537,42 +551,51 @@ function parseList(
       let itemText = "";
       let itemDeltas: TextDelta[] = [];
       const nestedOperations: MarkdownOperation[] = [];
-      let hasNestedList = false;
 
       let cursor = i + 1;
       while (cursor < close) {
         const current = tokens[cursor];
         if (current.type === "inline") {
-          if (hasNestedList && current.content.trim()) {
-            state.unsupportedCount += 1;
-            addWarning(state, "List item text after a nested list was moved before its child items.");
+          const deltas = renderInline(current.children ?? []);
+          if (nestedOperations.length > 0) {
+            // Text after a child block stays after it, as a native paragraph child.
+            const text = deltaToText(deltas);
+            if (text) nestedOperations.push({ type: "paragraph", text, deltas });
+          } else {
+            if (itemDeltas.length > 0) {
+              itemDeltas.push({ insert: "\n" });
+            }
+            itemDeltas.push(...deltas);
+            itemText = deltaToText(itemDeltas);
           }
-          if (itemDeltas.length > 0) {
-            itemDeltas.push({ insert: "\n" });
-          }
-          itemDeltas.push(...renderInline(current.children ?? []));
-          itemText = deltaToText(itemDeltas);
         }
 
         if (current.type === "math_block" && appendContainedDisplayMath(itemDeltas, current, state)) {
-          if (hasNestedList) {
+          if (nestedOperations.length > 0) {
             state.unsupportedCount += 1;
             addWarning(state, "List item text after a nested list was moved before its child items.");
           }
           itemText = deltaToText(itemDeltas);
         }
 
-        if (current.type === "fence" || current.type === "code_block") {
-          state.unsupportedCount += 1;
-          addWarning(state, "Code blocks inside markdown list items were ignored.");
+        // AFFiNE 0.27.4 accepts paragraph, quote, callout and code blocks under affine:list,
+        // so these become native children in source order.
+        if (["blockquote_open", "fence", "code_block", "html_block"].includes(current.type)) {
+          const blockClose = current.type === "blockquote_open"
+            ? findMatchingToken(tokens, cursor, "blockquote_open", "blockquote_close")
+            : cursor;
+          if (blockClose < 0 || blockClose > close) {
+            state.unsupportedCount += 1;
+            addWarning(state, "Malformed blockquote inside a markdown list item was ignored.");
+            break;
+          }
+          nestedOperations.push(...parseBlocks(tokens, cursor, blockClose + 1, state));
+          cursor = blockClose + 1;
+          continue;
         }
         if (current.type === "table_open") {
           state.unsupportedCount += 1;
           addWarning(state, "Tables inside markdown list items were flattened to list item text.");
-        }
-        if (current.type === "blockquote_open") {
-          state.unsupportedCount += 1;
-          addWarning(state, "Blockquotes inside markdown list items were flattened to list item text.");
         }
         if (current.type === "hr") {
           state.unsupportedCount += 1;
@@ -591,7 +614,6 @@ function parseList(
             addWarning(state, "Malformed nested list was ignored.");
             break;
           }
-          hasNestedList = true;
           const nestedStyle = current.type === "ordered_list_open" ? "numbered" : "bulleted";
           nestedOperations.push(...parseList(tokens, cursor + 1, nestedClose, nestedStyle, state));
           cursor = nestedClose + 1;
@@ -839,6 +861,18 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         i += 1;
         break;
     }
+  }
+}
+
+// Parses a token range as top-level blocks and returns them instead of appending to the document.
+function parseBlocks(tokens: TokenLike[], start: number, end: number, state: ParseState): MarkdownOperation[] {
+  const outer = state.operations;
+  state.operations = [];
+  try {
+    parseTokens(tokens, start, end, state);
+    return state.operations;
+  } finally {
+    state.operations = outer;
   }
 }
 

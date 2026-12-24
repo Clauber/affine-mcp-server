@@ -133,10 +133,21 @@ export async function promoteTitleRows(
         typed;
     let docId = rowDocId(row),
       title = name;
-    const entry = docId ? session.pages().find((p) => p.get("id") === docId) : undefined,
-      current = visibleText(String(entry?.get("title") ?? ""));
-    if (docId && !entry)
+    const linkedEntry = docId ? session.pages().find((p) => p.get("id") === docId) : undefined;
+    // Row pages are saved before the host, so a retry after a failed host save finds the page
+    // the earlier run made for this row instead of making a second one.
+    const adopted = linkedEntry
+      ? undefined
+      : session
+          .pages()
+          .find((p) => p.get("contractRowId") === rowId && p.get("contractParent")?.data_source_id === dbId && !pageIsTrashed(p));
+    if (docId && !linkedEntry)
       warnings.push({ code: "row_page_missing", message: `Row ${rowId} linked to missing page ${docId}. It now links to a new page.` });
+    if (adopted) docId = adopted.get("id");
+    const entry = linkedEntry ?? adopted,
+      current = visibleText(String(entry?.get("title") ?? ""));
+    if (adopted && !name)
+      warnings.push({ code: "row_title_defaulted", message: `Row ${rowId} had an empty ${column.name}; its page ${docId} is titled "Untitled".` });
     if (entry && current) {
       if (name && name !== current)
         warnings.push({

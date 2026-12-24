@@ -358,7 +358,9 @@ function testDisplayMathInsideListsReportsInlineConversion() {
     const blocksById = new Map([[list.id, list], [equation.id, equation]]);
     if (deep) blocksById.set(body.id, body);
     const rendered = renderBlocksToMarkdown({ rootBlockIds: [list.id], blocksById });
-    assert.equal(rendered.markdown, `${marker} Listed text\n${deep ? 'Continuation\n' : ''}$$\nx^2\n$$`);
+    // Child blocks sit at the item's content column, so re-import keeps them inside the item.
+    const pad = ' '.repeat(type === 'numbered' ? 3 : 2);
+    assert.equal(rendered.markdown, `${marker} Listed text\n\n${deep ? `${pad}Continuation\n` : ''}${pad}$$\n${pad}x^2\n${pad}$$`);
     const operation = onlyOperation(rendered.markdown);
     assert.equal(operation.type, 'list');
     assert.equal(operation.style, type);
@@ -380,9 +382,9 @@ function testDisplayMathInsideListsReportsInlineConversion() {
     });
     assert.ok(inline.markdown.endsWith(`$$${inlineLatex}$$`));
     const parsedInline = parseMarkdownToOperations(inline.markdown);
-    assert.deepEqual(parsedInline.operations.map(operation => operation.type), ['list', 'latex']);
-    assert.deepEqual(parsedInline.operations[1], { type: 'latex', latex: inlineLatex });
-    assert.equal(inline.lossy, true, 'one-line double-dollar math in a list child becomes a root display block');
+    assert.deepEqual(parsedInline.operations.map(operation => operation.type), ['list']);
+    assert.deepEqual(latexValues(parsedInline.operations[0].deltas).at(-1), inlineLatex);
+    assert.equal(inline.lossy, true, 'one-line double-dollar math in a list child is re-read as display math');
     assert.equal(inline.stats.unsupportedCount, 1);
     assert.equal(inline.warnings.length, 1);
     assert.match(inline.warnings[0], /inline math.*display math block/);
@@ -408,10 +410,10 @@ function testDisplayMathInsideListLayoutReportsRelocation() {
     rootBlockIds: [list.id],
     blocksById: new Map([list, note, body, equation].map(block => [block.id, block])),
   });
-  assert.equal(rendered.markdown, '- Listed text\nContinuation\n\n$$\nx^2\n$$');
+  assert.equal(rendered.markdown, '- Listed text\n\n  Continuation\n\n  $$\n  x^2\n  $$');
   const parsed = parseMarkdownToOperations(rendered.markdown);
-  assert.deepEqual(parsed.operations.map(operation => operation.type), ['list', 'latex']);
-  assert.deepEqual(parsed.operations[1], { type: 'latex', latex: 'x^2' });
+  assert.deepEqual(parsed.operations.map(operation => operation.type), ['list']);
+  assert.deepEqual(latexValues(parsed.operations[0].deltas), ['x^2']);
   assert.equal(rendered.lossy, true);
   assert.equal(rendered.stats.unsupportedCount, 1);
   assert.equal(rendered.stats.unsupportedInlineAttributeCount, 0);
@@ -432,11 +434,16 @@ function testNearestMathContainerControlsLoss() {
     const equation = markdownBlock({ id: 'equation', parentId: inner.id, flavour: 'affine:latex', type: null, latex: 'x^2' });
     const blocksById = new Map([[outer.id, outer], [inner.id, inner], [equation.id, equation]]);
     const rendered = renderBlocksToMarkdown({ rootBlockIds: [outer.id], blocksById });
-    assert.equal(rendered.markdown, `${outerQuote ? '> Quoted text\n- Listed text' : '- Listed text\n> Quoted text'}\n$$\nx^2\n$$`);
+    assert.equal(rendered.markdown, outerQuote
+      ? '> Quoted text\n- Listed text\n  $$\n  x^2\n  $$'
+      : '- Listed text\n\n  > Quoted text\n  $$\n  x^2\n  $$');
     const parsed = parseMarkdownToOperations(rendered.markdown);
-    assert.deepEqual(parsed.operations.map(operation => operation.type), outerQuote ? ['quote', 'list'] : ['list', 'quote', 'latex']);
+    assert.deepEqual(parsed.operations.map(operation => operation.type), outerQuote ? ['quote', 'list'] : ['list']);
     if (outerQuote) assert.deepEqual(latexValues(parsed.operations[1].deltas), ['x^2']);
-    else assert.deepEqual(parsed.operations[2], { type: 'latex', latex: 'x^2' });
+    else {
+      assert.equal(parsed.operations[0].children[0].type, 'quote');
+      assert.deepEqual(latexValues(parsed.operations[0].deltas), ['x^2']);
+    }
     assert.equal(rendered.lossy, true);
     assert.equal(rendered.stats.unsupportedCount, 1);
     assert.equal(rendered.warnings.length, 1);

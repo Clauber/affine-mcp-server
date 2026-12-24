@@ -492,11 +492,15 @@ function renderBlock(
       ];
 
       for (const childId of children) {
-        const child = state.blocksById.get(childId);
-        const nextIndent = child?.flavour === "affine:list" ? contentIndent : listIndent;
-        const rendered = renderBlock(childId, nextIndent, state, container === "callout" ? container : "list");
-        if (rendered.lines.length > 0) {
+        const isList = state.blocksById.get(childId)?.flavour === "affine:list";
+        const rendered = renderBlock(childId, isList ? contentIndent : 0, state, container === "callout" ? container : "list");
+        if (rendered.lines.length === 0) continue;
+        if (isList) {
           lines.push(...rendered.lines);
+        } else {
+          // Other child blocks sit at the item's content column after a blank line, so
+          // re-import keeps them inside the item instead of ending the list.
+          lines.push("", ...rendered.lines.map(line => line ? " ".repeat(contentIndent) + line : line));
         }
       }
 
@@ -561,6 +565,23 @@ function renderBlock(
         return { lines: [escapeMarkdownPlainText(label)], isList: false };
       }
       return { lines: [markdownLink], isList: false };
+    }
+
+    case "affine:embed-linked-doc":
+    case "affine:embed-synced-doc": {
+      const pageId = (block.pageId ?? "").trim();
+      const link = pageId
+        ? renderMarkdownLink((block.pageTitle ?? "").trim() || pageId, `LinkedPage:${pageId}`)
+        : null;
+      const kind = flavour === "affine:embed-linked-doc" ? "Linked-doc" : "Synced-doc";
+      state.unsupportedCount += 1;
+      if (link === null) {
+        addWarning(state, `${kind} card '${blockId}' had no target page and was skipped.`);
+        return { lines: [], isList: false };
+      }
+      // The target stays readable in place; Markdown has no card, so re-import makes an inline page link.
+      addWarning(state, `${kind} card '${blockId}' to page '${pageId}' was exported as a page link; Markdown re-import creates an inline page link, not a card.`);
+      return { lines: [link], isList: false };
     }
 
     case "affine:image": {

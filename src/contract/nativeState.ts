@@ -2,6 +2,8 @@ import * as Y from "yjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { inlineMarkdownAttributes } from "./markdown.js";
 import { parentLinkMarker } from "./keys.js";
+import { pendingFile } from "./attachments.js";
+import { continuationKey } from "./columns.js";
 
 // Keys drive state classification; values are defaults supplied by the Markdown constructors.
 export const markdownProps: Record<string, Record<string, unknown>> = {
@@ -10,7 +12,7 @@ export const markdownProps: Record<string, Record<string, unknown>> = {
   "affine:code": { language: null },
   "affine:callout": { icon: { type: "emoji", unicode: "💡" }, backgroundColorName: "grey" },
   "affine:image": { sourceId: "", caption: "" },
-  "affine:attachment": { sourceId: "", name: "file" },
+  "affine:attachment": { sourceId: "", name: "file", caption: "" },
   "affine:divider": {},
   "affine:table": {},
   "contract:columns": {},
@@ -23,6 +25,8 @@ const markdownBookkeepingProps = new Set([
   "contractColumnGroup",
   "contractColumnIndex",
   "contractFileReference",
+  pendingFile,
+  continuationKey,
   parentLinkMarker,
 ]);
 
@@ -52,7 +56,7 @@ const defaults: Record<string, Record<string, unknown>> = {
   },
 };
 const contractProps: Record<string, Set<string>> = {
-  "affine:attachment": new Set(["type", "size"]),
+  "affine:attachment": new Set(["type", "size", "embed"]),
   "affine:image": new Set(["size"]),
   "affine:note": new Set(["xywh", "index", "background", "displayMode"]),
 };
@@ -63,7 +67,7 @@ export type TableProp =
 
 export const mediaSystemProps: Record<string, string[]> = {
   "affine:image": ["size", "width", "height"],
-  "affine:attachment": ["size", "type", "style"],
+  "affine:attachment": ["size", "type", "style", "embed"],
 };
 
 /** All table state and edit planning use this parser. */
