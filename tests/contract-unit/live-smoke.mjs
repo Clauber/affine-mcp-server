@@ -554,6 +554,59 @@ try {
   await call("affine_update_page", { page_id: moved.id, command: "update_content", content_updates: [{ old_str: `Middle\n\n${columns}`, new_str: `${columns}\n\nMiddle` }] });
   assert.deepEqual(await withDoc(moved.id, (blocks) => ["Middle", "After"].map((text) => noteOf(blocks, text).get("prop:background"))), ["red", "blue"]);
   console.log(JSON.stringify({ ok: true, check: "aek415-round7-reconciled-legacy-replace-and-column-moves" }));
+  // AEK-415 round 10: a block another page links to never moves under the other copy's section silently.
+  const tasks = (order) => order.map((name) => `## Task ${name}\n\nContext\n\nRepeated text`).join("\n\n");
+  const ownersIn = (ids) => (blocks) => {
+    let heading;
+    const out = {};
+    for (const b of sectionsNote(blocks).get("sys:children").toArray().map((id) => blocks.get(id))) {
+      if (b.get("prop:type") === "h2") heading = b.get("prop:text").toString();
+      if (ids.includes(b.get("sys:id"))) out[b.get("sys:id")] = heading;
+    }
+    return out;
+  };
+  const sectionsNote = (blocks) => [...blocks.values()].find((b) => b.get("sys:flavour") === "affine:note");
+  const writers = {
+    legacy: (id, source) => client.callTool({ name: "replace_doc_with_markdown", arguments: { workspaceId: workspace_id, docId: id, markdown: tasks(["B", "A"]), strict: true } }),
+    replace: (id) => client.callTool({ name: "affine_update_page", arguments: { workspace_id, page_id: id, command: "replace_content", new_str: tasks(["B", "A"]) } }),
+    edit: (id, source) => client.callTool({ name: "affine_update_page", arguments: { workspace_id, page_id: id, command: "update_content", content_updates: [{ old_str: source, new_str: tasks(["B", "A"]) }] } }),
+  };
+  const linkedPages = [];
+  for (const background of [true, false])
+    for (const mode of Object.keys(writers)) {
+      const {
+        pages: [target],
+      } = await call("affine_create_pages", { parent: { page_id: hub.id }, pages: [{ properties: { title: { title: [{ text: { content: `Linked copies ${mode}` } }] } }, content_markdown: tasks(["A", "B"]) }] });
+      const ids = await withDoc(target.id, (blocks) =>
+        paragraphsIn(blocks)
+          .filter((b) => b.get("prop:text").toString() === "Repeated text")
+          .map((b) => (background && b.set("prop:background", "red"), b.get("sys:id"))),
+      true);
+      linkedPages.push({ background, mode, id: target.id, ids, label: `Link ${mode}${background ? " on red" : ""}` });
+    }
+  const {
+    pages: [referrer],
+  } = await call("affine_create_pages", { parent: { page_id: hub.id }, pages: [{ properties: { title: { title: [{ text: { content: "Links into copies" } }] } }, content_markdown: linkedPages.flatMap((p) => p.ids.map((_, i) => `${p.label} ${i}`)).join("\n\n") }] });
+  await withDoc(referrer.id, (blocks) => {
+    for (const p of linkedPages)
+      p.ids.forEach((target, i) => {
+        const holder = paragraphsIn(blocks).find((b) => b.get("prop:text").toString() === `${p.label} ${i}`);
+        holder.get("prop:text").insert(0, " ", { reference: { type: "LinkedPage", pageId: p.id, params: { blockIds: [target] } } });
+      });
+  }, true);
+  const referrerBefore = (await call("affine_fetch", { id: referrer.id })).markdown;
+  for (const p of linkedPages) {
+    const source = (await call("affine_fetch", { id: p.id })).markdown;
+    const result = await writers[p.mode](p.id, source);
+    const text = JSON.stringify(result.content);
+    const placed = await withDoc(p.id, ownersIn(p.ids));
+    const kept = placed[p.ids[0]] === "Task A" && placed[p.ids[1]] === "Task B";
+    if (result.isError) assert.equal((await call("affine_fetch", { id: p.id })).markdown, source, `${p.mode}: a refusal changed the page`);
+    else assert.ok(kept || /native_state_dropped/.test(text), `${p.mode}${p.background ? " with backgrounds" : ""}: a linked block moved silently: ${JSON.stringify(placed)} ${text}`);
+    console.log(JSON.stringify({ check: "aek415-round10-incoming-link", mode: p.mode, background: p.background, refused: result.isError === true, kept }));
+  }
+  assert.equal((await call("affine_fetch", { id: referrer.id })).markdown, referrerBefore, "the referring page is unchanged");
+  console.log(JSON.stringify({ ok: true, check: "aek415-round10-blocks-linked-from-other-pages-keep-their-sections" }));
   console.log(JSON.stringify({ ok: true, contractTools: 30, workspace_id }));
 } finally {
   await client.close();

@@ -45,10 +45,11 @@ import {
 } from "../ws.js";
 import * as Y from "yjs";
 import { makeWorkspacePageEntry, pageIsTrashed } from "../affine/metadata.js";
-import { attach, isTextNote, newBlock } from "../affine/contractSession.js";
+import { attach, isTextNote, newBlock, type MarkdownSession } from "../affine/contractSession.js";
 import { layoutColumns } from "../contract/columns.js";
 import { formatContractRef, parseContractRef, type ContractRef } from "../contract/ids.js";
 import { replaceWithBlocks } from "../contract/reconcile.js";
+import { readIncomingLinks, withIncomingLinks } from "../contract/backlinks.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
@@ -4481,7 +4482,7 @@ export function registerDocTools(
    * Replaces the page body. The legacy writer builds the new blocks on an empty page, and the contract
    * reconciler keeps each unchanged block with its ID and native state and reports every state it drops.
    */
-  function replaceDocBody(doc: Y.Doc, parsed: {
+  async function replaceDocBody(doc: Y.Doc, socket: WorkspaceSocket, parsed: {
     workspaceId: string;
     docId: string;
     operations: MarkdownOperation[];
@@ -4499,12 +4500,17 @@ export function registerDocTools(
         id,
         block.get("sys:flavour") === "affine:paragraph" && asText(block.get("prop:text")).length === 0,
       ]));
-      const session = {
+      const session: MarkdownSession = {
         ref: (input: string) => parseContractRef(input, parsed.workspaceId),
         format: (ref: ContractRef) => formatContractRef(ref, parsed.workspaceId, gql.baseUrl),
         resolveFile: (reference: string) => reference.replace(/^file:\/\//, ""),
       };
-      const warnings = replaceWithBlocks(session, parsed.docId, doc, built).map(warning => `${warning.code}: ${warning.message}`);
+      const warnings = (await withIncomingLinks(
+        session,
+        parsed.docId,
+        () => readIncomingLinks(socket, parsed.workspaceId, parsed.docId),
+        () => replaceWithBlocks(session, parsed.docId, doc, built),
+      )).map(warning => `${warning.code}: ${warning.message}`);
       const dropped = warnings.filter(warning => warning.startsWith("native_state_dropped:"));
       if (parsed.strict === true && dropped.length) {
         throw new Error(`strict=true refused a replacement that would drop native state; nothing was written. ${dropped.join(" ")}`);
@@ -4552,7 +4558,7 @@ export function registerDocTools(
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
       const pendingUpdate = captureDocUpdate(doc);
       const databaseRows: Y.Map<any>[] = [];
-      const result = parsed.replaceExisting ? replaceDocBody(doc, parsed) : applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
+      const result = parsed.replaceExisting ? await replaceDocBody(doc, socket, parsed) : applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
       // Text after a column group's anchor belongs after the group, as the contract tools keep it.
       const layoutWarnings = layoutColumns(doc.getMap("blocks") as Y.Map<any>).map(warning => warning.message);
       await setNewDatabaseRowCreators(databaseRows);

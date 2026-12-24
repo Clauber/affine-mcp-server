@@ -2,13 +2,7 @@ import * as Y from "yjs";
 import type { GraphQLClient } from "../graphqlClient.js";
 import type { Warning } from "./errors.js";
 import { pendingFile } from "./keys.js";
-import { nativeBlockState } from "./nativeState.js";
-
-// AFFiNE 0.27.4 plays an attachment inline when embed is true, its type starts with video/ and its
-// size is the real byte count, at most FileSizeLimitService.maxFileSize (2 GiB).
-const maxEmbedBytes = 0x80000000;
-export const isPlayableVideo = (type: unknown, size: unknown) =>
-  typeof type === "string" && type.startsWith("video/") && typeof size === "number" && size > 0 && size <= maxEmbedBytes;
+import { isPlayableVideo, nativeBlockState } from "./nativeState.js";
 
 export type BlobInfo = { type: string; size: number };
 export type BlobLookup = (sourceId: string) => Promise<BlobInfo | null>;

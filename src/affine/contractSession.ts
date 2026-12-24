@@ -18,6 +18,7 @@ import { invalid, missing, type Warning } from "../contract/errors.js";
 import { parseContractRef, formatContractRef, type ContractRef } from "../contract/ids.js";
 import { yValue } from "../contract/schema.js";
 import { blobLookup, completePendingFiles, type BlobLookup } from "../contract/attachments.js";
+import type { IncomingLinks } from "../contract/backlinks.js";
 export type LoadedDoc = {
   doc: Y.Doc;
   blocks: Y.Map<any>;
@@ -146,6 +147,8 @@ export class ContractSession {
   readonly loaded = new Map<string, LoadedDoc>();
   resolveFile: (reference: string) => string = (reference) => reference.replace(/^file:\/\//, "");
   blobs?: BlobLookup;
+  /** Per page, the blocks other pages link to, read once per call when a write needs them. */
+  linkedFrom?: Map<string, IncomingLinks>;
   /** Warnings from saves, such as a file whose blob could not be read; ContractTools adds them to the result. */
   readonly warnings: Warning[] = [];
   private constructor(
@@ -284,5 +287,6 @@ export class ContractSession {
   }
 }
 
-/** What page Markdown rendering and reconciliation use from a session; page titles are optional. */
-export type MarkdownSession = Pick<ContractSession, "ref" | "format" | "resolveFile"> & Partial<Pick<ContractSession, "pages">>;
+/** What page Markdown rendering and reconciliation use from a session; page titles and incoming links are optional. */
+export type MarkdownSession = Pick<ContractSession, "ref" | "format" | "resolveFile"> &
+  Partial<Pick<ContractSession, "pages" | "linkedFrom">>;
