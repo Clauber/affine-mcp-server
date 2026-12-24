@@ -792,7 +792,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         const text = deltaToText(paragraphDeltas);
         if (text.length > 0) {
           keep();
-          state.operations.push({ type: "paragraph", text, deltas: paragraphDeltas });
+          state.operations.push({ type: "paragraph", text, deltas: paragraphDeltas, source: inline.content });
         }
         i = close + 1;
         break;

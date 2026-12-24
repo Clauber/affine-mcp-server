@@ -49,6 +49,7 @@ import { attach, isTextNote, newBlock, type MarkdownSession } from "../affine/co
 import { layoutColumns } from "../contract/columns.js";
 import { formatContractRef, parseContractRef, type ContractRef } from "../contract/ids.js";
 import { replaceWithBlocks } from "../contract/reconcile.js";
+import { blobLookup, completePendingFiles } from "../contract/attachments.js";
 import { readIncomingLinks, withIncomingLinks } from "../contract/backlinks.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
@@ -4407,6 +4408,7 @@ export function registerDocTools(
     const blocks = doc.getMap("blocks") as Y.Map<any>;
     let skippedCount = 0;
     const blockIds: string[] = [];
+    const sources = new Map<string, string>();
 
     let operationIndex = 0;
     const subtreeSize = (operation: MarkdownOperation): number => 1 + (
@@ -4436,6 +4438,7 @@ export function registerDocTools(
             block.set("prop:order", operation.order);
           }
           blocks.set(blockId, block);
+          if (operation.type === "paragraph" && operation.source !== undefined) sources.set(blockId, operation.source);
           for (const extra of extraBlocks ?? []) {
             blocks.set(extra.blockId, extra.block);
           }
@@ -4474,6 +4477,7 @@ export function registerDocTools(
       removedCount: 0,
       removedEmptyParagraphCount: 0,
       blockIds,
+      sources,
       stateWarnings: [] as string[],
     };
   }
@@ -4509,12 +4513,15 @@ export function registerDocTools(
         session,
         parsed.docId,
         () => readIncomingLinks(socket, parsed.workspaceId, parsed.docId),
-        () => replaceWithBlocks(session, parsed.docId, doc, built),
+        () => replaceWithBlocks(session, parsed.docId, doc, built, result.sources),
       )).map(warning => `${warning.code}: ${warning.message}`);
       const dropped = warnings.filter(warning => warning.startsWith("native_state_dropped:"));
       if (parsed.strict === true && dropped.length) {
         throw new Error(`strict=true refused a replacement that would drop native state; nothing was written. ${dropped.join(" ")}`);
       }
+      // A new copy of a file gets its blob's type and size, as the contract writers give it.
+      for (const warning of await completePendingFiles(blocks, blobLookup(gql, parsed.workspaceId)))
+        warnings.push(`${warning.code}: ${warning.message}`);
       const removed = [...emptyBefore].filter(([id]) => !blocks.has(id));
       return {
         ...result,

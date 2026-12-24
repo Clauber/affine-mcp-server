@@ -1880,13 +1880,19 @@ await run.check("W88-image-copies-keep-width", "two copies of one PNG under Task
   await differingCopies(r, "Image copies", `![Image](${ref})`, "affine:image", "prop:width", [200, 300]);
 });
 
-await run.check("W89-linked-copies-refuse-reorder", "two identical Repeated text copies under Task A and Task B, with equal red backgrounds or none, each linked by block ID from a second page, sections reordered (legacy strict, replace_content, update_content): the write is refused, and a full native readback of both pages is unchanged", async r => {
+await run.check("W89-linked-copies-refuse-reorder", "two identical copies under Task A and Task B, of Repeated text or of one uploaded MP4 file, with equal red backgrounds or none, each linked by block ID from a second page, sections reordered (legacy strict, replace_content, update_content): the write is refused, and a full native readback of both pages is unchanged", async r => {
   r.need(f.root, "root page");
-  const cases = ["red", null].flatMap(background => Object.keys(PAGE_WRITERS).map(writer => ({ background, writer })));
-  await eachCase(r, cases, async ({ background, writer }) => {
-    const name = `Linked copies ${background ?? "plain"} ${writer}`;
-    const pg = await newPage(r, name, tasksOf(["A", "B"], REPEATED));
-    const ids = await markCopies(pg.id, b => textOf(b) === REPEATED, () => (background ? { "prop:background": background } : {}));
+  const ref = await uploaded(r, "linked.mp4", "video/mp4", MP4);
+  const kinds = {
+    text: [REPEATED, b => textOf(b) === REPEATED],
+    attachment: [`<file src="${ref}">clip.mp4</file>`, b => b.get("sys:flavour") === "affine:attachment"],
+  };
+  const cases = Object.keys(kinds).flatMap(kind => ["red", null].flatMap(background => Object.keys(PAGE_WRITERS).map(writer => ({ kind, background, writer }))));
+  await eachCase(r, cases, async ({ kind, background, writer }) => {
+    const [body, pick] = kinds[kind];
+    const name = `Linked ${kind} copies ${background ?? "plain"} ${writer}`;
+    const pg = await newPage(r, name, tasksOf(["A", "B"], body));
+    const ids = await markCopies(pg.id, pick, () => (background ? { "prop:background": background } : {}));
     r.assert(ids.length === 2, `the page holds ${ids.length} copies`);
     const referrer = await newPage(r, `${name} links`, "Link for Task A\n\nLink for Task B\n");
     // The web app stores a block link as a LinkedPage reference whose params name the block.
@@ -1896,9 +1902,9 @@ await run.check("W89-linked-copies-refuse-reorder", "two identical Repeated text
     }));
     r.assert(same(links, ids), `the linking page links ${JSON.stringify(links)}`);
     const before = { page: await pageState(pg.id), referrer: await pageState(referrer.id) };
-    const res = await PAGE_WRITERS[writer](r, pg.id, tasksOf(["B", "A"], REPEATED));
+    const res = await PAGE_WRITERS[writer](r, pg.id, tasksOf(["B", "A"], body));
     const after = { page: await pageState(pg.id), referrer: await pageState(referrer.id) };
-    r.output(`${background ?? "plain"}_${writer}`, { isError: res.isError, payload: res.payload, ids, owners: (await taskBlocks(pg.id)).filter(b => ids.includes(b.id)).map(b => [b.id, b.task]) });
+    r.output(`${kind}_${background ?? "plain"}_${writer}`, { isError: res.isError, payload: res.payload, ids, owners: (await taskBlocks(pg.id)).filter(b => ids.includes(b.id)).map(b => [b.id, b.task]) });
     r.assert(res.isError, `${writer} reordered copies another page links to: ${JSON.stringify(res.payload).slice(0, 400)}`);
     r.assert(same(after.page, before.page), "the refused write changed the page");
     r.assert(same(after.referrer, before.referrer), "the refused write changed the linking page");

@@ -26,6 +26,8 @@ export type MarkdownOperation =
       type: "paragraph";
       text: string;
       deltas?: TextDelta[];
+      /** The paragraph's own Markdown, escapes included. */
+      source?: string;
     }
   | {
       type: "quote";
