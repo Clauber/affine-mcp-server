@@ -7,7 +7,10 @@ import * as Y from "yjs";
 import { parseMarkdownToOperations } from "../../dist/markdown/parse.js";
 import { markdownItMath } from "../../dist/markdown/math.js";
 import { attach, children, newBlock, textValue } from "../../dist/affine/contractSession.js";
-import { insertContractBlocks, markdownOf, tableAxes } from "../../dist/contract/markdown.js";
+import { insertContractBlocks, markdownOf, parseContractMarkdown, tableAxes } from "../../dist/contract/markdown.js";
+import { renderBlocksToMarkdown } from "../../dist/markdown/render.js";
+import { contentLoss } from "../../dist/markdown/guard.js";
+import { captureRemovedState } from "../../dist/contract/nativeState.js";
 import { layoutColumns } from "../../dist/contract/columns.js";
 import { editContent } from "../../dist/contract/reconcile.js";
 import { promoteTitleRows } from "../../dist/contract/database.js";
@@ -72,19 +75,25 @@ function sourceContent(markdown) {
           else if (/\S/.test(t.content)) seen.push(t.type === "code_inline" ? [...open, "code"] : [...open]);
         }
         const wraps = seen.length ? seen.reduce((a, b) => a.filter((m) => b.includes(m))) : [];
-        chars.push(EMBED + "|" + [...new Set([...marks, ...wraps])].sort().concat("page " + href.slice(11)).sort().join(","));
+        // A mark on only part of the label has no place on the one reference: no native form holds it.
+        const partial = [...new Set(seen.flat())].filter((m) => !wraps.includes(m)).map((m) => "partial " + m);
+        chars.push(EMBED + "|" + [...new Set([...marks, ...wraps, ...partial])].sort().concat("page " + href.slice(11)).sort().join(","));
         i = close;
       } else chars.push(EMBED + "|" + token.type);
     }
   };
   let depth = 0;
+  const shown = new Map();
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token.type === "list_item_open") {
       const inline = tokens[i + 1]?.type === "paragraph_open" ? tokens[i + 2] : undefined;
       const task = inline && /^\[(\s|x|X)\]\s+/.exec(inline.content);
       const list = tokens.slice(0, i).reverse().find((t) => t.level === token.level - 1 && t.nesting === 1);
-      kinds.push(`${task ? `li-todo-${task[1].toLowerCase() === "x"}` : list.type === "ordered_list_open" ? "li-numbered" : "li-bullet"}@${depth}`);
+      // An ordered item shows its list's start plus its position.
+      const number = Number(list.attrGet("start") ?? 1) + (shown.get(list) ?? 0);
+      shown.set(list, (shown.get(list) ?? 0) + 1);
+      kinds.push(`${task ? `li-todo-${task[1].toLowerCase() === "x"}` : list.type === "ordered_list_open" ? `li-numbered-${number}` : "li-bullet"}@${depth}`);
       space();
       if (inline) {
         text(inline.children, task?.[0].length ?? 0);
@@ -129,14 +138,17 @@ function nativeContent({ blocks, note }) {
       else for (const ch of delta.insert) /\s/.test(ch) ? space() : chars.push(ch + "|" + marks.sort().join(","));
     }
   };
-  const walk = (id, depth) => {
+  // A numbered item shows its own order, or one more than the numbered item before it.
+  const walkAll = (ids, depth) => ids.reduce((number, id) => walk(id, depth, number), 0);
+  const walk = (id, depth, previous) => {
     const block = blocks.get(id),
       flavour = block.get("sys:flavour"),
       type = block.get("prop:type"),
-      value = block.get("prop:text");
+      value = block.get("prop:text"),
+      number = flavour === "affine:list" && type === "numbered" ? (block.get("prop:order") ?? previous + 1) : 0;
     const kind = {
       "affine:paragraph": type === "text" ? "p" : type,
-      "affine:list": type === "todo" ? `li-todo-${block.get("prop:checked") === true}` : `li-${type === "numbered" ? "numbered" : "bullet"}`,
+      "affine:list": type === "todo" ? `li-todo-${block.get("prop:checked") === true}` : type === "numbered" ? `li-numbered-${number}` : "li-bullet",
       "affine:code": "code",
       "affine:divider": "hr",
       "affine:table": "table",
@@ -151,9 +163,10 @@ function nativeContent({ blocks, note }) {
       for (const row of tableAxes(block, "rows"))
         for (const column of tableAxes(block, "columns")) space(), deltas(block.get(`prop:cells.${row}:${column}.text`)?.toDelta() ?? []);
     else if (value instanceof Y.Text) deltas(value.toDelta());
-    for (const child of children(block)) walk(child, depth + 1);
+    walkAll(children(block), depth + 1);
+    return number;
   };
-  for (const id of children(note)) walk(id, 0);
+  walkAll(children(note), 0);
   space();
   return { kinds, chars: chars.slice(chars[0] === " " ? 1 : 0, chars.at(-1) === " " ? -1 : undefined) };
 }
@@ -162,7 +175,7 @@ const atoms = [
   "plain words", "**bold**", "*italic*", "~~strike~~", "`code`", "[link](https://example.com/a)",
   "[Alpha\nBeta](https://example.com/b)", "[Alpha  \nBeta](https://example.com/c)", "[Alpha\\\nBeta](https://example.com/d)",
   '[titled](https://example.com/e "Tip")', "[**bold link**](https://example.com/f)", "[](https://example.com/g)",
-  "[Page](LinkedPage:page-1)", "**[Page](LinkedPage:page-2)**", "[**Page**](LinkedPage:page-3)", "line\nbreak",
+  "[Page](LinkedPage:page-1)", "**[Page](LinkedPage:page-2)**", "[**Page**](LinkedPage:page-3)", "[**Page** label](LinkedPage:page-4)", "line\nbreak",
   "hard  \nbreak", "back\\\nslash", "$x^2$", "\\*escaped\\*", "a &amp; b", "https://example.com/bare", "*a **b** c*",
 ];
 const wrappers = [
@@ -173,6 +186,8 @@ const wrappers = [
   (s) => "> > " + s.replace(/\n/g, "\n> > "),
   (s) => "- " + s.replace(/\n/g, "\n  "),
   (s) => "1. " + s.replace(/\n/g, "\n   "),
+  (s) => "42. " + s.replace(/\n/g, "\n    "),
+  (s) => "0. " + s.replace(/\n/g, "\n   "),
   (s) => "- [x] " + s.replace(/\n/g, "\n  "),
   (s) => "- Parent\n  - " + s.replace(/\n/g, "\n    "),
   (s) => "- Item\n\n  " + s.replace(/\n/g, "\n  "),
@@ -225,18 +240,48 @@ const wrappers = [
     assert.ok(parseMarkdownToOperations(markdown).lossy, markdown);
   console.log("PASS guard A: multiline link labels are kept; link titles, alignment and empty labels report");
 }
+{
+  // Audit 4 F3: the legacy writer's render-back keeps a list start, and the guard reports a write that drops it.
+  const markdown = "42. Alpha\n43. Beta";
+  const { operations, lossy } = parseMarkdownToOperations(markdown);
+  assert.equal(lossy, false);
+  assert.equal(operations[0].order, 42);
+  const blocksById = new Map(
+    operations.map((op, i) => [
+      String(i),
+      { id: String(i), parentId: null, flavour: "affine:list", type: "numbered", text: op.text, textDeltas: op.deltas, order: op.order ?? null, checked: false, language: null, childIds: [], url: null, sourceId: null, caption: null, tableData: null },
+    ]),
+  );
+  assert.match(renderBlocksToMarkdown({ rootBlockIds: [...blocksById.keys()], blocksById }).markdown, /^42\. Alpha\n1\. Beta\n?$/);
+  const unordered = operations.map(({ order, ...op }) => op);
+  assert.match(contentLoss(md.parse(markdown, {}), unordered, (m) => md.parse(m, {})) ?? "no loss", /li 42\./);
+  // A list may start at 0, which markdown-it stores as the number 0.
+  assert.equal(parseMarkdownToOperations("0. Alpha\n1. Beta").operations[0].order, 0);
+  // Audit 4 F4: a mark on part of a page-reference label has no native form, so it reports; a uniform one is kept.
+  assert.ok(parseMarkdownToOperations("[**Alpha** Beta](LinkedPage:page-4)").lossy);
+  assert.equal(parseMarkdownToOperations("[**Alpha Beta**](LinkedPage:page-4)").lossy, false);
+  console.log("PASS guard A: list starts survive render-back or report; partial page-label marks report");
+}
 
 // ---------- Guard B: native state on rows, notes and paragraphs is kept or warned ----------
 
-// Every attribute value, and every reference detail, the deltas hold.
-const textState = (deltas) =>
-  deltas.flatMap((d) =>
-    Object.entries(d.attributes ?? {}).flatMap(([key, value]) =>
-      key === "reference"
-        ? [["text attribute reference", value.pageId], ...Object.entries(value).filter(([k]) => !["type", "pageId"].includes(k)).map(([k, v]) => ["reference " + k, v])]
-        : [["text attribute " + key, value]],
-    ),
-  );
+// Every attribute value and reference detail the deltas hold, once per range that holds it, and a page
+// reference once per marker character, so losing one of several identical occurrences counts.
+const textState = (deltas) => {
+  const out = [];
+  let previous = {};
+  for (const d of deltas) {
+    const attributes = d.attributes ?? {};
+    for (const [key, value] of Object.entries(attributes))
+      if (key === "reference")
+        for (let i = 0; i < (typeof d.insert === "string" ? d.insert.length : 1); i += 1)
+          out.push(["text attribute reference", value.pageId], ...Object.entries(value).filter(([k]) => !["type", "pageId"].includes(k)).map(([k, v]) => ["reference " + k, v]));
+      else if (!same(previous[key], value)) out.push(["text attribute " + key, value]);
+    previous = attributes;
+  }
+  return out;
+};
+const count = (state, item, value) => state.filter(([k, v]) => k === item && same(v, value)).length;
 const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped", "native_state_preserved"].includes(w.code) && w.message.includes(item));
 
 {
@@ -256,8 +301,9 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
     db.get("prop:cells").set("row", { name: { value: "Migration name" } });
     const annotate = () => Object.fromEntries(subset([["underline", true], ["background", "yellow"], ["comment-a", true], ["bold", true], ["color", "red"]]));
     const segments = [];
+    // Audit 4 F5: sometimes the row repeats its own reference, each marker with the same alias and comment.
     if (random() < 0.7)
-      segments.push({ insert: " ", attributes: { ...annotate(), reference: { type: "LinkedPage", pageId: "row-page", ...Object.fromEntries(subset([["alias", "Alias"], ["params", { mode: "inspect" }]])) } } });
+      segments.push({ insert: " ".repeat(random() < 0.3 ? 2 + Math.floor(random() * 2) : 1), attributes: { ...annotate(), reference: { type: "LinkedPage", pageId: "row-page", ...Object.fromEntries(subset([["alias", "Alias"], ["params", { mode: "inspect" }]])) } } });
     for (const insert of subset(["Migration ", "name", " tail"])) segments.push({ insert, attributes: annotate() });
     if (random() < 0.2) segments.push({ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: "other-page" } } });
     if (!segments.length) segments.push({ insert: "Migration name", attributes: annotate() });
@@ -279,7 +325,7 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
     const warnings = await promoteTitleRows(fake, { ref: { docId: "host", blockId: "db" }, loaded: { blocks }, block: db }, { id: "name", name: "Name", type: "rich-text", data: {} });
     const after = textState(row.get("prop:text").toDelta());
     for (const [item, value] of textState(before)) {
-      const kept = after.some(([k, v]) => k === item && same(v, value));
+      const kept = count(after, item, value) >= count(textState(before), item, value);
       assert.ok(kept || warned(warnings, item), `row ${JSON.stringify(before)} lost ${item}=${JSON.stringify(value)} silently: ${JSON.stringify(warnings)}`);
       checked += 1;
     }
@@ -301,18 +347,36 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
     ["lockedBySelf", true],
     ["customFlag", "x"],
   ];
-  // Each state alone, then generated combinations.
-  const cases = [...states.map((state) => [state]), ...Array.from({ length: 60 }, () => subset(states))];
-  for (const chosen of cases) {
+  // Each state alone, then generated combinations, each after a note of each background.
+  const defaultBackground = "var(--affine-background-primary-color)";
+  const backgroundOf = (note) => note.get("prop:background") ?? defaultBackground;
+  const predecessors = [undefined, "red", defaultBackground, { light: "#333333", dark: "#444444" }];
+  const cases = [...states.map((state) => [state]), ...Array.from({ length: 60 }, () => subset(states))].flatMap((chosen) =>
+    predecessors.map((previous) => [chosen, previous]),
+  );
+  for (const [chosen, previous] of cases) {
     const p = page(`Before\n\n${group}\n\nAfter`);
     layoutColumns(p.blocks);
     const notes = () => children(p.blocks.get("root")).map((id) => p.blocks.get(id));
     const continuation = notes().find((b) => b.get("prop:contractColumnContinuation"));
     const props = Object.fromEntries(chosen);
     for (const [key, value] of Object.entries(props)) continuation.set("prop:" + key, value);
+    if (previous === undefined) notes()[0].delete("prop:background");
+    else notes()[0].set("prop:background", previous);
+    // An edgeless-only note on the same page keeps its own z-order through every layout pass.
+    const edgeless = newBlock("affine:note", { displayMode: "edgeless", index: "z9", xywh: "[2000,2000,200,100]" }, "edgeless");
+    attach(p.blocks, p.blocks.get("root"), edgeless);
+    const shownBackground = backgroundOf(continuation);
     const markdown = markdownOf(session, p.doc, docId).markdown;
     const warnings = editContent(session, docId, p.doc, [{ old_str: markdown.slice(markdown.indexOf("<columns>"), markdown.indexOf("</columns>") + 10), new_str: "" }]);
+    assert.equal(edgeless.get("prop:index"), "z9", "a column layout pass reindexed an edgeless-only note");
     const holder = notes().find((b) => children(b).some((id) => p.blocks.get(id).get("prop:text")?.toString() === "After"));
+    // Audit 4 F2: the retained text keeps the background it showed, default or not, or a warning names it.
+    assert.ok(
+      same(backgroundOf(holder), shownBackground) || warned(warnings, "prop:background"),
+      `After moved from a ${JSON.stringify(shownBackground)} note into a ${JSON.stringify(backgroundOf(holder))} one silently: ${JSON.stringify(warnings)}`,
+    );
+    checked += 1;
     for (const [key, value] of Object.entries(props)) {
       // The constructors' own background is not the user's state.
       if (key === "background" && value === "var(--affine-background-primary-color)") continue;
@@ -320,12 +384,12 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
       assert.ok(kept || warned(warnings, "prop:" + key), `note lost prop:${key}=${JSON.stringify(value)} silently: ${JSON.stringify(warnings)}`);
       checked += 1;
     }
-    // A note whose only state is the default background merges back into the note before it.
-    if (Object.keys(props).every((key) => key === "background") && props.background === "var(--affine-background-primary-color)")
+    // A note whose only state is the default background merges back into a default-background note before it.
+    if (Object.keys(props).every((key) => key === "background") && props.background === defaultBackground && backgroundOf(notes()[0]) === defaultBackground)
       assert.equal(holder, notes()[0], "a continuation with no state of its own stayed separate");
     p.doc.destroy();
   }
-  console.log(`PASS guard B fuzzer: column removal keeps or warns ${checked} continuation-note states across ${cases.length} generated pages`);
+  console.log(`PASS guard B fuzzer: column removal keeps or warns ${checked} continuation-note states and backgrounds across ${cases.length} generated pages`);
 }
 {
   // Paragraph rewrites and caption moves over generated paragraph state.
@@ -334,7 +398,7 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
     const p = page("Alpha beta gamma\n\nTail");
     const paragraph = p.blocks.get(children(p.note)[0]);
     const text = paragraph.get("prop:text");
-    const marks = subset([[0, 5, { "comment-a": true }], [6, 4, { underline: true }], [11, 5, { background: "yellow" }], [0, 16, { color: "red" }]]);
+    const marks = subset([[0, 5, { "comment-a": true }], [6, 4, { underline: true }], [11, 5, { background: "yellow" }], [0, 16, { color: "red" }], [11, 5, { "comment-a": true }]]);
     for (const [index, length, attributes] of marks) text.format(index, length, attributes);
     const props = Object.fromEntries(subset([["comments", { c: "Keep" }], ["textAlign", "center"], ["customFlag", "x"]]));
     for (const [key, value] of Object.entries(props)) paragraph.set("prop:" + key, value);
@@ -344,6 +408,7 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
       ["beta", "delta"],
       ["gamma", "gamma more"],
       ["Alpha beta gamma", "Completely new words"],
+      [" gamma", ""],
     ]);
     let warnings;
     try {
@@ -357,7 +422,7 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
       ...Object.keys(props).filter((k) => b.has("prop:" + k)).map((k) => ["property prop:" + k, b.get("prop:" + k)]),
     ]);
     for (const [item, value] of before) {
-      const kept = states.some(([k, v]) => k === item && same(v, value));
+      const kept = count(states, item, value) >= count(before, item, value);
       assert.ok(kept || warned(warnings, item.replace(/^property /, "")), `edit ${JSON.stringify(edit)} lost ${item}=${JSON.stringify(value)} silently: ${JSON.stringify(warnings)}`);
       checked += 1;
     }
@@ -382,4 +447,52 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
     p.doc.destroy();
   }
   console.log(`PASS guard B fuzzer: paragraph rewrites and caption moves keep or warn ${checked} paragraph states`);
+}
+{
+  // Audit 4 F1: a legacy replacement rebuilds the note's blocks. An identical rebuilt block takes back the
+  // removed block's native state, and every state no rebuilt block holds is named with its block.
+  let checked = 0;
+  const descendants = (blocks, ids) => ids.flatMap((id) => [id, ...descendants(blocks, children(blocks.get(id)))]);
+  const sources = ["Alpha beta gamma\n\nTail", "- Alpha beta gamma\n  - Nested child\n- Tail", "# Alpha beta gamma\n\n[Link](https://example.com/x) tail"];
+  for (let n = 0; n < 240; n += 1) {
+    const source = pick(sources),
+      p = page(source);
+    const removed = descendants(p.blocks, children(p.note));
+    const before = [];
+    for (const id of removed) {
+      const block = p.blocks.get(id),
+        text = block.get("prop:text");
+      if (!(text instanceof Y.Text) || random() < 0.5) continue;
+      for (const [index, length, attributes] of subset([[0, 5, { "comment-a": true }], [6, 4, { underline: true }], [11, 5, { "comment-a": true }]]))
+        if (index + length <= text.length) text.format(index, length, attributes);
+      for (const [key, value] of subset([["comments", { c: "Keep" }], ["textAlign", "center"], ["background", "red"], ["customFlag", "x"]]))
+        block.set("prop:" + key, value);
+      for (const [item, value] of textState(text.toDelta())) before.push([id, item, value]);
+      for (const key of ["comments", "textAlign", "background", "customFlag"])
+        if (block.has("prop:" + key)) before.push([id, "property prop:" + key, block.get("prop:" + key)]);
+    }
+    // Link marks are Markdown; the rebuilt blocks hold their own, so only the native state is checked.
+    const total = before.filter(([, item]) => item !== "text attribute link").map(([, item, value]) => [item, value]);
+    const restore = captureRemovedState(p.blocks, removed);
+    for (const id of removed) p.blocks.delete(id);
+    p.note.get("sys:children").delete(0, p.note.get("sys:children").length);
+    const replacement = pick([source, source, source.replace("gamma", "delta"), source.replace(/Tail|tail/, "End"), "Completely new words"]);
+    insertContractBlocks(session, p.blocks, p.note, parseContractMarkdown(replacement, session));
+    const lost = restore(descendants(p.blocks, children(p.note)));
+    if (replacement === source) assert.deepEqual(lost, [], `an identical replacement of ${JSON.stringify(source)} dropped state`);
+    const states = [...p.blocks.values()].flatMap((b) => [
+      ...textState(b.get("prop:text") instanceof Y.Text ? b.get("prop:text").toDelta() : []),
+      ...["comments", "textAlign", "background", "customFlag"].filter((k) => b.has("prop:" + k)).map((k) => ["property prop:" + k, b.get("prop:" + k)]),
+    ]);
+    // Each occurrence the rebuilt page no longer holds belongs to a removed block the result names for it.
+    const named = (id, item) => lost.some((message) => message.includes(`"${id}"`) && message.includes(item));
+    for (const [item, value] of total) {
+      const missing = count(total, item, value) - count(states, item, value),
+        explained = before.filter(([id, i, v]) => i === item && same(v, value) && named(id, item)).length;
+      assert.ok(missing <= explained, `replacing ${JSON.stringify(source)} with ${JSON.stringify(replacement)} lost ${item}=${JSON.stringify(value)} silently: ${JSON.stringify(lost)}`);
+      checked += 1;
+    }
+    p.doc.destroy();
+  }
+  console.log(`PASS guard B fuzzer: legacy replacements keep or name ${checked} removed-block states`);
 }

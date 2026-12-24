@@ -161,7 +161,16 @@ such as a horizontal rule or code block inside a quote, or an image inside
 text, a list item, a quote or a table, gets a warning that names it, the
 result reports `lossy: true`, and `strict: true` refuses the write. A link
 alone on a line becomes a bookmark only when its label is plain text; a
-formatted label stays a paragraph with a link.
+formatted label stays a paragraph with a link. A numbered list keeps a start
+other than 1. A page reference holds one set of marks, so a mark on only part
+of its label reports.
+
+`replace_doc_with_markdown` rebuilds the main note. A rebuilt block with the
+same Markdown as a removed one takes back that block's native state, such as
+comments, alignment and backgrounds. Every other removed block whose native
+state no rebuilt block holds gets a `native_state_dropped:` warning naming the
+block and its state, the result reports `lossy: true`, and `strict: true`
+refuses the replacement before writing.
 
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline

@@ -87,27 +87,38 @@ export function tableProp(key: string): TableProp | undefined {
   if (axis) return { kind: "axis", axis: axis[1] as "rows" | "columns", id: axis[2], field: axis[3] };
   return undefined;
 }
+const plain = (value: unknown) => (value instanceof Y.AbstractType ? value.toJSON() : value);
 export const tableLayoutField = (p: TableProp) => p.kind === "axis" && ["rowId", "columnId", "order"].includes(p.field);
 
-/** Each state item of rich text with the values it holds; marks adds the attributes Markdown can express. */
-type Snapshot = Map<string, Set<string>>;
+/**
+ * Each state item of rich text with each value it holds and how many times; marks adds the attributes
+ * Markdown can express. A value counts once per range holding it, and a page reference once per marker
+ * character, so removing one of several identical occurrences is a difference.
+ */
+type Snapshot = Map<string, Map<string, number>>;
 function textSnapshot(deltas: { insert?: any; attributes?: Record<string, any> }[], marks = false, prefix = ""): Snapshot {
   const state: Snapshot = new Map();
-  const add = (item: string, value: unknown) => {
-    const values = state.get(prefix + item) ?? new Set<string>();
-    values.add(JSON.stringify(value));
+  const add = (item: string, value: unknown, count = 1) => {
+    const values = state.get(prefix + item) ?? new Map<string, number>(),
+      json = JSON.stringify(value);
+    values.set(json, (values.get(json) ?? 0) + count);
     state.set(prefix + item, values);
   };
+  let previous: Record<string, any> = {};
   for (const delta of deltas) {
+    const attributes = delta.attributes ?? {},
+      length = typeof delta.insert === "string" ? delta.insert.length : 1;
     if (typeof delta.insert !== "string") add("embedded text object", delta.insert);
-    for (const [key, value] of Object.entries(delta.attributes ?? {})) {
+    for (const [key, value] of Object.entries(attributes)) {
       const reference = key === "reference" && value && typeof value === "object";
+      if (!reference && same(previous[key], value)) continue;
       if (!inlineMarkdownAttributes.has(key) || marks)
-        add("text attribute " + key, reference ? { type: value.type, pageId: value.pageId } : value);
+        add("text attribute " + key, reference ? { type: value.type, pageId: value.pageId } : value, reference ? length : 1);
       if (reference)
         for (const [extra, detail] of Object.entries(value))
-          if (!["type", "pageId", "contractLabel"].includes(extra)) add("reference " + extra, detail);
+          if (!["type", "pageId", "contractLabel"].includes(extra)) add("reference " + extra, detail, length);
     }
+    previous = attributes;
   }
   return state;
 }
@@ -137,11 +148,11 @@ export function nativeSnapshot(
     }
     if (Object.hasOwn(markdownProps[flavour] ?? {}, prop) || (cell && tableLayoutField(cell))) continue;
     if (contractProps[flavour]?.has(prop)) continue;
-    const fallback = defaults[flavour];
-    const plain = value instanceof Y.AbstractType ? value.toJSON() : value;
-    if (prop === "comments" && plain && typeof plain === "object" && !Object.keys(plain).length) continue;
-    if (fallback && Object.hasOwn(fallback, prop) && same(plain, fallback[prop])) continue;
-    state.set("property " + key, new Set([JSON.stringify(plain)]));
+    const fallback = defaults[flavour],
+      json = plain(value);
+    if (prop === "comments" && json && typeof json === "object" && !Object.keys(json).length) continue;
+    if (fallback && Object.hasOwn(fallback, prop) && same(json, fallback[prop])) continue;
+    state.set("property " + key, new Map([[JSON.stringify(json), 1]]));
   }
   return state;
 }
@@ -150,9 +161,76 @@ export const nativeBlockState = (block: Y.Map<any>, retainedProps?: ReadonlySet<
   ...nativeSnapshot(block, { retainedProps }).keys(),
 ];
 
-/** Items of a snapshot that the block now holding its content no longer holds with every value. */
+/** Items of a snapshot that the block now holding its content no longer holds with every value, as often. */
 export const droppedState = (before: Snapshot, after?: Snapshot): string[] =>
-  [...before].filter(([item, values]) => [...values].some((value) => !after?.get(item)?.has(value))).map(([item]) => item);
+  [...before]
+    .filter(([item, values]) => [...values].some(([value, count]) => (after?.get(item)?.get(value) ?? 0) < count))
+    .map(([item]) => item);
+
+/** What Markdown can express of a block: its flavour, Markdown properties, marked text and target. */
+function markdownShape(block: Y.Map<any>): string | undefined {
+  const flavour = block.get("sys:flavour");
+  // Table and database state is keyed by row and column IDs that a rebuild does not keep.
+  if (["affine:table", "affine:database", "affine:note"].includes(flavour)) return undefined;
+  const text = block.get("prop:text"),
+    runs: [unknown, [string, unknown][]][] = [];
+  for (const { insert, attributes = {} } of text instanceof Y.Text ? text.toDelta() : []) {
+    const marks = Object.entries(attributes as Record<string, any>)
+      .filter(([key]) => inlineMarkdownAttributes.has(key))
+      .map(([key, value]): [string, unknown] => [key, key === "reference" ? { type: value.type, pageId: value.pageId } : value])
+      .sort(([a], [b]) => a.localeCompare(b));
+    const last = runs.at(-1);
+    if (last && typeof last[0] === "string" && typeof insert === "string" && same(last[1], marks)) last[0] += insert;
+    else runs.push([insert, marks]);
+  }
+  const props = Object.entries(markdownProps[flavour] ?? {}).map(([key, value]) => plain(block.get("prop:" + key)) ?? value);
+  return JSON.stringify([flavour, props, ["sourceId", "pageId", "url"].map((key) => block.get("prop:" + key)), runs]);
+}
+
+/**
+ * Captures the state that blocks about to be removed hold beyond Markdown. The returned restore gives it
+ * to the first unused created block of the same Markdown shape, so an identical rebuild keeps it, and
+ * names each removed block whose state no created block holds.
+ */
+export function captureRemovedState(blocks: Y.Map<any>, ids: string[]): (created: string[]) => string[] {
+  const removed = ids.flatMap((id) => {
+    const block = blocks.get(id);
+    const before = block instanceof Y.Map ? nativeSnapshot(block) : undefined;
+    if (!before?.size) return [];
+    const text = block.get("prop:text");
+    return [
+      {
+        id,
+        before,
+        shape: markdownShape(block),
+        props: [...block.entries()]
+          .filter(([key]) => before.has("property " + key))
+          .map(([key, value]): [string, unknown] => [key, value instanceof Y.AbstractType ? value.clone() : value]),
+        delta: text instanceof Y.Text && [...before.keys()].some((item) => item.startsWith("prop:text ")) ? text.toDelta() : undefined,
+      },
+    ];
+  });
+  return (created) => {
+    const pool = new Map<string, Y.Map<any>[]>();
+    for (const block of created.map((id) => blocks.get(id))) {
+      const shape = block instanceof Y.Map ? markdownShape(block) : undefined;
+      if (shape !== undefined) pool.set(shape, [...(pool.get(shape) ?? []), block]);
+    }
+    return removed.flatMap(({ id, before, shape, props, delta }) => {
+      const target = shape === undefined ? undefined : pool.get(shape)?.shift();
+      if (target) {
+        for (const [key, value] of props) target.set(key, value);
+        const text = target.get("prop:text");
+        if (delta && text instanceof Y.Text) {
+          text.delete(0, text.length);
+          text.applyDelta(delta);
+        }
+      }
+      const lost = droppedState(before, target && nativeSnapshot(target));
+      return lost.length ? [`Block "${id}" lost ${lost.join(", ")}.`] : [];
+    });
+  };
+}
 
 // Compare content across Markdown block kinds, including paragraph-to-list conversions.
 export const markdownBlockMarker = /^\s*(?:#{1,6}\s+|>\s*|(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?)/m;

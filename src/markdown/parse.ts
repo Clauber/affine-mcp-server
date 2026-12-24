@@ -548,6 +548,8 @@ function parseList(
   state: ParseState,
 ): MarkdownOperation[] {
   const operations: MarkdownOperation[] = [];
+  // markdown-it stores the start as a number, and a list may start at 0.
+  const listStart = getAttr(tokens[start - 1], "start");
   let i = start;
 
   while (i < end) {
@@ -696,7 +698,7 @@ function parseList(
         text: itemText,
         style,
         ...(style === "todo" ? { checked: Boolean(checked) } : {}),
-        ...(style === "numbered" && operations.length === 0 ? { order: Number(getAttr(tokens[start - 1], "start") || 1) } : {}),
+        ...(style === "numbered" && operations.length === 0 ? { order: listStart === "" ? 1 : Number(listStart) } : {}),
         deltas: itemDeltas,
         ...(nestedOperations.length > 0 ? { children: nestedOperations } : {}),
       });

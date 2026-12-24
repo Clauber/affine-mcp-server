@@ -96,11 +96,13 @@ function inline(children: GuardToken[]): { runs: Run[]; targets: string[] } {
           if (children[close].type === "link_open") depth += 1;
           if (children[close].type === "link_close" && depth-- === 0) break;
         }
-        const label = inline(children.slice(i + 1, close)).runs.filter(([text]) => /\S/.test(text));
-        const shared = label.length
-          ? label.map(([, k]) => (k ? k.split("\u0001") : [])).reduce((a, b) => a.filter((mark) => b.includes(mark)))
-          : [];
-        add(EMBED, key(...shared, "page " + target.slice("LinkedPage:".length).trim()), true);
+        const label = inline(children.slice(i + 1, close))
+          .runs.filter(([text]) => /\S/.test(text))
+          .map(([, k]) => (k ? k.split("\u0001") : []));
+        const shared = label.length ? label.reduce((a, b) => a.filter((mark) => b.includes(mark))) : [];
+        // The one reference holds one set of marks, so a mark on part of the label is content it cannot keep.
+        const partial = [...new Set(label.flat())].filter((mark) => !shared.includes(mark)).map((mark) => "partial " + mark);
+        add(EMBED, key(...shared, ...partial, "page " + target.slice("LinkedPage:".length).trim()), true);
         i = close;
         break;
       }
@@ -146,15 +148,16 @@ function quote(children: Shape[]): Shape {
 }
 
 // AFFiNE has no list containers, so each item is a block; a task marker makes it a todo of either list.
-function items(tokens: GuardToken[], start: number, end: number, ordered: boolean): Shape[] {
+// An ordered item is the number it shows, so a list start the write drops is a difference.
+function items(tokens: GuardToken[], start: number, end: number, first?: number): Shape[] {
   const out: Shape[] = [];
   for (let i = start; i < end; i += 1) {
     if (tokens[i].type !== "list_item_open") continue;
     const close = closing(tokens, i),
       inner = shapes(tokens, i + 1, close),
-      first = inner[0]?.kind === "p" ? inner.shift()! : leaf("p");
-    let kind = ordered ? "li 1." : "li -",
-      runs = first.runs;
+      head = inner[0]?.kind === "p" ? inner.shift()! : leaf("p");
+    let kind = first === undefined ? "li -" : `li ${first + out.length}.`,
+      runs = head.runs;
     const task = /^\[(\s|x|X)\]\s+/.exec(runs.map(([text]) => text).join(""));
     if (task) {
       kind = task[1].toLowerCase() === "x" ? "li [x]" : "li [ ]";
@@ -165,7 +168,7 @@ function items(tokens: GuardToken[], start: number, end: number, ordered: boolea
         return text.length > cut ? [[text.slice(cut), key]] : [];
       });
     }
-    out.push({ kind, runs, targets: first.targets, children: inner });
+    out.push({ kind, runs, targets: head.targets, children: inner });
     i = close;
   }
   return out;
@@ -209,7 +212,7 @@ function shapes(tokens: GuardToken[], start: number, end: number): Shape[] {
         break;
       case "bullet_list_open":
       case "ordered_list_open":
-        out.push(...items(tokens, i + 1, close, token.type === "ordered_list_open"));
+        out.push(...items(tokens, i + 1, close, token.type === "ordered_list_open" ? Number(token.attrs?.find(([key]) => key === "start")?.[1] ?? 1) : undefined));
         break;
       case "fence":
       case "code_block":
@@ -283,7 +286,7 @@ function written(operations: MarkdownOperation[]) {
         block.flavour = "affine:callout";
         break;
       case "list":
-        Object.assign(block, { flavour: "affine:list", type: operation.style, checked: operation.checked ?? false });
+        Object.assign(block, { flavour: "affine:list", type: operation.style, checked: operation.checked ?? false, order: operation.order ?? null });
         block.childIds = (operation.children ?? []).map(add);
         break;
       case "code":

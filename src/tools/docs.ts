@@ -47,6 +47,7 @@ import * as Y from "yjs";
 import { makeWorkspacePageEntry, pageIsTrashed } from "../affine/metadata.js";
 import { isLayoutNote, isTextNote } from "../affine/contractSession.js";
 import { layoutColumns } from "../contract/columns.js";
+import { captureRemovedState } from "../contract/nativeState.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
@@ -3941,6 +3942,7 @@ export function registerDocTools(
         text: richTextValueToString(textValue) || null,
         textDeltas: richTextValueToDeltas(textValue),
         checked: typeof block.get("prop:checked") === "boolean" ? Boolean(block.get("prop:checked")) : null,
+        order: typeof block.get("prop:order") === "number" ? block.get("prop:order") : null,
         language: asStringOrNull(block.get("prop:language")),
         childIds,
         url: asStringOrNull(block.get("prop:url")),
@@ -4413,6 +4415,7 @@ export function registerDocTools(
     let removedCount = 0;
     let removedEmptyParagraphCount = 0;
     const blockIds: string[] = [];
+    let restoreState: ((created: string[]) => string[]) | undefined;
 
     if (replaceExisting) {
       replaceParentId = contractLayoutNoteIds(blocks).text[0] ?? ensureNoteBlock(blocks);
@@ -4423,6 +4426,12 @@ export function registerDocTools(
       const noteChildren = ensureChildrenArray(noteBlock);
       const existingChildren = childIdsFrom(noteChildren);
       const descendantBlockIds = collectDescendantBlockIds(blocks, existingChildren);
+      // Column and continuation notes hold the rest of a contract-split page, so they go too.
+      const layoutIds = contractLayoutNoteIds(blocks).layout;
+      restoreState = captureRemovedState(blocks, [
+        ...descendantBlockIds,
+        ...layoutIds.flatMap(id => [id, ...collectDescendantBlockIds(blocks, childIdsFrom(findBlockById(blocks, id)?.get("sys:children")))]),
+      ]);
       for (const descendantId of descendantBlockIds) {
         const descendant = findBlockById(blocks, descendantId);
         if (descendant) {
@@ -4439,10 +4448,9 @@ export function registerDocTools(
       if (noteChildren.length > 0) {
         noteChildren.delete(0, noteChildren.length);
       }
-      // Column and continuation notes hold the rest of a contract-split page, so they go too.
       const pageBlock = findBlockById(blocks, findBlockIdByFlavour(blocks, "affine:page") ?? "");
       const pageChildren = pageBlock?.get("sys:children");
-      for (const layoutId of contractLayoutNoteIds(blocks).layout) {
+      for (const layoutId of layoutIds) {
         for (const id of [layoutId, ...collectDescendantBlockIds(blocks, childIdsFrom(findBlockById(blocks, layoutId)?.get("sys:children")))]) {
           if (findBlockById(blocks, id)) removedCount += 1;
           blocks.delete(id);
@@ -4477,6 +4485,10 @@ export function registerDocTools(
           ));
           const context = resolveInsertContext(blocks, normalized);
           const { blockId, block, flavour, extraBlocks } = createBlock(normalized, blocks, context.parentBlock.get("sys:flavour"));
+          // A list start other than 1 lives on its first item, as the contract writer stores it.
+          if (operation.type === "list" && operation.order !== undefined && operation.order !== 1) {
+            block.set("prop:order", operation.order);
+          }
           blocks.set(blockId, block);
           for (const extra of extraBlocks ?? []) {
             blocks.set(extra.blockId, extra.block);
@@ -4510,12 +4522,18 @@ export function registerDocTools(
       }
     };
     appendOperations(parsed.operations, replaceParentId ? { parentId: replaceParentId } : parsed.placement);
+    // An identical rebuilt block takes back the removed block's native state; anything else lost is reported.
+    const stateWarnings = (restoreState?.(blockIds) ?? []).map(message => `native_state_dropped: ${message}`);
+    if (parsed.strict === true && stateWarnings.length) {
+      throw new Error(`strict=true refused a replacement that would drop native state; nothing was written. ${stateWarnings.join(" ")}`);
+    }
     return {
       appendedCount: blockIds.length,
       skippedCount,
       removedCount,
       removedEmptyParagraphCount,
       blockIds,
+      stateWarnings,
     };
   }
 
@@ -4532,6 +4550,7 @@ export function registerDocTools(
     removedCount: number;
     removedEmptyParagraphCount: number;
     blockIds: string[];
+    stateWarnings: string[];
     layoutWarnings: string[];
   }> {
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
@@ -7581,8 +7600,8 @@ export function registerDocTools(
       workspaceId,
       docId: parsed.docId,
       replaced: true,
-      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings),
-      lossy: parsedMarkdown.lossy || applied.skippedCount > 0,
+      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings, applied.stateWarnings),
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.length > 0,
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
