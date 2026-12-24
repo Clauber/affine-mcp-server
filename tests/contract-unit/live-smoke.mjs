@@ -324,6 +324,56 @@ try {
   assert.equal(trashedRow.structuredContent.code, "object_not_found");
   assert.match(trashedRow.structuredContent.message, /in trash/);
   console.log(JSON.stringify({ ok: true, check: "audit-native-rows-independent-copies-and-trash" }));
+  // AEK-415: a database the old tools built keeps its row link on a title write and repairs in place.
+  const legacyHost = await call("create_doc", { workspaceId: workspace_id, title: "Legacy features", content: "Old tools." });
+  const legacyBlock = await call("append_block", { workspaceId: workspace_id, docId: legacyHost.docId, type: "database", text: "Legacy" });
+  const legacyRef = { workspaceId: workspace_id, docId: legacyHost.docId, databaseBlockId: legacyBlock.blockId };
+  const legacyId = `${legacyHost.docId}:${legacyBlock.blockId}`;
+  await call("add_database_column", { ...legacyRef, name: "Name", type: "rich-text" });
+  await call("add_database_column", { ...legacyRef, name: "Area", type: "select", options: ["Events", "Door"] });
+  const legacyRow = await call("add_database_row", { ...legacyRef, cells: { Name: "Sales analytics", Area: "Events" } });
+  const legacyDoc = await call("create_doc", { workspaceId: workspace_id, title: "\u200b" });
+  const rowRef = { ...legacyRef, rowBlockId: legacyRow.rowBlockId };
+  await call("update_database_row", { ...rowRef, cells: {}, linkedDocId: legacyDoc.docId });
+  await call("update_database_row", { ...rowRef, cells: { title: "Sales analytics" } });
+  assert.equal((await call("read_database_cells", legacyRef)).rows[0].linkedDocId, legacyDoc.docId);
+  assert.equal((await call("read_doc", { workspaceId: workspace_id, docId: legacyDoc.docId })).title, "Sales analytics");
+  const legacyArea = (await call("affine_fetch", { id: legacyId })).properties.Area;
+  const recolored = await call("affine_update_data_source", {
+    data_source_id: legacyId,
+    update_properties: {
+      Area: { options: legacyArea.options.map((o) => ({ id: o.id, name: o.name, color: o.name === "Door" ? "brown" : "purple" })) },
+    },
+  });
+  assert.deepEqual(recolored.properties.Area.options.map((o) => [o.id, o.color]), legacyArea.options.map((o, i) => [o.id, ["purple", "gray"][i]]));
+  assert.deepEqual(recolored.warnings.map((w) => w.code), ["color_fallback"]);
+  const promote = { data_source_id: legacyId, update_properties: { Name: { type: "title" } } };
+  const promoted = await call("affine_update_data_source", promote);
+  assert.equal(promoted.properties.Name.type, "title");
+  assert.deepEqual(promoted.warnings, []);
+  assert.deepEqual(
+    (await call("affine_query_data_source", { data_source_id: legacyId })).results.map((r) => [
+      r.id,
+      r.properties.Name.title[0].plain_text,
+      r.properties.Area.select.name,
+    ]),
+    [[legacyDoc.docId, "Sales analytics", "Events"]],
+  );
+  const repairedColumns = await call("read_database_columns", legacyRef);
+  assert.equal(repairedColumns.titleColumnId, promoted.properties.Name.id);
+  assert.ok(repairedColumns.views.every((v) => v.header?.titleColumn === promoted.properties.Name.id));
+  assert.deepEqual((await call("affine_update_data_source", promote)).warnings, []);
+  const mixedMarkdown = '- One\n  - Two\n    - Three\n\n<div class="note">Hi</div>';
+  const mixed = await call("affine_create_pages", {
+    parent: { page_id: hub.id },
+    pages: [{ properties: { title: { title: [{ text: { content: "Nested and HTML" } }] } }, content_markdown: mixedMarkdown }],
+  });
+  assert.deepEqual(mixed.warnings.map((w) => w.code), ["unsupported_markdown"]);
+  assert.equal(
+    (await call("affine_fetch", { id: mixed.pages[0].id })).markdown,
+    '- One\n  - Two\n    - Three\n\n```html\n<div class="note">Hi</div>\n```',
+  );
+  console.log(JSON.stringify({ ok: true, check: "aek415-legacy-title-repair-colors-and-html" }));
   console.log(JSON.stringify({ ok: true, contractTools: 30, workspace_id }));
 } finally {
   await client.close();
