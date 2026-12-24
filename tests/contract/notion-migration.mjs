@@ -14,7 +14,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { FILE_REF, SHAPES, collectAll, config, createRun, freshWorkspaceServer, postMultipart, readValue, startServer, writeProperties, writeValue } from "./harness.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { FILE_REF, SHAPES, collectAll, config, createRun, freshWorkspaceServer, pngBytes, postMultipart, readValue, startServer, writeProperties, writeValue } from "./harness.mjs";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/notion-vibegate-features.json", import.meta.url), "utf8"));
 const run = createRun("notion-migration");
@@ -1813,6 +1814,134 @@ await run.check("W86-note-background-moves-named", "A and B in a red note and C 
     const silent = ["A", "B", "C", "D"].filter(t => shownAfter[t] !== shownBefore[t])
       .filter(t => !warnings.some(w => /^native_state_dropped: .*note background/.test(w) && (w.includes(idsBefore[t]) || w.includes(idsAfter[t]))));
     r.assert(!silent.length, `${JSON.stringify(silent)} now show on another note background with no warning naming them: ${JSON.stringify(warnings)}`);
+  });
+});
+
+// Round 10: copies that differ in any stored state, or that another page links to by block ID, never trade places
+// silently; equal copies whose state differs only in stored key order, and one highlighted copy, take an append.
+const PAGE_WRITERS = {
+  legacy: (r, id, md) => REPLACERS.legacy(r, id, md),
+  replace_content: (r, id, md) => REPLACERS.replace_content(r, id, md),
+  update_content: (r, id, md) => updateWhole(r, id, md),
+};
+const tasksOf = (order, body) => `${order.map(t => `## Task ${t}\n\nContext\n\n${body}`).join("\n\n")}\n`;
+const APPENDED = "A newly migrated item.";
+// Each non-heading note block with its task heading, flavour, text deltas and the listed props, in page order.
+const taskBlocks = (id, keys = []) => withStoredDoc(id, doc => {
+  let task = null;
+  return noteBlocks(doc).flatMap(b => (b.get("prop:type") === "h2" ? ((task = textOf(b)), []) : [{
+    task, id: b.get("sys:id"), flavour: b.get("sys:flavour"), delta: b.get("prop:text")?.toDelta?.() ?? null,
+    ...Object.fromEntries(keys.map(k => [k, b.get(k) ?? null])),
+  }]));
+});
+// Sets props(i) on the i-th note block `pick` selects and returns their IDs.
+const markCopies = (id, pick, props) => withStoredDoc(id, doc => noteBlocks(doc).filter(pick).map((b, i) => {
+  for (const [key, value] of Object.entries(props(i))) b.set(key, value);
+  return b.get("sys:id");
+}));
+async function uploaded(r, filename, contentType, bytes) {
+  const upload = await r.tool("affine_create_file_upload", { filename, content_type: contentType }, SHAPES.create_file_upload);
+  const posted = await postMultipart(upload, bytes, filename, contentType);
+  r.assert(posted.status >= 200 && posted.status < 300, `multipart POST returned ${posted.status}`);
+  return r.need(upload.suggested_markdown.match(FILE_REF)?.[0], `file:// ref in ${upload.suggested_markdown}`);
+}
+// Two copies of `body` under Task A and Task B that differ only in `key`, with equal red backgrounds or none, and
+// the sections reordered: each writer refuses with the page unchanged, keeps each value in its own task, or names the loss.
+async function differingCopies(r, label, body, flavour, key, values, extra = {}) {
+  const cases = ["red", null].flatMap(background => Object.keys(PAGE_WRITERS).map(writer => ({ background, writer })));
+  await eachCase(r, cases, async ({ background, writer }) => {
+    const pg = await newPage(r, `${label} ${background ?? "plain"} ${writer}`, tasksOf(["A", "B"], body));
+    const ids = await markCopies(pg.id, b => b.get("sys:flavour") === flavour, i => ({ ...extra, [key]: values[i], ...(background && { "prop:background": background }) }));
+    r.assert(ids.length === 2, `the page holds ${ids.length} ${flavour} blocks`);
+    const before = await pageState(pg.id);
+    const res = await PAGE_WRITERS[writer](r, pg.id, tasksOf(["B", "A"], body));
+    const held = (await taskBlocks(pg.id, [key, "prop:background"])).filter(b => b.flavour === flavour).map(b => ({ task: b.task, id: b.id, value: b[key], background: b["prop:background"] }));
+    r.output(`${background ?? "plain"}_${writer}`, { isError: res.isError, payload: res.payload, ids, held });
+    if (res.isError) {
+      r.assert(same(await pageState(pg.id), before), `the refused ${writer} changed the page`);
+      return;
+    }
+    const valuesIn = task => held.filter(h => h.task === task).map(h => h.value);
+    if (same(valuesIn("Task A"), [values[0]]) && same(valuesIn("Task B"), [values[1]])) return;
+    const named = warningTexts(res.payload).some(w => /^native_state_dropped: /.test(w) && (ids.some(id => w.includes(id)) || w.includes(key)));
+    r.assert(named, `${writer} left ${key} as ${JSON.stringify(held)} with no native_state_dropped warning naming the loss: ${JSON.stringify(warningTexts(res.payload))}`);
+  });
+}
+
+await run.check("W87-attachment-copies-keep-playback", "two copies of one MP4 under Task A and Task B, the inline player (embed true) on Task A's and the file card (embed false) on Task B's, with equal red backgrounds or none, sections reordered (legacy strict, replace_content, update_content): the write refuses with the page unchanged, keeps each playback choice in its own task, or warns native_state_dropped naming the loss; it never swaps them silently", async r => {
+  r.need(f.root, "root page");
+  const ref = await uploaded(r, "copies.mp4", "video/mp4", MP4);
+  await differingCopies(r, "Attachment copies", `<file src="${ref}">clip.mp4</file>`, "affine:attachment", "prop:embed", [true, false], { "prop:type": "video/mp4", "prop:size": MP4.length });
+});
+
+await run.check("W88-image-copies-keep-width", "two copies of one PNG under Task A and Task B, width 200 on Task A's and 300 on Task B's, with equal red backgrounds or none, sections reordered (legacy strict, replace_content, update_content): the write refuses with the page unchanged, keeps each width in its own task, or warns native_state_dropped naming the loss; it never swaps them silently", async r => {
+  r.need(f.root, "root page");
+  const ref = await uploaded(r, "copies.png", "image/png", pngBytes());
+  await differingCopies(r, "Image copies", `![Image](${ref})`, "affine:image", "prop:width", [200, 300]);
+});
+
+await run.check("W89-linked-copies-refuse-reorder", "two identical Repeated text copies under Task A and Task B, with equal red backgrounds or none, each linked by block ID from a second page, sections reordered (legacy strict, replace_content, update_content): the write is refused, and a full native readback of both pages is unchanged", async r => {
+  r.need(f.root, "root page");
+  const cases = ["red", null].flatMap(background => Object.keys(PAGE_WRITERS).map(writer => ({ background, writer })));
+  await eachCase(r, cases, async ({ background, writer }) => {
+    const name = `Linked copies ${background ?? "plain"} ${writer}`;
+    const pg = await newPage(r, name, tasksOf(["A", "B"], REPEATED));
+    const ids = await markCopies(pg.id, b => textOf(b) === REPEATED, () => (background ? { "prop:background": background } : {}));
+    r.assert(ids.length === 2, `the page holds ${ids.length} copies`);
+    const referrer = await newPage(r, `${name} links`, "Link for Task A\n\nLink for Task B\n");
+    // The web app stores a block link as a LinkedPage reference whose params name the block.
+    const links = await withStoredDoc(referrer.id, doc => noteBlocks(doc).filter(b => textOf(b).startsWith("Link for")).map((b, i) => {
+      b.get("prop:text").insert(0, " ", { reference: { type: "LinkedPage", pageId: pg.id, params: { blockIds: [ids[i]] } } });
+      return ids[i];
+    }));
+    r.assert(same(links, ids), `the linking page links ${JSON.stringify(links)}`);
+    const before = { page: await pageState(pg.id), referrer: await pageState(referrer.id) };
+    const res = await PAGE_WRITERS[writer](r, pg.id, tasksOf(["B", "A"], REPEATED));
+    const after = { page: await pageState(pg.id), referrer: await pageState(referrer.id) };
+    r.output(`${background ?? "plain"}_${writer}`, { isError: res.isError, payload: res.payload, ids, owners: (await taskBlocks(pg.id)).filter(b => ids.includes(b.id)).map(b => [b.id, b.task]) });
+    r.assert(res.isError, `${writer} reordered copies another page links to: ${JSON.stringify(res.payload).slice(0, 400)}`);
+    r.assert(same(after.page, before.page), "the refused write changed the page");
+    r.assert(same(after.referrer, before.referrer), "the refused write changed the linking page");
+  });
+});
+
+await run.check("W90-equal-state-key-order-append", "two Repeated text copies under Task A and Task B with Repeated bold and under one real discussion, stored as bold then comment on one and comment then bold on the other, then an appended paragraph (legacy strict, replace_content, update_content): the append succeeds with no warning, and both copies keep their task, ID and state", async r => {
+  r.need(f.root, "root page");
+  await eachCase(r, Object.keys(PAGE_WRITERS), async writer => {
+    const pg = await newPage(r, `Equal state key order ${writer}`, tasksOf(["A", "B"], REPEATED));
+    const { discussion_id: discussion } = await r.tool("affine_create_comment", { page_id: pg.id, markdown: "The same discussion selects the same text in both copies." }, SHAPES.create_comment, "create_comment");
+    const comment = { [`comment-${discussion}`]: true }, bold = { bold: true };
+    const ids = await withStoredDoc(pg.id, doc => noteBlocks(doc).filter(b => textOf(b) === REPEATED).map((b, i) => {
+      for (const attributes of i ? [comment, bold] : [bold, comment]) b.get("prop:text").format(0, 8, attributes);
+      return b.get("sys:id");
+    }));
+    const copies = async () => (await taskBlocks(pg.id)).filter(b => ids.includes(b.id)).map(({ task, id, delta }) => ({ task, id, delta }));
+    const before = await copies();
+    r.assert(ids.length === 2 && isDeepStrictEqual(before[0].delta, before[1].delta) && JSON.stringify(before[0].delta) !== JSON.stringify(before[1].delta), `the copies do not hold equal state in different key orders: ${JSON.stringify(before)}`);
+    const source = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch")).markdown, target = `${source.trim()}\n\n${APPENDED}\n`;
+    const res = await PAGE_WRITERS[writer](r, pg.id, target);
+    const after = await copies(), markdown = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch")).markdown;
+    r.output(writer, { isError: res.isError, payload: res.payload, before, after, markdown });
+    r.assert(!res.isError && res.payload?.lossy !== true && !warningTexts(res.payload).length, `the append was refused, lossy or warned: ${JSON.stringify(res.payload).slice(0, 600)}`);
+    r.assert(markdown.trim() === target.trim(), `the page is not the source plus the appended paragraph:\n${markdown}`);
+    r.assert(isDeepStrictEqual(after, before), `the copies changed from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+  });
+});
+
+await run.check("W91-append-after-highlighted-copy", "two Repeated text copies under Task A and Task B, Task B's with a red background, then an appended paragraph (legacy strict, replace_content, update_content): the append succeeds with no warning, and the background stays on Task B's copy with its ID", async r => {
+  r.need(f.root, "root page");
+  await eachCase(r, Object.keys(PAGE_WRITERS), async writer => {
+    const pg = await newPage(r, `Append after highlighted copy ${writer}`, tasksOf(["A", "B"], REPEATED));
+    const ids = await markCopies(pg.id, b => textOf(b) === REPEATED, i => (i ? { "prop:background": "red" } : {}));
+    r.assert(ids.length === 2, `the page holds ${ids.length} copies`);
+    const source = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch")).markdown, target = `${source.trim()}\n\n${APPENDED}\n`;
+    const res = await PAGE_WRITERS[writer](r, pg.id, target);
+    const held = (await taskBlocks(pg.id, ["prop:background"])).filter(b => b["prop:background"]).map(b => ({ task: b.task, id: b.id, background: b["prop:background"] }));
+    const markdown = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch")).markdown;
+    r.output(writer, { isError: res.isError, payload: res.payload, ids, held, markdown });
+    r.assert(!res.isError && res.payload?.lossy !== true && !warningTexts(res.payload).length, `the append was refused, lossy or warned: ${JSON.stringify(res.payload).slice(0, 600)}`);
+    r.assert(markdown.trim() === target.trim(), `the page is not the source plus the appended paragraph:\n${markdown}`);
+    r.assert(same(held, [{ task: "Task B", id: ids[1], background: "red" }]), `the background sits on ${JSON.stringify(held)}`);
   });
 });
 
