@@ -33,7 +33,6 @@ import { normalized, siblingMatches, textOperations, type Operation } from "./te
 
 import {
   markdownProps,
-  droppedState,
   nativeBlockState,
   nativeSnapshot,
   nativeTextState,
@@ -43,7 +42,8 @@ import {
   type TableProp,
 } from "./nativeState.js";
 import { columnAnchorKey, columnGroupKey, columnIndexKey, pendingFile } from "./keys.js";
-import { backgroundMoves, layoutColumns, noteBackground, type TextCopy } from "./columns.js";
+import { layoutColumns, noteBackground, shownBackgrounds } from "./columns.js";
+import { classifyRemovals, committedStateWarnings } from "./stateGuard.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
   p.kind === "cell"
@@ -261,65 +261,6 @@ function ownDocument(session: MarkdownSession, node: MarkdownSpan) {
   return parsedDocument(session, own);
 }
 
-function recreationKey(block: Y.Map<any>): string | undefined {
-  const flavour = block.get("sys:flavour");
-  if (
-    !["affine:paragraph", "affine:list", "affine:code", "affine:callout", "affine:table", "affine:latex"].includes(
-      flavour,
-    )
-  ) {
-    for (const prop of ["sourceId", "pageId", "url"]) {
-      const identity = block.get("prop:" + prop);
-      if (identity) return JSON.stringify([prop, identity]);
-    }
-    return undefined;
-  }
-  const text = (value: unknown): string =>
-    value instanceof Y.Text
-      ? value
-          .toDelta()
-          .map((delta: any) =>
-            delta.attributes?.reference?.type === "LinkedPage"
-              ? "\uFFFC" + delta.attributes.reference.pageId
-              : typeof delta.insert === "string"
-                ? delta.insert
-                : JSON.stringify(delta.insert),
-          )
-          .join("")
-      : String(value ?? "");
-  const content =
-    flavour === "affine:table"
-      ? tableAxes(block, "rows")
-          .flatMap((row) => tableAxes(block, "columns").map((col) => text(block.get(`prop:cells.${row}:${col}.text`))))
-          .join(" ")
-      : text(block.get("prop:text") ?? block.get("prop:latex"));
-  const normalized = content.replace(/\s+/g, " ").trim();
-  return normalized ? "text:" + normalized : undefined;
-}
-
-function classifyRemovals(
-  blocks: Y.Map<Y.Map<any>>,
-  created: Map<string, Y.Map<any>>,
-  removed: Map<string, MarkdownSpan>,
-  retainedProps: Map<string, Set<string>>,
-  recordLoss: (id: string, state: string[], requiresPermission?: boolean) => void,
-) {
-  const recreations = new Map<string, number>();
-  for (const block of created.values()) {
-    const key = recreationKey(block);
-    if (key !== undefined) recreations.set(key, (recreations.get(key) ?? 0) + 1);
-  }
-  for (const [id, node] of removed) {
-    const block = blocks.get(id)!;
-    const key = recreationKey(block);
-    const remaining = key === undefined ? 0 : (recreations.get(key) ?? 0);
-    if (remaining && key !== undefined) recreations.set(key, remaining - 1);
-    const state = nativeBlockState(block, retainedProps.get(id));
-    if (node.opaque) state.push("native block content");
-    recordLoss(id, state, remaining > 0);
-  }
-}
-
 function pageReferences(block: Y.Map<any>) {
   const references = new Set<string>();
   if (
@@ -381,11 +322,37 @@ function operationPlan(
         ensureNote(blocks, rootNote);
       });
     const losses = new Map<string, { state: Set<string>; requiresPermission: boolean; ambiguous?: boolean }>();
-    // Blocks whose repeated text left no certain place, with their subtrees. Their state needs permission to drop.
+    // Blocks with state that the matcher left no certain place, with their subtrees. Their state needs permission to drop.
     const ambiguousIds = new Set<string>();
+    // A block another block links to is state too: its identity is what the link shows. A link to this page
+    // renders as a mention of its URL, so a page whose Markdown never names it has no such link to scan for.
+    let linked: Set<string> | undefined;
+    const linkTargets = () => {
+      if (linked) return linked;
+      linked = new Set();
+      if (rendered.markdown.includes(docId))
+        for (const block of blocks.values())
+          for (const value of block.values())
+            if (value instanceof Y.Text)
+              for (const { attributes } of value.toDelta() as { attributes?: Record<string, any> }[])
+                if (attributes?.reference?.pageId === docId)
+                  for (const id of attributes.reference.params?.blockIds ?? []) linked.add(id);
+      return linked;
+    };
     const carriesState = (id: string): boolean => {
       const block = blocks.get(id);
-      return !!block && (nativeBlockState(block).length > 0 || children(block).some(carriesState));
+      return !!block && (linkTargets().has(id) || nativeBlockState(block).length > 0 || children(block).some(carriesState));
+    };
+    // Everything a block and its subtree show beyond Markdown, so copies with equal signatures are interchangeable.
+    const stateSignature = (node: MarkdownSpan): string => {
+      const block = blocks.get(node.id);
+      return JSON.stringify([
+        node.opaque ? node.id : "",
+        block ? [...nativeSnapshot(block)].map(([item, values]) => [item, [...values]]) : [],
+        shownBefore.get(node.id) ?? "",
+        linkTargets().has(node.id),
+        node.children.map(stateSignature),
+      ]);
     };
     const markAmbiguous = (id: string) => {
       ambiguousIds.add(id);
@@ -393,9 +360,15 @@ function operationPlan(
       if (block) children(block).forEach(markAmbiguous);
     };
     const created = new Map<string, Y.Map<any>>();
+    // Each created block's state as the Markdown built it, and its parent in the planned page.
+    const createdState = new Map<string, ReturnType<typeof nativeSnapshot>>();
+    const plannedParent = new Map<string, string>();
+    const shownBefore = shownBackgrounds(blocks);
     const removed = new Map<string, MarkdownSpan>();
     // Blocks rewritten in place, with their native state before the rewrite, for the native-state guard.
     const rewritten = new Map<string, ReturnType<typeof nativeSnapshot>>();
+    // The new content each rewritten block takes, which can be text a removed block held.
+    const rewrittenFrom = new Map<string, Y.Map<any>>();
     const recordLoss = (id: string, state: string[], requiresPermission = false) => {
       if (!state.length) return;
       const lost = losses.get(id) ?? { state: new Set<string>(), requiresPermission: false };
@@ -427,6 +400,8 @@ function operationPlan(
     const validateCopy = (node: MarkdownSpan) => {
       if (node.opaque && blocks.has(node.id)) invalid("A native block must remain under its current parent.");
       created.set(node.id, source.get(node.id)!);
+      createdState.set(node.id, nativeSnapshot(source.get(node.id)!));
+      for (const child of node.children) plannedParent.set(child.id, node.id);
       node.children.forEach(validateCopy);
     };
     const copyTree = (node: MarkdownSpan) => {
@@ -445,6 +420,7 @@ function operationPlan(
       const target = blocks.get(old.id)!,
         from = source.get(node.id)!;
       rewritten.set(old.id, nativeSnapshot(target));
+      rewrittenFrom.set(old.id, from);
       if (target.has("prop:" + parentLinkMarker)) operations.push(() => target.delete("prop:" + parentLinkMarker));
       if (!same(ownShape(target, old.flavour), ownShape(from, node.flavour))) {
         const textEdits: Operation[] = [];
@@ -486,9 +462,17 @@ function operationPlan(
               };
             });
           };
+          // A row or column with state keeps a partner only where its place is certain, as a block does.
+          const items = [...nativeSnapshot(target)].map(([item, values]) => [item, [...values]] as const);
           for (const axis of ["rows", "columns"] as const) {
             const nodes = axes(from, axis);
-            const { matches: matched } = siblingMatches(axes(target, axis), nodes);
+            const of = (id: string) =>
+              items.filter(([item]) => item.includes(axis === "rows" ? `rows.${id}.` : `columns.${id}.`) || item.includes(axis === "rows" ? `cells.${id}:` : `:${id}.`));
+            const { matches: matched, ambiguous } = siblingMatches(axes(target, axis), nodes, {
+              stateful: (node) => of(node.id).length > 0,
+              signature: (node) => JSON.stringify(of(node.id)),
+            });
+            if (ambiguous.length) ambiguousIds.add(old.id);
             table[axis] = nodes.map((node, i) => matched.get(i)?.id ?? node.id);
           }
         }
@@ -593,7 +577,10 @@ function operationPlan(
       reconcile(old.children, node.children, old.id);
     };
     const reconcile = (old: MarkdownSpan[], nodes: MarkdownSpan[], parentId: string) => {
-      const { matches: matched, ambiguous } = siblingMatches(old, nodes, (node) => node.opaque || carriesState(node.id));
+      const { matches: matched, ambiguous } = siblingMatches(old, nodes, {
+        stateful: (node) => node.opaque || carriesState(node.id),
+        signature: stateSignature,
+      });
       for (const node of ambiguous) markAmbiguous(node.id);
       const used = new Set([...matched.values()].map((node) => node.id));
       const invisible = new Set(
@@ -629,6 +616,20 @@ function operationPlan(
         removalState(removed);
         operations.push(() => removeTree(removed));
       }
+      // A block Markdown cannot show keeps its place, so with state it needs both its neighbours kept and adjacent.
+      const at = new Map(desired.map((id, i) => [id, i]));
+      old.forEach((node, i) => {
+        if (!invisible.has(node.id) || !carriesState(node.id)) return;
+        let before = i - 1,
+          after = i + 1;
+        while (before >= 0 && invisible.has(old[before].id)) before--;
+        while (after < old.length && invisible.has(old[after].id)) after++;
+        const from = before < 0 ? -1 : (at.get(old[before].id) ?? NaN),
+          to = after < old.length ? (at.get(old[after].id) ?? NaN) : desired.length;
+        if (to === from + 1) return;
+        markAmbiguous(node.id);
+        recordLoss(node.id, nativeBlockState(blocks.get(node.id)!), true);
+      });
       const desiredIds = new Set(desired),
         blanks = new Map<string | undefined, string[]>();
       let anchor: string | undefined;
@@ -678,30 +679,7 @@ function operationPlan(
       const keptOrder = parentOrder.filter((id) => perParent.has(id));
       const requestedOrder = [...perParent.keys()].filter((id) => parentSet.has(id));
       if (!same(keptOrder, requestedOrder)) invalid("An edit cannot reorder native note containers.");
-      // Text that leaves a block, by its removal or rewrite, and lands in a new or rewritten block of a note
-      // with another background loses the background it showed.
-      const left = new Map<string, TextCopy[]>(),
-        landed: { key: string; background: unknown }[] = [],
-        rewrittenTo = new Map<string, string>();
-      const isNote = (id: string) => blocks.get(id)?.get("sys:flavour") === "affine:note";
-      const shown = new Set(
-        [parentId, ...old.map((node) => node.parentId)].filter(isNote).map((id) => JSON.stringify(noteBackground(blocks.get(id)!))),
-      );
-      if (shown.size > 1)
-        matched.forEach((existing, i) => normalized(existing) !== normalized(nodes[i]) && rewrittenTo.set(existing.id, nodes[i].id));
-      for (const node of shown.size > 1 ? old : []) {
-        if (!isNote(node.parentId) || (used.has(node.id) && !rewrittenTo.has(node.id))) continue;
-        const key = recreationKey(blocks.get(node.id)!);
-        if (key) left.set(key, (left.get(key) ?? []).concat({ id: node.id, background: noteBackground(blocks.get(node.parentId)!) }));
-      }
-      for (const [ownerId, ids] of left.size ? perParent : [])
-        for (const id of ids) {
-          const from = owners.has(id) ? rewrittenTo.get(id) : id,
-            key = from && isNote(ownerId) ? recreationKey(source.get(from)!) : undefined;
-          if (key && left.has(key)) landed.push({ key, background: noteBackground(blocks.get(ownerId)!) });
-        }
-      for (const { id, background } of backgroundMoves(left, landed))
-        recordLoss(id, [`note background ${JSON.stringify(background)}`], true);
+      for (const [ownerId, ids] of perParent) for (const id of ids) plannedParent.set(id, ownerId);
       for (const ownerId of new Set([...parentOrder, ...perParent.keys()])) {
         const desiredChildren = perParent.get(ownerId) ?? [];
         if (same(previousByParent.get(ownerId) ?? [], desiredChildren)) continue;
@@ -736,7 +714,8 @@ function operationPlan(
       }
     }
     // Carry-over mutates parsed blocks before the queued copyTree operations clone them.
-    const retainedProps = new Map<string, Set<string>>();
+    const retainedProps = new Map<string, Set<string>>(),
+      carried = new Map<string, Set<string>>();
     for (const id of removed.keys()) {
       const block = blocks.get(id)!;
       const key = mediaKey(block);
@@ -751,9 +730,21 @@ function operationPlan(
         props.add(prop);
       }
       retainedProps.set(id, props);
+      carried.set(from.get("sys:id"), props);
     }
-    classifyRemovals(blocks, created, removed, retainedProps, recordLoss);
+    // The background a created block will show: its planned note's, or the one its kept ancestor shows.
+    const plannedBackground = (id: string): string | undefined => {
+      for (let at: string | undefined = id; at; at = plannedParent.get(at)) {
+        const block = blocks.get(at) ?? source.get(at);
+        if (block?.get("sys:flavour") === "affine:note") return JSON.stringify(noteBackground(block));
+        if (!created.has(at) && shownBefore.has(at)) return shownBefore.get(at);
+      }
+    };
+    // Text can reappear in a created block or in a kept block rewritten to hold it.
+    const holders = new Map([...created, ...rewrittenFrom]);
+    classifyRemovals(blocks, holders, removed, rewrittenFrom.keys(), retainedProps, recordLoss, shownBefore, plannedBackground);
     for (const id of ambiguousIds) {
+      if (linkTargets().has(id) && removed.has(id)) recordLoss(id, ["block links that point to it"]);
       const loss = losses.get(id);
       if (loss) loss.requiresPermission = loss.ambiguous = true;
     }
@@ -766,7 +757,7 @@ function operationPlan(
       }
     };
     references(nextRoots);
-    return { operations, losses, removed, referencedPages, rewritten };
+    return { operations, losses, removed, referencedPages, rewritten, createdState, carried, shownBefore };
   } finally {
     if (!built) parsed.destroy();
   }
@@ -838,7 +829,7 @@ function reconcileMarkdown(
   if (markdown === rendered.markdown && (markdown || !transformed.replacing || !rendered.roots.length)) return warnings;
   // Rendered Markdown escapes raw HTML, so an HTML block in the new Markdown came from this edit.
   if (!transformed.built) warnings.push(...unsupportedMarkdownWarnings(markdown));
-  const { operations, losses, removed, referencedPages, rewritten } = operationPlan(
+  const { operations, losses, removed, referencedPages, rewritten, createdState, carried, shownBefore } = operationPlan(
     session,
     docId,
     doc,
@@ -861,7 +852,7 @@ function reconcileMarkdown(
   // The planned state-loss guard runs after matching and text planning, before any native mutation.
   const describe = ([id, loss]: [string, { state: Set<string>; ambiguous?: boolean }]) =>
     `Block "${id}" would lose ${[...loss.state].join(", ")}.` +
-    (loss.ambiguous ? " Its text repeats with the same neighbours, so its place in the new Markdown is ambiguous." : "");
+    (loss.ambiguous ? " Its text, or the text around it up to the nearest unique block, repeats or changed, so its place in the new Markdown is ambiguous." : "");
   const blocked = [...losses].filter(([, loss]) => loss.requiresPermission).map(describe);
   if (blocked.length && !allowDeleting)
     invalid(
@@ -888,15 +879,7 @@ function reconcileMarkdown(
             if (existed.has(target) && !blocks.has(target))
               broken.add(`Block "${id}" links to block "${target}", which this edit removed.`);
   for (const message of broken) warnings.push({ code: "native_state_dropped", message });
-  // The native-state guard: a rewritten block that lost state the plan did not report still warns.
-  for (const [id, before] of rewritten) {
-    const block = blocks.get(id),
-      reported = losses.get(id)?.state ?? new Set<string>(),
-      lost = block
-        ? droppedState(before, nativeSnapshot(block)).filter((item) => !reported.has(item) && !reported.has(item.replace(/^\S+ /, "")))
-        : [];
-    if (lost.length) warnings.push({ code: "native_state_dropped", message: `Block "${id}" lost ${lost.join(", ")}.` });
-  }
+  warnings.push(...committedStateWarnings(blocks, losses, shownBefore, rewritten, createdState, carried));
   return warnings;
 }
 
