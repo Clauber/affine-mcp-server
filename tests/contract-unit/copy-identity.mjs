@@ -2,6 +2,7 @@
 // media state never swap sections silently, and copies whose equal inline state was stored in a different
 // attribute order still count as identical, so harmless edits around them proceed.
 import assert from "node:assert/strict";
+import * as Y from "yjs";
 import { children } from "../../dist/affine/contractSession.js";
 import { markdownOf } from "../../dist/contract/markdown.js";
 import { editContent, replaceMarkdown, replaceWithBlocks } from "../../dist/contract/reconcile.js";
@@ -90,3 +91,36 @@ for (const [mode, run] of Object.entries(write)) {
   p.doc.destroy();
 }
 console.log("PASS copy-identity: equal inline state stored in a different key order does not refuse an append");
+
+// Formatting inside a nested property, such as rich text kept in a map, tells copies apart like top-level text does.
+for (const [mode, run] of Object.entries(write)) {
+  const section = (name) => `## Task ${name}\n\nContext\n\nRepeated text`;
+  const p = page(["A", "B"].map(section).join("\n\n"));
+  const source = markdownOf(session, p.doc, docId).markdown,
+    target = ["B", "A"].map(section).join("\n\n");
+  const copies = children(p.note).filter((id) => p.blocks.get(id).get("prop:text")?.toString() === "Repeated text");
+  copies.forEach((id, i) => {
+    const block = p.blocks.get(id),
+      text = new Y.Text("Annotation");
+    block.set("prop:background", "red");
+    block.set("prop:extra", new Y.Map([["text", text]]));
+    text.format(i ? 0 : 4, 3, { "comment-extra": true });
+  });
+  const rangeIn = (task) =>
+    children(p.note)
+      .filter((id) => owners(p, [id])[id] === task && p.blocks.get(id).get("prop:extra"))
+      .map((id) => JSON.stringify(p.blocks.get(id).get("prop:extra").get("text").toDelta()))
+      .join();
+  const before = { a: rangeIn("Task A"), b: rangeIn("Task B") };
+  let warnings = [];
+  try {
+    warnings = run(p, source, target);
+  } catch {
+    // A refusal leaves the page unchanged, which the assertions below accept.
+  }
+  assert.ok(!(rangeIn("Task A") === before.b && rangeIn("Task B") === before.a), `${mode}: the nested annotation swapped sections`);
+  const kept = rangeIn("Task A") === before.a && rangeIn("Task B") === before.b;
+  assert.ok(kept || warnings.some((w) => w.code === "native_state_dropped"), `${mode}: the nested annotation was lost without a warning`);
+  p.doc.destroy();
+}
+console.log("PASS copy-identity: copies whose nested rich text differs never swap sections silently");

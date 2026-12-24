@@ -185,6 +185,16 @@ const sortedKeys = (value: unknown): unknown =>
         )
       : value;
 
+// Rich text at any depth keeps its formatted ranges, which toJSON flattens to a plain string.
+const exactValue = (value: unknown): unknown =>
+  value instanceof Y.Text
+    ? value.toDelta()
+    : value instanceof Y.Map
+      ? Object.fromEntries([...value.entries()].map(([key, item]) => [key, exactValue(item)]))
+      : value instanceof Y.Array
+        ? value.toArray().map(exactValue)
+        : plain(value);
+
 /**
  * Everything a block stores except its identity, timestamps and layout position, with exact inline deltas,
  * as JSON with sorted keys: two blocks with equal results cannot be told apart. A value equal to the default
@@ -197,7 +207,7 @@ export function exactState(block: Y.Map<any>): string {
   for (const [key, value] of block.entries()) {
     const prop = key.replace(/^prop:/, "");
     if (value === undefined || /^(sys:|meta:)/.test(prop) || positionalProps.has(prop)) continue;
-    const json = value instanceof Y.Text ? value.toDelta() : plain(value);
+    const json = exactValue(value);
     if (Object.hasOwn(fallback, prop) && same(json, fallback[prop])) continue;
     if (prop === "comments" && json && typeof json === "object" && !Object.keys(json).length) continue;
     state.push([key, json]);
