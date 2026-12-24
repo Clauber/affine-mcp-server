@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import * as Y from 'yjs';
 
 import { parseMarkdownToOperations } from '../dist/markdown/parse.js';
@@ -259,6 +260,51 @@ function testListItemQuotesBecomeNativeChildren() {
     ['quote', '"Review."'],
     ['paragraph', 'Source: review'],
   ]);
+}
+
+// AEK-415 round 3: no block structure becomes item or quote text while the result says lossless.
+function testFlattenedStructureIsNativeOrReportedLossy() {
+  const heading = parseMarkdownToOperations('- Parent\n\n  ## Child heading\n\n  After');
+  assert.equal(heading.lossy, false);
+  assert.deepEqual(heading.warnings, []);
+  assert.equal(heading.operations[0].text, 'Parent');
+  assert.deepEqual(heading.operations[0].children.map(child => [child.type, child.level, child.text]), [
+    ['heading', 2, 'Child heading'],
+    ['paragraph', undefined, 'After'],
+  ]);
+  // Export keeps the heading inside its item, so a second import gives the same tree.
+  const rendered = renderBlocksToMarkdown({
+    rootBlockIds: ['item'],
+    blocksById: new Map([
+      ['item', markdownBlock({ id: 'item', flavour: 'affine:list', type: 'bulleted', text: 'Parent', childIds: ['child'] })],
+      ['child', markdownBlock({ id: 'child', parentId: 'item', type: 'h2', text: 'Child heading' })],
+    ]),
+  });
+  assert.equal(rendered.markdown.trim(), '- Parent\n\n  ## Child heading');
+  assert.deepEqual(parseMarkdownToOperations(rendered.markdown).operations[0].children.map(child => child.type), ['heading']);
+
+  for (const [markdown, warning] of [
+    ['- ![image](https://example.com/a.png)', /images inside text, list items.*kept as Markdown text/],
+    ['Text ![image](https://example.com/a.png) more', /images inside text.*kept as Markdown text/],
+    ['> quote\n>\n> ```js\n> const secret = 123;\n> ```', /Code blocks inside markdown blockquotes were flattened/],
+  ]) {
+    const parsed = parseMarkdownToOperations(markdown);
+    assert.equal(parsed.lossy, true, markdown);
+    assert.ok(parsed.warnings.some(w => warning.test(w)), `${markdown}: ${JSON.stringify(parsed.warnings)}`);
+  }
+  // An image that becomes its own block is reported once, as a bookmark, not as kept text.
+  const own = parseMarkdownToOperations('![image](https://example.com/a.png)');
+  assert.deepEqual(own.operations.map(operation => operation.type), ['bookmark']);
+  assert.ok(!own.warnings.some(w => /kept as Markdown text/.test(w)));
+}
+
+// markdown-it runs with html:false, so block HTML is text and no parser branch handles html_block.
+function testBlockHtmlIsParagraphText() {
+  const parsed = parseMarkdownToOperations('<div class="note">Hello</div>');
+  assert.deepEqual(parsed.operations.map(operation => [operation.type, operation.text]), [['paragraph', '<div class="note">Hello</div>']]);
+  assert.deepEqual(parsed.warnings, []);
+  const source = readFileSync(new URL('../src/markdown/parse.ts', import.meta.url), 'utf8');
+  assert.ok(!/["']html_block["']/.test(source), 'parse.ts keeps no unreachable html_block branch');
 }
 
 function testMarkdownNestingLimitReportsPossibleLoss() {
@@ -546,6 +592,8 @@ testNestedListParserPreservesHierarchyAndRichText();
 testMixedNestedListParserPreservesOrderAndTaskStates();
 testUnsupportedListContentRetainsTruthfulWarnings();
 testListItemQuotesBecomeNativeChildren();
+testFlattenedStructureIsNativeOrReportedLossy();
+testBlockHtmlIsParagraphText();
 testMarkdownNestingLimitReportsPossibleLoss();
 testPlainTextExportCompatibility();
 testSupportedRichTextExport();

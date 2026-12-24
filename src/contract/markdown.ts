@@ -1,6 +1,13 @@
 import * as Y from "yjs";
 import { generateNKeysBetween } from "fractional-indexing";
-import { preserveTokenPattern } from "./keys.js";
+import {
+  columnAnchorKey,
+  columnGroupKey,
+  columnIndexKey,
+  layoutPendingKey,
+  pendingFile,
+  preserveTokenPattern,
+} from "./keys.js";
 import { parseMarkdownToOperations, parseInlineMarkdown } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { renderMarkdownImage, escapeMarkdownLinkLabel, escapeMarkdownLinkDestination } from "../markdown/safety.js";
@@ -9,7 +16,6 @@ import { attach, children, newBlock, pageFor, textValue, type ContractSession } 
 import { invalid, type Warning } from "./errors.js";
 import { plain } from "./properties.js";
 import { normalizeBlockUrl } from "../urlSafety.js";
-import { pendingFile } from "./attachments.js";
 export type ContractBlock = {
   type: string;
   text?: string;
@@ -347,7 +353,7 @@ export function insertContractBlocks(
         newBlock("affine:paragraph", {
           type: "text",
           text: textValue(""),
-          contractColumnAnchor: group,
+          [columnAnchorKey]: group,
         }),
         index,
       );
@@ -359,8 +365,9 @@ export function insertContractBlocks(
           index: `a${i + 1}`,
           hidden: false,
           background: "var(--affine-background-primary-color)",
-          contractColumnGroup: group,
-          contractColumnIndex: i,
+          [columnGroupKey]: group,
+          [columnIndexKey]: i,
+          [layoutPendingKey]: true,
           contractPadding: o.columnPadding?.[i] ?? ["", ""],
         });
         attach(blocks, pageFor(blocks), note);
@@ -590,17 +597,17 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
   const groups = new Map<string, Y.Map<any>[]>();
   const anchored = new Set<string>();
   for (const block of blocks.values()) {
-    const group = block.get("prop:contractColumnGroup");
+    const group = block.get("prop:" + columnGroupKey);
     if (group) {
       const notes = groups.get(group) ?? [];
       notes.push(block);
       groups.set(group, notes);
     }
-    const anchor = block.get("prop:contractColumnAnchor");
+    const anchor = block.get("prop:" + columnAnchorKey);
     if (anchor) anchored.add(anchor);
   }
   for (const notes of groups.values())
-    notes.sort((a, b) => a.get("prop:contractColumnIndex") - b.get("prop:contractColumnIndex"));
+    notes.sort((a, b) => a.get("prop:" + columnIndexKey) - b.get("prop:" + columnIndexKey));
   const renderedGroups = new Set<string>(),
     visiting = new Set<string>();
   const parts: string[] = [];
@@ -627,7 +634,7 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
         (block?.get("sys:flavour") === "affine:note" && block.get("prop:displayMode") === "edgeless")
       )
         continue;
-      const group = block?.get("prop:contractColumnGroup");
+      const group = block?.get("prop:" + columnGroupKey);
       if (group && (anchored.has(group) || renderedGroups.has(group))) continue;
       const style = styleOf(id);
       const ordinal = style === "numbered"
@@ -676,8 +683,8 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
     const kids = children(block),
       text = block.get("prop:text");
     const pad = plain(block.get("prop:contractPadding")) ?? ["", ""];
-    const anchor = block.get("prop:contractColumnAnchor");
-    const group = anchor ?? block.get("prop:contractColumnGroup");
+    const anchor = block.get("prop:" + columnAnchorKey);
+    const group = anchor ?? block.get("prop:" + columnGroupKey);
     if (group && !renderedGroups.has(group)) {
       renderedGroups.add(group);
       node.flavour = "contract:columns";

@@ -1,14 +1,14 @@
 import * as Y from "yjs";
 import { generateNKeysBetween } from "fractional-indexing";
-import { children, newBlock, pageFor } from "../affine/contractSession.js";
+import { children, isTextNote, newBlock, pageFor } from "../affine/contractSession.js";
 import type { Warning } from "./errors.js";
+import { columnAnchorKey, columnGroupKey, columnIndexKey, continuationKey, layoutPendingKey } from "./keys.js";
 
 // AFFiNE 0.27.4 has no column block, so a Notion column group is one note per column. Page mode shows
 // notes one after another in page order, so the text note is split at each group: the text before a
 // group ends with the group's anchor paragraph, the group's column notes follow, and the text after it
 // lives in a continuation note. Edgeless shows the same notes stacked, each group side by side.
 
-export const continuationKey = "contractColumnContinuation";
 const textWidth = 800,
   columnGap = 20,
   rowGap = 40,
@@ -16,9 +16,7 @@ const textWidth = 800,
   titleHeight = 96;
 const columnWidth = (count: number) => (count <= 3 ? 400 : count === 4 ? 300 : 200);
 const prop = (block: Y.Map<any> | undefined, key: string) => block?.get("prop:" + key);
-const isNote = (block: Y.Map<any> | undefined) => block?.get("sys:flavour") === "affine:note";
-const isTextNote = (block: Y.Map<any> | undefined) =>
-  isNote(block) && !prop(block, "contractColumnGroup") && prop(block, "displayMode") !== "edgeless";
+const isNote = (block: unknown): block is Y.Map<any> => block instanceof Y.Map && block.get("sys:flavour") === "affine:note";
 const textOf = (block: Y.Map<any> | undefined) => {
   const text = prop(block, "text");
   return text instanceof Y.Text ? text.toString() : "";
@@ -61,14 +59,19 @@ function firstText(blocks: Y.Map<any>, block: Y.Map<any> | undefined): string {
  * bounds. Idempotent. Returns one warning for each column group whose layout this call changed.
  */
 export function layoutColumns(blocks: Y.Map<any>): Warning[] {
+  const columns = new Map<string, Y.Map<any>[]>();
+  let continued = false;
+  for (const block of blocks.values()) {
+    if (!isNote(block)) continue;
+    const group = prop(block, columnGroupKey);
+    if (group) columns.set(group, [...(columns.get(group) ?? []), block]);
+    continued ||= Boolean(prop(block, continuationKey));
+  }
+  // A page without column layout is left as it is, so the legacy tools can call this on any doc.
+  if (!columns.size && !continued) return [];
+  for (const notes of columns.values()) notes.sort((a, b) => prop(a, columnIndexKey) - prop(b, columnIndexKey));
   const page = pageFor(blocks),
     pageChildren = page.get("sys:children") as Y.Array<string>;
-  const columns = new Map<string, Y.Map<any>[]>();
-  for (const block of blocks.values()) {
-    const group = prop(block, "contractColumnGroup");
-    if (isNote(block) && group) columns.set(group, [...(columns.get(group) ?? []), block]);
-  }
-  for (const notes of columns.values()) notes.sort((a, b) => prop(a, "contractColumnIndex") - prop(b, "contractColumnIndex"));
   const notesOnPage = () => children(page).map((id) => blocks.get(id)!);
   const continuation = (group: string) => notesOnPage().find((b) => isNote(b) && prop(b, continuationKey) === group);
   // Only an anchor directly in a text note can split it; a group nested in a callout or toggle keeps its place.
@@ -76,20 +79,19 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
     const found = new Map<string, Y.Map<any>>();
     for (const note of notesOnPage().filter(isTextNote))
       for (const id of children(note)) {
-        const group = prop(blocks.get(id), "contractColumnAnchor");
+        const group = prop(blocks.get(id), columnAnchorKey);
         if (group && columns.has(group)) found.set(group, note);
       }
     return found;
   };
-  if (!columns.size && !notesOnPage().some((b) => prop(b, continuationKey))) return [];
   // Where a group sits, not its exact bounds, so text edits that only change heights do not warn.
-  // A group the Markdown just created still has the y of 0 its constructor wrote; layout never uses 0.
+  // A group the Markdown just created is still marked pending until this pass places it.
   const signature = (group: string, owner?: Y.Map<any>) =>
     JSON.stringify([
       owner && children(page).indexOf(owner.get("sys:id")),
       columns.get(group)!.map((note) => children(page).indexOf(note.get("sys:id"))),
       continuation(group)?.get("sys:id"),
-      JSON.parse(prop(columns.get(group)![0], "xywh") ?? "[0,0]")[1] === 0,
+      columns.get(group)!.some((note) => prop(note, layoutPendingKey)),
     ]);
   const before = new Map([...anchors()].map(([group, owner]) => [group, signature(group, owner)]));
 
@@ -98,9 +100,9 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
     split = false;
     for (const note of notesOnPage().filter(isTextNote)) {
       const ids = children(note),
-        at = ids.findIndex((id) => columns.has(prop(blocks.get(id), "contractColumnAnchor")));
+        at = ids.findIndex((id) => columns.has(prop(blocks.get(id), columnAnchorKey)));
       if (at < 0 || at === ids.length - 1) continue;
-      const group = prop(blocks.get(ids[at]), "contractColumnAnchor"),
+      const group = prop(blocks.get(ids[at]), columnAnchorKey),
         moved = ids.slice(at + 1);
       let next = continuation(group);
       if (!next) {
@@ -153,7 +155,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
     if (order.includes(id)) return;
     order.push(id);
     const block = blocks.get(id),
-      group = block && prop(blocks.get(children(block).at(-1) ?? ""), "contractColumnAnchor");
+      group = block && prop(blocks.get(children(block).at(-1) ?? ""), columnAnchorKey);
     if (!block || owners.get(group) !== block) return;
     order.push(...columns.get(group)!.map((note) => note.get("sys:id")));
     const next = continuation(group);
@@ -169,7 +171,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
   // 4. Bounds and z-order: text notes full width, each group's columns side by side, stacked downward.
   const notes = order.map((id) => blocks.get(id)!).filter(isNote),
     keys = generateNKeysBetween(null, null, notes.length),
-    groupOf = (note: Y.Map<any>) => (owners.has(prop(note, "contractColumnGroup")) ? columns.get(prop(note, "contractColumnGroup"))! : null);
+    groupOf = (note: Y.Map<any>) => (owners.has(prop(note, columnGroupKey)) ? columns.get(prop(note, columnGroupKey))! : null);
   let y = titleHeight;
   notes.forEach((note, i) => {
     setProp(note, "index", keys[i]);
@@ -184,6 +186,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
     }
     const at = group.indexOf(note),
       width = columnWidth(group.length);
+    if (prop(note, layoutPendingKey)) note.delete("prop:" + layoutPendingKey);
     setProp(note, "xywh", JSON.stringify([at * (width + columnGap), y, width, noteHeight(blocks, note, width)]));
     if (at === group.length - 1) y += Math.max(...group.map((column) => noteHeight(blocks, column, width))) + rowGap;
   });

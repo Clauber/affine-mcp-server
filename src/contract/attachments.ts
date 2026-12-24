@@ -1,15 +1,14 @@
 import * as Y from "yjs";
 import type { GraphQLClient } from "../graphqlClient.js";
 import type { Warning } from "./errors.js";
+import { pendingFile } from "./keys.js";
+import { nativeBlockState } from "./nativeState.js";
 
 // AFFiNE 0.27.4 plays an attachment inline when embed is true, its type starts with video/ and its
 // size is the real byte count, at most FileSizeLimitService.maxFileSize (2 GiB).
 const maxEmbedBytes = 0x80000000;
 export const isPlayableVideo = (type: unknown, size: unknown) =>
   typeof type === "string" && type.startsWith("video/") && typeof size === "number" && size > 0 && size <= maxEmbedBytes;
-
-/** Marks an attachment the contract created; save fills its type and size from the blob. */
-export const pendingFile = "contractFilePending";
 
 export type BlobInfo = { type: string; size: number };
 export type BlobLookup = (sourceId: string) => Promise<BlobInfo | null>;
@@ -39,17 +38,25 @@ export function blobLookup(gql: GraphQLClient, workspaceId: string): BlobLookup 
 }
 
 /** Gives each attachment the contract created its blob's type and size, and plays videos inline. */
-export async function completePendingFiles(blocks: Y.Map<any>, lookup: BlobLookup) {
+export async function completePendingFiles(blocks: Y.Map<any>, lookup: BlobLookup): Promise<Warning[]> {
+  const warnings: Warning[] = [];
   for (const block of [...blocks.values()]) {
     if (!block.get("prop:" + pendingFile)) continue;
     block.delete("prop:" + pendingFile);
     const info = await lookup(String(block.get("prop:sourceId") ?? ""));
-    if (!info) continue;
+    if (!info) {
+      warnings.push({
+        code: "file_not_found",
+        message: `The file of block "${block.get("sys:id")}" (${block.get("prop:name") ?? "file"}) could not be read, so it keeps type application/octet-stream and size 0: AFFiNE shows a file card, and a video will not play inline. Run repair_media once the file is readable.`,
+      });
+      continue;
+    }
     block.set("prop:type", info.type);
     block.set("prop:size", info.size);
     // A recreated block keeps the embed choice it inherited from the block it replaced.
     if (!block.has("prop:embed") && isPlayableVideo(info.type, info.size)) block.set("prop:embed", true);
   }
+  return warnings;
 }
 
 type Repaired = { block_id: string; type: string; size: number; embed: boolean; caption: string };
@@ -101,11 +108,20 @@ export async function repairVideos(
       text.length > 0 &&
       !(next.get("sys:children") as Y.Array<string>)?.length
     ) {
-      if (text.toDelta().some((delta: any) => typeof delta.insert !== "string" || delta.attributes))
-        warnings.push({ code: "caption_formatting_dropped", message: `Caption of block "${id}" keeps the text of block "${next.get("sys:id")}" without its formatting.` });
-      block.set("prop:caption", text.toString());
-      (parent!.get("sys:children") as Y.Array<string>).delete(siblings.indexOf(id) + 1, 1);
-      blocks.delete(next.get("sys:id"));
+      // A caption is a plain string, so a paragraph with comments, alignment or other native state stays.
+      const state = nativeBlockState(next);
+      if (state.length)
+        warnings.push({
+          code: "native_state_preserved",
+          message: `Paragraph "${next.get("sys:id")}" after video "${id}" stays a paragraph, not the caption, because a caption cannot hold its ${state.join(", ")}.`,
+        });
+      else {
+        if (text.toDelta().some((delta: any) => delta.attributes))
+          warnings.push({ code: "caption_formatting_dropped", message: `Caption of block "${id}" keeps the text of block "${next.get("sys:id")}" without its formatting.` });
+        block.set("prop:caption", text.toString());
+        (parent!.get("sys:children") as Y.Array<string>).delete(siblings.indexOf(id) + 1, 1);
+        blocks.delete(next.get("sys:id"));
+      }
     }
     repaired.push({ block_id: id, type: info.type, size: info.size, embed: true, caption: block.get("prop:caption") ?? "" });
   }

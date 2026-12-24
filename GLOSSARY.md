@@ -9,4 +9,7 @@
 | User-authored state | Native annotations, styling, reference extras and non-default UI properties that Markdown cannot represent. The classification table is in `src/contract/nativeState.ts`. |
 | Title promotion | The in-place repair of a database the old tools built without a title column. `affine_update_data_source` turns its rich-text Name column into the title column with the same ID and makes each row a contract row linked to its titled page. |
 | Color fallback | A Notion option color AFFiNE cannot show, stored as the closest AFFiNE tag color with a `color_fallback` warning. Brown is stored as gray. |
-| Markdown bookkeeping | Contract properties that record the Markdown representation, including column grouping, padding, file references and generated parent-link markers. |
+| Markdown bookkeeping | Contract properties that record the Markdown representation, including column grouping, padding, file references, a new column group's pending layout and generated parent-link markers. |
+| Text note | A page-visible note that holds page text: not edgeless-only and not one of the column layout's column notes. Continuation notes are text notes. `isTextNote` in `src/affine/contractSession.ts` is the only test; the first text note in page order is the main note, and appends go to the last. |
+| Layout note | A column note or continuation note the contract's column layout made. Replacing a page's Markdown removes them with the text. |
+| Title stand-in | The `{id: "title"}` entry the AFFiNE UI keeps in a view's columns while the database has no title column. It is native state until title promotion, which removes it. |

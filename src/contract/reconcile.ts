@@ -40,7 +40,7 @@ import {
   tableLayoutField,
   type TableProp,
 } from "./nativeState.js";
-import { pendingFile } from "./attachments.js";
+import { columnAnchorKey, columnGroupKey, columnIndexKey, pendingFile } from "./keys.js";
 import { layoutColumns } from "./columns.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
@@ -617,11 +617,11 @@ function operationPlan(
       desired = desired.flatMap((id) => [...(blanks.get(id) ?? []).reverse(), id]);
       desired.push(...(blanks.get(undefined) ?? []).reverse());
       const parent = blocks.get(parentId);
-      if (parent?.get("prop:contractColumnAnchor")) {
+      if (parent?.get("prop:" + columnAnchorKey)) {
         operations.push(() =>
           desired.forEach((id, i) => {
-            blocks.get(id)!.set("prop:contractColumnGroup", parent.get("prop:contractColumnAnchor"));
-            blocks.get(id)!.set("prop:contractColumnIndex", i);
+            blocks.get(id)!.set("prop:" + columnGroupKey, parent.get("prop:" + columnAnchorKey));
+            blocks.get(id)!.set("prop:" + columnIndexKey, i);
           }),
         );
         return;

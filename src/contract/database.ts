@@ -146,8 +146,6 @@ export async function promoteTitleRows(
     if (adopted) docId = adopted.get("id");
     const entry = linkedEntry ?? adopted,
       current = visibleText(String(entry?.get("title") ?? ""));
-    if (adopted && !name)
-      warnings.push({ code: "row_title_defaulted", message: `Row ${rowId} had an empty ${column.name}; its page ${docId} is titled "Untitled".` });
     if (entry && current) {
       if (name && name !== current)
         warnings.push({
@@ -162,9 +160,10 @@ export async function promoteTitleRows(
         entry.set("title", title);
         pageFor((await session.load(docId!, true)).blocks).set("prop:title", textValue(title));
       }
-      if (!name)
-        warnings.push({ code: "row_title_defaulted", message: `Row ${rowId} had an empty ${column.name}; its page ${docId} is titled "Untitled".` });
     }
+    // An adopted page is the one an interrupted earlier run titled, so a retry warns as that run did.
+    if (!name && (adopted || !(entry && current)))
+      warnings.push({ code: "row_title_defaulted", message: `Row ${rowId} had an empty ${column.name}; its page ${docId} is titled "${title}".` });
     if (typed && typed !== title)
       warnings.push({ code: "row_text_replaced", message: `Row ${rowId} text "${typed}" was replaced by the link to its page ${docId}.` });
     const linked = deltas.length === 1 && deltas[0].attributes?.reference?.type === "LinkedPage" && deltas[0].attributes.reference.pageId === docId;

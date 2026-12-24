@@ -13,7 +13,9 @@ import { parseContractRef, formatContractRef } from "../../dist/contract/ids.js"
 import { markdownOf, unsupportedMarkdownWarnings } from "../../dist/contract/markdown.js";
 import { insertAfterSelection, replaceMarkdown } from "../../dist/contract/reconcile.js";
 import { page, session as pageSession, docId as pageDocId } from "./fixture.mjs";
-import { completePendingFiles, exportWarnings, pendingFile, repairVideos } from "../../dist/contract/attachments.js";
+import { completePendingFiles, exportWarnings, repairVideos } from "../../dist/contract/attachments.js";
+import { columnGroupKey, columnIndexKey, continuationKey, layoutPendingKey, pendingFile } from "../../dist/contract/keys.js";
+import { findNote, isLayoutNote, isTextNote, pageEndNote, textNotes } from "../../dist/affine/contractSession.js";
 import { nativeBlockState } from "../../dist/contract/nativeState.js";
 import { layoutColumns } from "../../dist/contract/columns.js";
 import { editContent } from "../../dist/contract/reconcile.js";
@@ -634,4 +636,208 @@ const snapshot = (db) => JSON.stringify(db.toJSON());
   assert.equal(read(), removed);
   assert.ok(shape().includes("Inserted|Middle edited|After|@"), JSON.stringify(shape()));
   console.log("PASS notion-fidelity: column groups split the text note, stack without overlap, survive edits, add and remove groups");
+}
+
+// AEK-415 round 3, audit 2: caption repair keeps a paragraph whose native block state a caption cannot hold.
+{
+  const lookup = async (key) => (key === "vid" ? { type: "video/mp4", size: 68755 } : null);
+  const migrated = page(`<file src="file://vid">clip.mp4</file>\n\nCaption with comments`);
+  for (const b of migrated.blocks.values()) b.delete("prop:" + pendingFile);
+  const card = [...migrated.blocks.values()].find((b) => b.get("sys:flavour") === "affine:attachment");
+  const paragraph = [...migrated.blocks.values()].find((b) => b.get("prop:text")?.toString() === "Caption with comments");
+  const comments = new Y.Map();
+  paragraph.set("prop:comments", comments);
+  comments.set("comment-1", true);
+  paragraph.set("prop:textAlign", "center");
+  const fixed = await repairVideos(migrated.blocks, lookup, undefined, true);
+  assert.deepEqual(fixed.repaired.map((r) => [r.block_id, r.embed, r.caption]), [[card.get("sys:id"), true, ""]]);
+  assert.deepEqual(fixed.warnings.map((w) => w.code), ["native_state_preserved"]);
+  for (const part of [paragraph.get("sys:id"), card.get("sys:id"), "prop:comments", "prop:textAlign"])
+    assert.ok(fixed.warnings[0].message.includes(part), part);
+  assert.equal(migrated.blocks.get(paragraph.get("sys:id")), paragraph);
+  assert.deepEqual([paragraph.get("prop:comments").toJSON(), paragraph.get("prop:textAlign")], [{ "comment-1": true }, "center"]);
+  assert.ok(children(migrated.note).includes(paragraph.get("sys:id")));
+  console.log("PASS notion-fidelity: caption repair keeps a paragraph with comments or alignment and says why");
+}
+
+// AEK-415 round 3, audit 3: updating a board on the same property keeps hidden groups and manual card
+// order; moving the grouping to another property starts them empty.
+{
+  const s = workspace(),
+    call = tools(s),
+    host = await s.create("Board host");
+  ensureNote(host.loaded.blocks);
+  const created = ok(
+    await call("affine_create_database", {
+      parent: { page_id: host.id },
+      title: "Board",
+      is_inline: true,
+      properties: { Name: { type: "title" }, Stage: { type: "select", options: [{ name: "Open" }, { name: "Done" }] }, Area: { type: "select", options: [{ name: "Door" }] } },
+    }),
+  );
+  const board = ok(await call("affine_create_view", { database_id: created.database_id, data_source_id: created.data_source_id, name: "Board", type: "board", group_by: "Stage" }));
+  const view = (await s.database(created.database_id)).block.get("prop:views").toArray().find((v) => v.get("id") === s.ref(board.view_id).viewId);
+  const open = created.properties.Stage.options[0].id,
+    entry = new Y.Map(),
+    groups = new Y.Array();
+  entry.set("key", open);
+  entry.set("hide", true);
+  entry.set("manuallyCardSort", Y.Array.from(["row-1"]));
+  groups.push([entry]);
+  view.set("groupProperties", groups);
+  ok(await call("affine_update_view", { view_id: board.view_id, group_by: { property: "Stage", hide_empty: false, sort: "descending" } }));
+  assert.deepEqual(view.get("groupProperties").toJSON(), [{ key: open, hide: true, manuallyCardSort: ["row-1"] }]);
+  assert.deepEqual(view.get("groupBy").toJSON(), { type: "groupBy", columnId: created.properties.Stage.id, name: "select", sort: { desc: true }, hideEmpty: false });
+  ok(await call("affine_update_view", { view_id: board.view_id, name: "Renamed board" }));
+  assert.equal(view.get("groupProperties").length, 1);
+  ok(await call("affine_update_view", { view_id: board.view_id, group_by: "Area" }));
+  assert.deepEqual(view.get("groupProperties").toJSON(), []);
+  assert.equal(ok(await call("affine_fetch_view", { view_id: board.view_id })).group_by.property, created.properties.Area.id);
+  console.log("PASS notion-fidelity: same-property group_by updates keep hidden groups and card order; regrouping resets them");
+}
+
+// AEK-415 round 3, review 11: a view an earlier version wrote keeps no stale contractGroupBy after update_view.
+{
+  const s = workspace(),
+    call = tools(s),
+    host = await s.create("Old view host");
+  ensureNote(host.loaded.blocks);
+  const created = ok(
+    await call("affine_create_database", { parent: { page_id: host.id }, title: "Old", is_inline: true, properties: { Name: { type: "title" }, Stage: { type: "select" } } }),
+  );
+  const block = (await s.database(created.database_id)).block;
+  const [view] = block.get("prop:views").toArray();
+  view.set("contractGroupBy", "Stage");
+  const viewId = s.format({ kind: "view", docId: s.ref(created.database_id).docId, blockId: s.ref(created.database_id).blockId, viewId: view.get("id") }).id;
+  ok(await call("affine_update_view", { view_id: viewId, name: "Renamed" }));
+  assert.equal(view.has("contractGroupBy"), false);
+  assert.equal(view.get("name"), "Renamed");
+  console.log("PASS notion-fidelity: update_view removes the contractGroupBy prop older versions wrote");
+}
+
+// AEK-415 round 3, audit 4: an additive update keeps the "title" stand-in of a database with no title;
+// only promotion drops it.
+{
+  const s = workspace(),
+    call = tools(s),
+    legacy = await legacyDatabase(s);
+  await legacy.row("Sales analytics", "opt-idea");
+  const view = legacy.db.get("prop:views").get(0),
+    standIn = new Y.Map();
+  for (const [k, v] of Object.entries({ id: "title", width: 413, hide: true })) standIn.set(k, v);
+  view.get("columns").push([standIn]);
+  const before = view.get("columns").toJSON();
+  const added = ok(await call("affine_update_data_source", { data_source_id: legacy.id, add_properties: { Notes: { type: "rich_text" } } }));
+  assert.deepEqual(added.warnings, []);
+  const notes = { id: added.properties.Notes.id, width: 200, hide: false };
+  assert.deepEqual(view.get("columns").toJSON(), [...before, notes]);
+  ok(await call("affine_update_data_source", { data_source_id: legacy.id, update_properties: { Stage: { options: [{ id: "opt-idea", name: "Idea", color: "red" }] } } }));
+  assert.deepEqual(view.get("columns").toJSON(), [...before, notes]);
+  ok(await call("affine_update_data_source", { data_source_id: legacy.id, update_properties: { Name: { type: "title" } } }));
+  assert.deepEqual(view.get("columns").toJSON(), [...before.filter((c) => c.id !== "title"), notes]);
+  console.log("PASS notion-fidelity: the native title stand-in survives additive updates and goes only on promotion");
+}
+
+// AEK-415 round 3, review 6: one text-note predicate in page order; append goes to the page end, and a
+// page that ends in a column group gets the new text after the group.
+{
+  const doc = new Y.Doc(),
+    blocks = doc.getMap("blocks"),
+    root = newBlock("affine:page", {}, "root");
+  blocks.set("root", root);
+  const note = (id, props = {}) => newBlock("affine:note", { displayMode: "both", ...props }, id);
+  // Y.Map iteration order puts the column and edgeless notes before the text notes.
+  attach(blocks, root, note("column", { [columnGroupKey]: "g", [columnIndexKey]: 0 }));
+  attach(blocks, root, note("edgeless", { displayMode: "edgeless" }), 0);
+  attach(blocks, root, note("before"), 1);
+  attach(blocks, root, note("after", { [continuationKey]: "g" }));
+  assert.deepEqual(children(root), ["edgeless", "before", "column", "after"]);
+  assert.deepEqual(textNotes(blocks).map((n) => n.get("sys:id")), ["before", "after"]);
+  assert.equal(findNote(blocks).get("sys:id"), "before");
+  assert.equal(ensureNote(blocks).get("sys:id"), "before");
+  assert.equal(pageEndNote(blocks).get("sys:id"), "after");
+  assert.deepEqual(children(root).filter((id) => isLayoutNote(blocks.get(id))), ["column", "after"]);
+  assert.deepEqual(children(root).filter((id) => isTextNote(blocks.get(id))), ["before", "after"]);
+
+  const columnPage = page("Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>");
+  layoutColumns(columnPage.blocks);
+  attach(columnPage.blocks, pageEndNote(columnPage.blocks), newBlock("affine:paragraph", { type: "text", text: textValue("Tail") }));
+  layoutColumns(columnPage.blocks);
+  const order = children(columnPage.blocks.get("root")).map((id) => columnPage.blocks.get(id)).map((n) =>
+    n.get("prop:" + columnGroupKey) ? "col" : children(n).map((id) => columnPage.blocks.get(id).get("prop:text")?.toString() || "@").join("|"),
+  );
+  assert.deepEqual(order, ["Before|@", "col", "col", "Tail"]);
+  assert.match(markdownOf(pageSession, columnPage.doc, pageDocId).markdown, /<\/columns>\n\nTail$/);
+  console.log("PASS notion-fidelity: text notes in page order for find, ensure and page-end; appended text follows a closing column group");
+}
+
+// AEK-415 round 3, review 7: a new column group is marked pending until layout places it; moving a
+// placed column to y = 0 is not a new group.
+{
+  const { blocks } = page("Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n\nAfter");
+  const columnNotes = () => [...blocks.values()].filter((b) => b.get("prop:" + columnGroupKey));
+  assert.ok(columnNotes().every((n) => n.get("prop:" + layoutPendingKey) === true));
+  assert.ok(columnNotes().every((n) => !nativeBlockState(n).some((s) => s.includes(layoutPendingKey))));
+  assert.deepEqual(layoutColumns(blocks).map((w) => w.code), ["columns_stacked_in_page_mode"]);
+  assert.ok(columnNotes().every((n) => !n.has("prop:" + layoutPendingKey)));
+  const [left] = columnNotes();
+  left.set("prop:xywh", JSON.stringify([0, 0, 400, 100]));
+  assert.deepEqual(layoutColumns(blocks), []);
+  assert.notEqual(JSON.parse(left.get("prop:xywh"))[1], 0);
+  console.log("PASS notion-fidelity: column layout tracks new groups with a bookkeeping flag, not y = 0");
+}
+
+// AEK-415 round 3, review 9: one row_title_defaulted per empty row, naming the title the page really has.
+{
+  const s = workspace(),
+    call = tools(s),
+    legacy = await legacyDatabase(s);
+  const blank = await legacy.row("", "opt-idea"),
+    renamed = await legacy.row("", "opt-door");
+  const promote = { data_source_id: legacy.id, update_properties: { Name: { type: "title" } } };
+  const hostState = Y.encodeStateAsUpdate((await s.load(legacy.docId)).doc);
+  s.failSave = (id) => id === legacy.docId;
+  await assert.rejects(call("affine_update_data_source", promote), /socket closed/);
+  s.failSave = undefined;
+  // Between the runs, one adopted page lost its title and the user renamed the other.
+  const pageOf = (rowId) => s.pages().find((p) => p.get("contractRowId") === rowId);
+  pageOf(blank.rowId).set("title", "");
+  pageOf(renamed.rowId).set("title", "Renamed by user");
+  s.reload(legacy.docId, hostState);
+  const defaulted = ok(await call("affine_update_data_source", promote)).warnings.filter((w) => w.code === "row_title_defaulted");
+  assert.equal(defaulted.length, 2, JSON.stringify(defaulted));
+  assert.ok(defaulted.find((w) => w.message.includes(blank.rowId)).message.includes('titled "Untitled"'));
+  assert.ok(defaulted.find((w) => w.message.includes(renamed.rowId)).message.includes('titled "Renamed by user"'));
+  assert.deepEqual([pageOf(blank.rowId).get("title"), pageOf(renamed.rowId).get("title")], ["Untitled", "Renamed by user"]);
+  console.log("PASS notion-fidelity: an empty row name warns once, with the page's actual title");
+}
+
+// AEK-415 round 3, review 10: a file whose blob cannot be read on save says it will not play inline.
+{
+  const { blocks } = page(`<file src="file://gone">clip.mp4</file>`);
+  const file = [...blocks.values()].find((b) => b.get("sys:flavour") === "affine:attachment");
+  const warnings = await completePendingFiles(blocks, async () => null);
+  assert.deepEqual(warnings.map((w) => w.code), ["file_not_found"]);
+  for (const part of [file.get("sys:id"), "clip.mp4", "will not play inline"]) assert.ok(warnings[0].message.includes(part), part);
+  assert.ok(!file.has("prop:" + pendingFile) && !file.has("prop:embed"));
+  assert.deepEqual(await completePendingFiles(page(`<file src="file://vid">clip.mp4</file>`).blocks, async () => ({ type: "video/mp4", size: 9 })), []);
+  // The contract tools add warnings from saves to the result.
+  const s = workspace(),
+    call = tools(s),
+    host = await s.create("Host");
+  ensureNote(host.loaded.blocks);
+  s.warnings = [warnings[0]];
+  const created = ok(await call("affine_create_database", { parent: { page_id: host.id }, title: "T", is_inline: true, properties: { Name: { type: "title" } } }));
+  assert.deepEqual(created.warnings.map((w) => w.code), ["file_not_found"]);
+  console.log("PASS notion-fidelity: unreadable blobs on save return file_not_found, and tools report save warnings");
+}
+
+// AEK-415 round 3, audit 1 (contract path): a heading inside a list item is a native child and round-trips.
+{
+  const render = (markdown) => markdownOf(pageSession, page(markdown).doc, pageDocId).markdown;
+  for (const markdown of ["- Parent\n\n  ## Child heading\n\n  After\n- Next", "1. One\n\n   ### Three\n2. Two"]) assert.equal(render(markdown), markdown);
+  const { blocks } = page("- Parent\n\n  ## Child heading");
+  const item = [...blocks.values()].find((b) => b.get("sys:flavour") === "affine:list");
+  assert.deepEqual(children(item).map((id) => [blocks.get(id).get("prop:type"), blocks.get(id).get("prop:text").toString()]), [["h2", "Child heading"]]);
+  console.log("PASS notion-fidelity: headings inside list items are native children through the contract tools");
 }

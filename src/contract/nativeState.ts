@@ -1,9 +1,15 @@
 import * as Y from "yjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { inlineMarkdownAttributes } from "./markdown.js";
-import { parentLinkMarker } from "./keys.js";
-import { pendingFile } from "./attachments.js";
-import { continuationKey } from "./columns.js";
+import {
+  columnAnchorKey,
+  columnGroupKey,
+  columnIndexKey,
+  continuationKey,
+  layoutPendingKey,
+  parentLinkMarker,
+  pendingFile,
+} from "./keys.js";
 
 // Keys drive state classification; values are defaults supplied by the Markdown constructors.
 export const markdownProps: Record<string, Record<string, unknown>> = {
@@ -21,12 +27,13 @@ export const markdownProps: Record<string, Record<string, unknown>> = {
 
 const markdownBookkeepingProps = new Set([
   "contractPadding",
-  "contractColumnAnchor",
-  "contractColumnGroup",
-  "contractColumnIndex",
+  columnAnchorKey,
+  columnGroupKey,
+  columnIndexKey,
   "contractFileReference",
   pendingFile,
   continuationKey,
+  layoutPendingKey,
   parentLinkMarker,
 ]);
 

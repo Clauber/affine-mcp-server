@@ -33,6 +33,8 @@ type ParseState = {
   warnings: string[];
   warningSet: Set<string>;
   unsupportedCount: number;
+  /** Markdown images that became their own block; every other image stays as literal text. */
+  imageBlocks: number;
 };
 
 function addWarning(state: ParseState, warning: string): void {
@@ -467,6 +469,16 @@ const QUOTE_FLATTENED_BLOCKS: Record<string, string> = {
   table_open: "Tables",
   blockquote_open: "Nested blockquotes",
   heading_open: "Headings",
+  fence: "Code blocks",
+  code_block: "Code blocks",
+};
+
+// Blocks a list item keeps as native children, mapped to their closing token ("" for single tokens).
+const LIST_CHILD_BLOCKS: Record<string, string> = {
+  heading_open: "heading_close",
+  blockquote_open: "blockquote_close",
+  fence: "",
+  code_block: "",
 };
 
 function collectQuoteText(
@@ -480,6 +492,11 @@ function collectQuoteText(
   let firstLine = true;
   for (let i = start; i < end; i += 1) {
     const token = tokens[i];
+    const flattened = QUOTE_FLATTENED_BLOCKS[token.type];
+    if (flattened) {
+      state.unsupportedCount += 1;
+      addWarning(state, `${flattened} inside markdown blockquotes were flattened to quote text.`);
+    }
     if (token.type === "inline") {
       const lineDeltas = renderInline(token.children ?? []);
       const line = deltaToText(lineDeltas);
@@ -508,11 +525,6 @@ function collectQuoteText(
     if (token.type === "math_block" && appendContainedDisplayMath(allDeltas, token, state)) {
       lines.push(AFFINE_INLINE_LATEX_NODE);
       firstLine = false;
-    }
-    const flattened = QUOTE_FLATTENED_BLOCKS[token.type];
-    if (flattened) {
-      state.unsupportedCount += 1;
-      addWarning(state, `${flattened} inside markdown blockquotes were flattened to quote text.`);
     }
   }
 
@@ -578,15 +590,14 @@ function parseList(
           itemText = deltaToText(itemDeltas);
         }
 
-        // AFFiNE 0.27.4 accepts paragraph, quote, callout and code blocks under affine:list,
-        // so these become native children in source order.
-        if (["blockquote_open", "fence", "code_block", "html_block"].includes(current.type)) {
-          const blockClose = current.type === "blockquote_open"
-            ? findMatchingToken(tokens, cursor, "blockquote_open", "blockquote_close")
-            : cursor;
+        // AFFiNE 0.27.4 accepts paragraph (headings and quotes included), callout and code blocks
+        // under affine:list, so these become native children in source order.
+        const childClose = LIST_CHILD_BLOCKS[current.type];
+        if (childClose !== undefined) {
+          const blockClose = childClose ? findMatchingToken(tokens, cursor, current.type, childClose) : cursor;
           if (blockClose < 0 || blockClose > close) {
             state.unsupportedCount += 1;
-            addWarning(state, "Malformed blockquote inside a markdown list item was ignored.");
+            addWarning(state, "Malformed block inside a markdown list item was ignored.");
             break;
           }
           nestedOperations.push(...parseBlocks(tokens, cursor, blockClose + 1, state));
@@ -737,6 +748,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
           const src = getAttr(imageToken, "src");
           const alt = imageToken.content || undefined;
           if (src) {
+            state.imageBlocks += 1;
             state.unsupportedCount += 1;
             addWarning(state, "Markdown images were imported as bookmark blocks (external image blobs are not auto-uploaded).");
             state.operations.push({ type: "bookmark", url: src, caption: alt });
@@ -846,17 +858,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         break;
       }
 
-      case "html_block": {
-        const raw = token.content.trim();
-        if (raw) {
-          state.unsupportedCount += 1;
-          addWarning(state, "HTML blocks were imported as plain paragraph text.");
-          state.operations.push({ type: "paragraph", text: raw });
-        }
-        i += 1;
-        break;
-      }
-
+      // markdown-it runs with html:false, so it never emits html_block tokens; raw HTML arrives as text.
       default:
         i += 1;
         break;
@@ -886,6 +888,7 @@ export function parseMarkdownToOperations(markdown: string): MarkdownParseResult
     warnings: [],
     warningSet: new Set<string>(),
     unsupportedCount: 0,
+    imageBlocks: 0,
   };
 
   const source = markdown ?? "";
@@ -898,6 +901,11 @@ export function parseMarkdownToOperations(markdown: string): MarkdownParseResult
     addWarning(state, "Markdown nesting limit was reached; deeply nested content may have been omitted.");
   }
   parseTokens(tokens, 0, tokens.length, state);
+  const images = tokens.reduce((count, token) => count + (token.children ?? []).filter(child => child.type === "image").length, 0);
+  if (images > state.imageBlocks) {
+    state.unsupportedCount += 1;
+    addWarning(state, "Markdown images inside text, list items, quotes or tables were kept as Markdown text, not image blocks.");
+  }
   const countBlocks = (operations: MarkdownOperation[]): number => operations.reduce(
     (count, operation) => count + 1 + (operation.type === "list" ? countBlocks(operation.children ?? []) : 0),
     0,

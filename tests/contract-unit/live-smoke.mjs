@@ -374,6 +374,41 @@ try {
     '- One\n  - Two\n    - Three\n\n```html\n<div class="note">Hi</div>\n```',
   );
   console.log(JSON.stringify({ ok: true, check: "aek415-legacy-title-repair-colors-and-html" }));
+  const exported = async (ref) => (await call("export_doc_markdown", ref)).markdown;
+  // AEK-415 round 3: an empty title on a linked row is refused and its page keeps its title.
+  const emptyTitle = await client.callTool({ name: "update_database_row", arguments: { ...rowRef, cells: { title: "" } } });
+  assert.equal(emptyTitle.isError, true, JSON.stringify(emptyTitle));
+  assert.match(JSON.stringify(emptyTitle.content), /cannot be empty; nothing was written/);
+  assert.equal((await call("read_doc", { workspaceId: workspace_id, docId: legacyDoc.docId })).title, "Sales analytics");
+  // Legacy Markdown keeps a heading in a list item as a native child; strict refuses Markdown it would flatten.
+  const mdRef = { workspaceId: workspace_id, docId: (await call("create_doc", { workspaceId: workspace_id, title: "Legacy markdown", content: "Start." })).docId };
+  const heading = await call("append_markdown", { ...mdRef, markdown: "- Parent\n\n  ## Child heading", strict: true });
+  assert.equal(heading.lossy, false);
+  assert.match(await exported(mdRef), /- Parent\n\n {2}## Child heading/);
+  const beforeRefusals = await exported(mdRef);
+  const flattened = ["- ![image](https://example.com/a.png)", "> quote\n>\n> ```js\n> const secret = 123;\n> ```"];
+  for (const markdown of flattened) {
+    const strict = await client.callTool({ name: "append_markdown", arguments: { ...mdRef, markdown, strict: true } });
+    assert.equal(strict.isError, true, markdown);
+    assert.match(JSON.stringify(strict.content), /strict=true refused/);
+  }
+  assert.equal(await exported(mdRef), beforeRefusals, "a refused strict write changes nothing");
+  for (const markdown of flattened) {
+    const loose = await call("append_markdown", { ...mdRef, markdown });
+    assert.equal(loose.lossy, true, markdown);
+    assert.ok(loose.warnings.length > 0, markdown);
+  }
+  // A legacy append to a page that ends in a column group lands after the group, natively and in fetch.
+  const columnsEnd = await call("affine_create_pages", {
+    parent: { page_id: hub.id },
+    pages: [{ properties: { title: { title: [{ text: { content: "Columns at the end" } }] } }, content_markdown: "Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>" }],
+  });
+  const columnsRef = { workspaceId: workspace_id, docId: columnsEnd.pages[0].id };
+  await call("append_markdown", { ...columnsRef, markdown: "Tail" });
+  assert.match((await call("affine_fetch", { id: columnsRef.docId })).markdown, /<\/columns>\n\nTail$/);
+  const nativeOrder = await exported(columnsRef);
+  assert.ok(nativeOrder.indexOf("Right") < nativeOrder.indexOf("Tail"), nativeOrder);
+  console.log(JSON.stringify({ ok: true, check: "aek415-round3-legacy-title-markdown-and-append" }));
   console.log(JSON.stringify({ ok: true, contractTools: 30, workspace_id }));
 } finally {
   await client.close();

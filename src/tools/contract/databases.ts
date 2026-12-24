@@ -121,12 +121,16 @@ export function registerDatabaseTools(context: ContractContext) {
       }
       for (const column of columns) if (!old.some((c) => c.id === column.id)) raw.push([yValue(column)]);
       const added = columns.filter((c) => !old.some((o) => o.id === c.id));
+      // AFFiNE keeps a {id: "title"} stand-in entry in each view while no column is the title, so only
+      // promotion makes it stray. Entries of removed columns go too; every other entry stays as it is.
+      const stray = (id: unknown) =>
+        old.some((c) => c.id === id && !columns.some((n) => n.id === id)) ||
+        (promoted !== undefined && id === "title" && !columns.some((c) => c.id === id));
       for (const view of (block.get("prop:views") as Y.Array<any>).toArray()) {
         if (!(view instanceof Y.Map)) continue;
         const cols = view.get("columns") as Y.Array<any>;
         if (cols instanceof Y.Array) {
-          // Entries naming no column go too, such as the "title" stand-in AFFiNE adds while no column is the title.
-          for (let i = cols.length - 1; i >= 0; i--) if (!columns.some((c) => c.id === plain(cols.get(i))?.id)) cols.delete(i, 1);
+          for (let i = cols.length - 1; i >= 0; i--) if (stray(plain(cols.get(i))?.id)) cols.delete(i, 1);
           for (const c of added) cols.push([yValue({ id: c.id, width: 200, hide: false })]);
         }
       }
@@ -256,12 +260,14 @@ export function registerDatabaseTools(context: ContractContext) {
       const next = buildView(block, merged, ref.viewId);
       const preview = new Y.Doc();
       preview.getArray("view").push([next]);
+      // Hidden groups and manual card order are keyed by the grouping property's options, so they
+      // reset only when the grouping moves to another property.
+      const regrouped = plain(view.get("groupBy"))?.columnId !== plain(next.get("groupBy"))?.columnId;
       const fields: Record<string, string[]> = {
         name: ["name"],
         filter: ["filter", "contractFilter"],
         sorts: ["sort", "contractSorts"],
-        // Hidden-group entries are keyed by the old property's options, so a new grouping starts empty.
-        group_by: ["groupBy", "groupProperties"],
+        group_by: regrouped ? ["groupBy", "groupProperties"] : ["groupBy"],
       };
       for (const [key, nativeKeys] of Object.entries(fields))
         if (Object.hasOwn(a, key))
@@ -269,6 +275,8 @@ export function registerDatabaseTools(context: ContractContext) {
             view.set(nativeKey, next.get(nativeKey)?.clone?.() ?? next.get(nativeKey));
       // Repairs a board an older version wrote without groupProperties, which AFFiNE cannot render.
       if (!view.has("groupProperties")) view.set("groupProperties", next.get("groupProperties").clone());
+      // Versions before AEK-415 kept group_by in contractGroupBy; groupBy is now the only source.
+      view.delete("contractGroupBy");
       if (a.properties !== undefined) {
         const rawColumns = view.get("columns") as Y.Array<any>,
           current = rawColumns.toArray().map(plain),

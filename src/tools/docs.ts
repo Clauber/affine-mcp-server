@@ -45,6 +45,8 @@ import {
 } from "../ws.js";
 import * as Y from "yjs";
 import { makeWorkspacePageEntry, pageIsTrashed } from "../affine/metadata.js";
+import { isLayoutNote, isTextNote } from "../affine/contractSession.js";
+import { layoutColumns } from "../contract/columns.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
@@ -1912,19 +1914,15 @@ export function registerDocTools(
   function contractLayoutNoteIds(blocks: Y.Map<any>): { text: string[]; layout: string[] } {
     const pageId = findBlockIdByFlavour(blocks, "affine:page");
     const ids = pageId ? childIdsFrom(findBlockById(blocks, pageId)?.get("sys:children")) : [];
-    const notes = ids.map(id => [id, findBlockById(blocks, id)] as const).filter(([, b]) => b?.get("sys:flavour") === "affine:note");
     return {
-      text: notes.filter(([, b]) => !b!.get("prop:contractColumnGroup") && b!.get("prop:displayMode") !== "edgeless").map(([id]) => id),
-      layout: notes.filter(([, b]) => b!.get("prop:contractColumnGroup") || b!.get("prop:contractColumnContinuation")).map(([id]) => id),
+      text: ids.filter(id => isTextNote(findBlockById(blocks, id))),
+      layout: ids.filter(id => isLayoutNote(findBlockById(blocks, id))),
     };
   }
 
-  /** Default append target: the page's last text note when the contract split the page, else the main note. */
+  /** Default append target: the page's last text note in page order, as in the contract tools. */
   function appendNoteBlock(blocks: Y.Map<any>): string {
-    const notes = contractLayoutNoteIds(blocks);
-    return notes.layout.some(id => findBlockById(blocks, id)?.get("prop:contractColumnContinuation"))
-      ? notes.text[notes.text.length - 1]
-      : ensureNoteBlock(blocks);
+    return contractLayoutNoteIds(blocks).text.at(-1) ?? ensureNoteBlock(blocks);
   }
 
   function buildDefaultNoteBackground(): Y.Map<any> {
@@ -3508,6 +3506,8 @@ export function registerDocTools(
         strict: parsed.strict,
         placement: { parentId: blockId },
       }, databaseRows) : undefined;
+      // Text after a column group's anchor belongs after the group, as the contract tools keep it.
+      const warnings = layoutColumns(blocks).map(warning => warning.message);
 
       await setNewDatabaseRowCreators(databaseRows);
 
@@ -3517,7 +3517,6 @@ export function registerDocTools(
       // Creating an empty table is supported, but nothing on the result said the
       // cells were empty, so a caller that meant to pass cell content had no
       // signal. Name the three ways to fill it rather than rejecting the call.
-      const warnings: string[] = [];
       if (normalized.type === "table" && !normalized.tableData && !normalized.tableCellDeltas) {
         warnings.push(
           `Table ${blockId} was created with no cell content. Pass tableData or tableCellDeltas on append_block to fill it, or use update_table_cell to set cells afterwards.`,
@@ -4416,7 +4415,7 @@ export function registerDocTools(
     const blockIds: string[] = [];
 
     if (replaceExisting) {
-      replaceParentId = ensureNoteBlock(blocks);
+      replaceParentId = contractLayoutNoteIds(blocks).text[0] ?? ensureNoteBlock(blocks);
       const noteBlock = findBlockById(blocks, replaceParentId);
       if (!noteBlock) {
         throw new Error("Unable to resolve note block for markdown replacement.");
@@ -4533,6 +4532,7 @@ export function registerDocTools(
     removedCount: number;
     removedEmptyParagraphCount: number;
     blockIds: string[];
+    layoutWarnings: string[];
   }> {
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
@@ -4550,12 +4550,14 @@ export function registerDocTools(
       const pendingUpdate = captureDocUpdate(doc);
       const databaseRows: Y.Map<any>[] = [];
       const result = applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
+      // Text after a column group's anchor belongs after the group, as the contract tools keep it.
+      const layoutWarnings = layoutColumns(doc.getMap("blocks") as Y.Map<any>).map(warning => warning.message);
       await setNewDatabaseRowCreators(databaseRows);
 
       const delta = pendingUpdate.finish();
       await pushPageDocUpdate(socket, parsed.workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
 
-      return result;
+      return { ...result, layoutWarnings };
     } finally {
       socket.disconnect();
     }
@@ -7504,7 +7506,7 @@ export function registerDocTools(
       appended: applied.appendedCount > 0,
       appendedCount: applied.appendedCount,
       blockIds: applied.blockIds,
-      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings),
+      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings, applied.layoutWarnings),
       lossy: parsedMarkdown.lossy || applied.skippedCount > 0,
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
@@ -9178,6 +9180,10 @@ export function registerDocTools(
       const linkedTitle = titleValue === null
         ? ""
         : (typeof titleValue === "string" ? titleValue : titleValue.map(delta => delta.insert).join("")).trim();
+      // A linked row shows its page's title, and a page cannot be renamed to nothing, so the call is refused.
+      if (linkedDocId && titleValue !== null && !linkedTitle) {
+        throw new Error(`Row '${parsed.rowBlockId}' shows the title of document ${linkedDocId}, which cannot be empty; nothing was written. Pass a non-empty title.`);
+      }
       // The rename would fail after the cells were pushed, so a missing linked doc fails before any write.
       if (linkedDocId && linkedTitle && !workspacePageById(await loadWorkspaceMetadataDoc(ctx.socket, workspaceId), linkedDocId)) {
         throw new Error(`Row '${parsed.rowBlockId}' links to document ${linkedDocId}, which is not in workspace ${workspaceId}; nothing was written.`);
