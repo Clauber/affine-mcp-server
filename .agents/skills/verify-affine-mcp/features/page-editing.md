@@ -25,6 +25,8 @@ An agent edits page Markdown with exact search-and-replace, inserts content afte
 - `W59` stores `Before  \nAfter` as `Before\nAfter`.
 - `W60` makes `update_content` refuse a toggle summary with a link title or an empty link label and leave the page unchanged.
 - `W61` stores `**[T](LinkedPage:id)**` and `[**T**](LinkedPage:id)` as a bold page reference that exports as `**[id](LinkedPage:id)**`.
+- `W65` makes the old `append_markdown` keep an ordered list's start with `lossy: false`: `42. Alpha\n43. Beta` exports a list starting at 42 and fetches as 42 and 43, `0. Zero` exports as 0, and `- Parent\n\n  5. child` exports unchanged.
+- `W66` makes the old `append_markdown` with `strict: true` refuse `[**Alpha** Beta](LinkedPage:id)` with the content guard warning and the page unchanged, and accept `[**Alpha Beta**](LinkedPage:id)` as a bold page reference.
 - Audit units cover table row backgrounds, column widths and cell annotations following content, UI numbered-list swaps, copied child-link marker removal, current UI aliases, and mentions inside collapsed toggles.
 
 ## How to get to it (user POV)

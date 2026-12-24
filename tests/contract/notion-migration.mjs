@@ -992,6 +992,146 @@ await run.check("W56-column-removal-keeps-note-background", "removing a column g
   }
 });
 
+// ---------- round 6: legacy replace, note backgrounds, repeated references and edgeless notes ----------
+
+const exported = async (r, docId) => (await r.tool("export_doc_markdown", { docId }, undefined, "legacy export")).markdown;
+const NOTE_DEFAULT = "var(--affine-background-primary-color)";
+// The web app stores a comment as a mark on the text it covers, and alignment and a background on the block.
+const PARAGRAPH_STATE = { textAlign: "center", background: "red", text: [{ insert: "Retained", attributes: { "comment-w62": true } }, { insert: " text" }] };
+const paragraphState = docId => withStoredDoc(docId, doc => {
+  const p = [...doc.getMap("blocks").values()].find(b => b.get("sys:flavour") === "affine:paragraph" && /^\w+ text$/.test(b.get("prop:text")?.toString?.() ?? ""));
+  return p ? { textAlign: p.get("prop:textAlign") ?? null, background: p.get("prop:background") ?? null, text: p.get("prop:text").toDelta() } : null;
+});
+// A legacy page holding one paragraph "Retained text" with PARAGRAPH_STATE.
+async function statePage(r, docTitle) {
+  r.need(workspaceId, "workspace");
+  const docId = r.need(r.ok(await r.call("create_doc", { title: docTitle, content: "Retained text" }), "create_doc").docId, "create_doc docId");
+  await withStoredDoc(docId, doc => {
+    const p = [...doc.getMap("blocks").values()].find(b => b.get("prop:text")?.toString?.() === "Retained text");
+    p?.get("prop:text").format(0, 8, { "comment-w62": true });
+    p?.set("prop:textAlign", "center");
+    p?.set("prop:background", "red");
+  });
+  const state = await paragraphState(docId);
+  r.assert(same(state, PARAGRAPH_STATE), `the paragraph state was not stored: ${JSON.stringify(state)}`);
+  return docId;
+}
+
+await run.check("W62-legacy-identical-replace-keeps-state", "legacy replace_doc_with_markdown strict with identical Markdown on a paragraph with a comment range, a background and center alignment returns lossy false and no warnings, and the stored paragraph keeps all three", async r => {
+  const docId = await statePage(r, "Legacy identical replace");
+  const out = await r.tool("replace_doc_with_markdown", { docId, markdown: "Retained text", strict: true }, undefined, "identical strict replace");
+  const state = await paragraphState(docId);
+  r.output("result", { lossy: out.lossy, warnings: out.warnings, stored_paragraph: state });
+  r.assert(out.lossy === false && same(out.warnings, []), `lossy ${out.lossy}, warnings ${JSON.stringify(out.warnings)}, expected false and []`);
+  r.assert(same(state, PARAGRAPH_STATE), `the stored paragraph is ${JSON.stringify(state)}, expected ${JSON.stringify(PARAGRAPH_STATE)}`);
+});
+
+await run.check("W63-legacy-changed-replace-reports-state", "legacy replace_doc_with_markdown with changed text: strict is refused with the export and paragraph unchanged; without strict it is lossy and warns native_state_dropped naming prop:textAlign", async r => {
+  const docId = await statePage(r, "Legacy changed replace");
+  const read = async () => ({ markdown: await exported(r, docId), paragraph: await paragraphState(docId) });
+  const before = await read();
+  const refused = await r.call("replace_doc_with_markdown", { docId, markdown: "Changed text", strict: true });
+  const after = await read();
+  r.output("strict", { isError: refused.isError, payload: refused.payload, after });
+  r.assert(refused.isError, `strict replace succeeded: ${JSON.stringify(refused.payload).slice(0, 300)}`);
+  r.assert(same(after, before), `the refused replace changed the page: ${JSON.stringify(after)}`);
+  const out = await r.tool("replace_doc_with_markdown", { docId, markdown: "Changed text" }, undefined, "changed replace");
+  r.output("not_strict", { lossy: out.lossy, warnings: out.warnings });
+  r.assert(out.lossy === true, `lossy is ${out.lossy}, expected true`);
+  r.assert((out.warnings ?? []).some(w => /^native_state_dropped: .*prop:textAlign/.test(w)), `no native_state_dropped warning names prop:textAlign: ${JSON.stringify(out.warnings)}`);
+});
+
+await run.check("W64-column-removal-default-after-red", "removing a column group after a red first note keeps After in its own default-background continuation note and warns native_state_preserved naming prop:background; equal default backgrounds merge with no warning", async r => {
+  r.need(f.root, "root page");
+  for (const [name, first] of [["red", "var(--affine-note-background-red)"], ["default", NOTE_DEFAULT]]) {
+    const [pg] = (await r.tool("affine_create_pages", { parent: { page_id: f.root.id }, pages: [page(`Default note after ${name}`, "Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n\nAfter\n")] }, SHAPES.create_pages)).pages;
+    // The web app leaves a default note's background unset.
+    const noteId = await withStoredDoc(pg.id, doc => {
+      const blocks = doc.getMap("blocks"),
+        values = [...blocks.values()],
+        note = values.find(b => b.get(CONTINUATION)),
+        previous = values.find(b => b.get("sys:flavour") === "affine:note" && b.get("sys:children").toArray().some(id => blocks.get(id)?.get("prop:text")?.toString() === "Before"));
+      if (!note || !previous) return null;
+      previous.set("prop:background", first);
+      note.delete("prop:background");
+      return note.get("sys:id");
+    });
+    r.need(noteId, `continuation note after the column group (${name})`);
+    const fetched = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch before removal")).markdown;
+    const group = r.need(fetched.match(/<columns>[\s\S]*<\/columns>/)?.[0], `column group in:\n${fetched}`);
+    const res = await r.call("affine_update_page", { page_id: pg.id, command: "update_content", content_updates: [{ old_str: `${group}\n\n`, new_str: "" }] });
+    r.output(`${name}_result`, res.payload);
+    const out = r.ok(res, `remove the column group (${name})`);
+    const stored = await withStoredDoc(pg.id, doc => {
+      const blocks = doc.getMap("blocks"), note = blocks.get(noteId), value = note?.get("prop:background");
+      return note ? { background: value?.toJSON?.() ?? value ?? null, text: note.get("sys:children").toArray().map(id => blocks.get(id)?.get("prop:text")?.toString()) } : null;
+    });
+    const markdown = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch after removal")).markdown;
+    const nativeWarnings = (out.warnings ?? []).filter(w => /^native_state/.test(w.code));
+    r.output(`${name}_stored_note`, stored);
+    r.output(`${name}_markdown`, markdown);
+    r.assert(!markdown.includes("<columns>") && /Before[\s\S]*After/.test(markdown), `fetch after removal is not Before then After (${name}):\n${markdown}`);
+    if (first === NOTE_DEFAULT) {
+      r.assert(stored === null, `note ${noteId} with the same default background was kept: ${JSON.stringify(stored)}`);
+      r.assert(!nativeWarnings.length, `merging equal default backgrounds warned: ${JSON.stringify(nativeWarnings)}`);
+      continue;
+    }
+    r.assert(stored, `note ${noteId} was merged into the red note`);
+    r.assert([null, NOTE_DEFAULT].includes(stored.background) && same(stored.text, ["After"]), `note ${noteId} holds ${JSON.stringify(stored)}, expected a default background and After`);
+    r.assert(nativeWarnings.some(w => w.code === "native_state_preserved" && w.message.includes(noteId) && w.message.includes("prop:background")), `no native_state_preserved warning names note ${noteId} and prop:background: ${JSON.stringify(out.warnings)}`);
+  }
+});
+
+await run.check("W67-promotion-reports-repeated-reference", "title promotion of a row whose text holds two identical aliased references to its page warns native_state_dropped naming the row", async r => {
+  r.need(workspaceId, "workspace");
+  const db = await legacyDatabase(r, "Legacy repeated references", [{ name: "Name", type: "title" }]);
+  const row = await legacyRow(r, db, { Name: "Sales analytics" }, "Sales analytics");
+  const REF = { reference: { type: "LinkedPage", pageId: row.docId, title: "Alias" } };
+  await withStoredDoc(db.docId, (doc, Y) => {
+    const value = new Y.Text();
+    doc.getMap("blocks").get(row.rowBlockId).set("prop:text", value);
+    // A space keeps the two references separate runs, as two mentions typed in the web app are.
+    value.applyDelta([{ insert: " ", attributes: REF }, { insert: " " }, { insert: " ", attributes: REF }]);
+  });
+  const res = await r.call("affine_update_data_source", promoteName(db.id));
+  r.output("result", res.payload);
+  const out = r.ok(res, "promote Name");
+  const text = (await nativeRows(r, db.id)).find(x => x.rowBlockId === row.rowBlockId)?.titleDeltas;
+  r.output("row_text", text);
+  r.assert(linkedPageIds(text).includes(row.docId), `the row text no longer links its page ${row.docId}: ${JSON.stringify(text)}`);
+  r.assert((out.warnings ?? []).some(w => w.code === "native_state_dropped" && w.message.includes(row.rowBlockId)), `no native_state_dropped warning names row ${row.rowBlockId}: ${JSON.stringify(out.warnings)}`);
+});
+
+await run.check("W68-edgeless-note-keeps-index", "an edgeless-only note with index z9 on a column page keeps z9 after legacy append_markdown and append_block", async r => {
+  r.need(f.root, "root page");
+  const [pg] = (await r.tool("affine_create_pages", { parent: { page_id: f.root.id }, pages: [page("Edgeless note index", "Before\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n")] }, SHAPES.create_pages)).pages;
+  // The web app adds an edgeless-only note as a page child with displayMode edgeless and its own z-order index.
+  const noteId = await withStoredDoc(pg.id, (doc, Y) => {
+    const blocks = doc.getMap("blocks"),
+      pageBlock = [...blocks.values()].find(b => b.get("sys:flavour") === "affine:page"),
+      paragraph = new Y.Map(),
+      note = new Y.Map(),
+      [paragraphId, id] = [crypto.randomUUID(), crypto.randomUUID()];
+    for (const [key, value] of Object.entries({ "sys:id": paragraphId, "sys:flavour": "affine:paragraph", "sys:version": 1, "sys:children": new Y.Array(), "prop:type": "text", "prop:text": new Y.Text("Edgeless only") }))
+      paragraph.set(key, value);
+    for (const [key, value] of Object.entries({ "sys:id": id, "sys:flavour": "affine:note", "sys:version": 1, "sys:children": Y.Array.from([paragraphId]), "prop:xywh": "[900,0,400,100]", "prop:index": "z9", "prop:displayMode": "edgeless", "prop:background": NOTE_DEFAULT, "prop:hidden": false }))
+      note.set(key, value);
+    blocks.set(paragraphId, paragraph);
+    blocks.set(id, note);
+    pageBlock.get("sys:children").push([id]);
+    return id;
+  });
+  const indexOf = () => withStoredDoc(pg.id, doc => doc.getMap("blocks").get(noteId)?.get("prop:index") ?? null);
+  r.assert((await indexOf()) === "z9", "the edgeless note was not stored with index z9");
+  await r.tool("append_markdown", { docId: pg.id, markdown: "Tail" }, undefined, "legacy append_markdown");
+  const afterMarkdown = await indexOf();
+  await r.tool("append_block", { docId: pg.id, type: "paragraph", text: "Block tail" }, undefined, "legacy append_block");
+  const afterBlock = await indexOf();
+  r.output("edgeless_index", { afterMarkdown, afterBlock });
+  r.assert(afterMarkdown === "z9", `append_markdown moved the edgeless note to index ${afterMarkdown}`);
+  r.assert(afterBlock === "z9", `append_block moved the edgeless note to index ${afterBlock}`);
+});
+
 // The UI script opens these two databases and compares the DOM with this expected state.
 if (f.source && f.legacy) {
   const optionTags = Object.fromEntries(optionProps.map(p => [p.name, p.options.map(o => ({ name: o.name, notion: o.color, tag: AFFINE_TAG[o.color] }))]));

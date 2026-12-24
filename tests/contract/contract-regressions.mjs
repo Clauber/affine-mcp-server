@@ -805,4 +805,30 @@ await run.check("W61-legacy-bold-page-reference", "legacy append_markdown strict
   });
 });
 
+// ---------- round 6: list starts and partial marks in page-reference labels ----------
+
+await run.check("W65-legacy-list-start", "legacy append_markdown keeps an ordered list's start: \"42. Alpha\\n43. Beta\" is lossy false, exports a list starting at 42 and fetches as 42 and 43; \"0. Zero\" keeps 0; \"- Parent\\n\\n  5. child\" round-trips", async r => {
+  await eachCase(r, ["42. Alpha\n43. Beta", "0. Zero", "- Parent\n\n  5. child"], async markdown => {
+    const pg = await newPage(r, "List Start", "Start.\n");
+    const out = await r.tool("append_markdown", { docId: pg.id, markdown }, undefined, `append ${JSON.stringify(markdown)}`);
+    const md = await exported(r, pg.id), fetched = await markdownOf(r, pg.id);
+    r.output(markdown, { lossy: out.lossy, warnings: out.warnings, exported: md, fetched });
+    r.assert(out.lossy === false, `lossy: ${JSON.stringify(out.warnings)}`);
+    if (markdown.startsWith("42.")) {
+      // CommonMark numbers the items after the first from the list's start, whatever their markers.
+      r.assert(/^42\. Alpha\n\d+\. Beta$/m.test(md), `export does not start the list at 42:\n${md}`);
+      r.assert(/^42\. Alpha\n43\. Beta$/m.test(fetched), `fetch does not show 42 and 43:\n${fetched}`);
+    } else r.assert(md.includes(markdown), `export does not keep ${JSON.stringify(markdown)}:\n${md}`);
+  });
+});
+
+await run.check("W66-legacy-strict-partial-reference-mark", "legacy append_markdown strict refuses [**Alpha** Beta](LinkedPage:id) with the page unchanged and accepts [**Alpha Beta**](LinkedPage:id)", async r => {
+  const id = r.need(f.createProbe?.id, "mention target page");
+  await strictRefused(r, "Partial Reference Mark", `[**Alpha** Beta](LinkedPage:${id})`);
+  const { out, md } = await strictAppend(r, "Whole Reference Mark", `[**Alpha Beta**](LinkedPage:${id})`);
+  r.output("whole", { lossy: out.lossy, warnings: out.warnings, markdown: md });
+  r.assert(out.lossy === false, `lossy: ${JSON.stringify(out.warnings)}`);
+  r.assert(md.includes(`**[${id}](LinkedPage:${id})**`), `export is not the bold reference to ${id}:\n${md}`);
+});
+
 process.exit(await run.finish({ workspaceId }));
