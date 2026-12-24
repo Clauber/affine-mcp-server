@@ -1,0 +1,385 @@
+// Generated tests for the two write guards. Each fuzzer compares the source with what lands in native
+// blocks through its own oracle, independent of the guard code: a write is lossless, or it reports.
+import assert from "node:assert/strict";
+import { isDeepStrictEqual as same } from "node:util";
+import MarkdownIt from "markdown-it";
+import * as Y from "yjs";
+import { parseMarkdownToOperations } from "../../dist/markdown/parse.js";
+import { markdownItMath } from "../../dist/markdown/math.js";
+import { attach, children, newBlock, textValue } from "../../dist/affine/contractSession.js";
+import { insertContractBlocks, markdownOf, tableAxes } from "../../dist/contract/markdown.js";
+import { layoutColumns } from "../../dist/contract/columns.js";
+import { editContent } from "../../dist/contract/reconcile.js";
+import { promoteTitleRows } from "../../dist/contract/database.js";
+import { repairVideos } from "../../dist/contract/attachments.js";
+import { pendingFile } from "../../dist/contract/keys.js";
+import { docId, page, session } from "./fixture.mjs";
+
+let seed = 415;
+const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+const subset = (items) => items.filter(() => random() < 0.5);
+const pick = (items) => items[Math.floor(random() * items.length)];
+
+// ---------- Guard A: every Markdown shape is written losslessly or reported ----------
+
+const md = new MarkdownIt({ html: false, linkify: true, breaks: false }).use(markdownItMath);
+const EMBED = "\uFFFC";
+
+// The content oracle: block kinds with depth, and every visible character with its marks and link.
+function sourceContent(markdown) {
+  const tokens = md.parse(markdown, {}),
+    kinds = [],
+    chars = [];
+  const space = () => chars.at(-1) !== " " && chars.push(" ");
+  const text = (children, strip = 0) => {
+    const marks = [];
+    let skip = strip;
+    for (let i = 0; i < (children ?? []).length; i += 1) {
+      const token = children[i];
+      const mark = (name) => [...marks, ...(name ? [name] : [])].sort().join(",");
+      const put = (value, name) => {
+        for (const ch of value) {
+          if (skip > 0) {
+            skip -= 1;
+            continue;
+          }
+          if (/\s/.test(ch)) space();
+          else chars.push(ch + "|" + mark(name));
+        }
+      };
+      if (token.type === "text" || token.type === "html_inline") put(token.content);
+      else if (token.type === "code_inline") put(token.content, "code");
+      else if (token.type === "softbreak" || token.type === "hardbreak") space();
+      else if (token.type === "math_inline") chars.push(EMBED + "|math " + token.content.trim());
+      else if (["strong_open", "em_open", "s_open"].includes(token.type))
+        marks.push({ strong_open: "bold", em_open: "italic", s_open: "strike" }[token.type]);
+      else if (["strong_close", "em_close", "s_close", "link_close"].includes(token.type)) marks.pop();
+      else if (token.type === "link_open") {
+        const href = token.attrGet("href");
+        if (!href.startsWith("LinkedPage:")) {
+          marks.push(`link ${href} ${token.attrGet("title") ?? ""}`);
+          continue;
+        }
+        let close = i + 1;
+        while (children[close].type !== "link_close") close += 1;
+        // Marks every visible label character has move onto the page reference.
+        const open = [],
+          seen = [];
+        for (const t of children.slice(i + 1, close)) {
+          const name = { strong_open: "bold", em_open: "italic", s_open: "strike" }[t.type];
+          if (name) open.push(name);
+          else if (t.nesting === -1) open.pop();
+          else if (/\S/.test(t.content)) seen.push(t.type === "code_inline" ? [...open, "code"] : [...open]);
+        }
+        const wraps = seen.length ? seen.reduce((a, b) => a.filter((m) => b.includes(m))) : [];
+        chars.push(EMBED + "|" + [...new Set([...marks, ...wraps])].sort().concat("page " + href.slice(11)).sort().join(","));
+        i = close;
+      } else chars.push(EMBED + "|" + token.type);
+    }
+  };
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type === "list_item_open") {
+      const inline = tokens[i + 1]?.type === "paragraph_open" ? tokens[i + 2] : undefined;
+      const task = inline && /^\[(\s|x|X)\]\s+/.exec(inline.content);
+      const list = tokens.slice(0, i).reverse().find((t) => t.level === token.level - 1 && t.nesting === 1);
+      kinds.push(`${task ? `li-todo-${task[1].toLowerCase() === "x"}` : list.type === "ordered_list_open" ? "li-numbered" : "li-bullet"}@${depth}`);
+      space();
+      if (inline) {
+        text(inline.children, task?.[0].length ?? 0);
+        i += 3;
+      }
+      depth += 1;
+    } else if (token.type === "list_item_close") depth -= 1;
+    else if (token.type === "heading_open") kinds.push(`${token.tag}@${depth}`), space(), text(tokens[i + 1].children);
+    else if (token.type === "paragraph_open") {
+      const inQuote = tokens.slice(0, i).reverse().find((t) => t.level === token.level - 1 && t.nesting === 1)?.type === "blockquote_open";
+      if (!inQuote) kinds.push(`p@${depth}`);
+      space();
+      text(tokens[i + 1].children);
+    } else if (token.type === "blockquote_open") kinds.push(`quote@${depth}`), space();
+    else if (token.type === "fence" || token.type === "code_block") {
+      kinds.push(`code@${depth}`), space();
+      for (const ch of token.content.replace(/\n$/, "")) /\s/.test(ch) ? space() : chars.push(ch + "|code");
+    } else if (token.type === "hr") kinds.push(`hr@${depth}`);
+    else if (token.type === "math_block") kinds.push(`math@${depth}`);
+    else if (token.type === "table_open") {
+      const close = tokens.findIndex((t, j) => j > i && t.type === "table_close");
+      const align = tokens.slice(i, close).filter((t) => t.type === "th_open").map((t) => t.attrGet("style") ?? "");
+      kinds.push(`table${align.some(Boolean) ? " " + align.join(",") : ""}@${depth}`);
+      for (const cell of tokens.slice(i, close).filter((t) => t.type === "inline")) space(), text(cell.children);
+      i = close;
+    }
+  }
+  space();
+  return { kinds, chars: chars.join("") === " " ? [] : chars.slice(chars[0] === " " ? 1 : 0, chars.at(-1) === " " ? -1 : undefined) };
+}
+
+function nativeContent({ blocks, note }) {
+  const kinds = [],
+    chars = [];
+  const space = () => chars.at(-1) !== " " && chars.push(" ");
+  const deltas = (list, extra) => {
+    for (const delta of list) {
+      const a = delta.attributes ?? {};
+      const marks = ["bold", "italic", "strike", "code"].filter((m) => a[m] === true).concat(a.link || extra ? [`link ${a.link ?? extra} `] : []);
+      if (a.reference) chars.push(EMBED + "|" + [...marks, "page " + a.reference.pageId].sort().join(","));
+      else if (typeof a.latex === "string") chars.push(EMBED + "|math " + a.latex.trim());
+      else for (const ch of delta.insert) /\s/.test(ch) ? space() : chars.push(ch + "|" + marks.sort().join(","));
+    }
+  };
+  const walk = (id, depth) => {
+    const block = blocks.get(id),
+      flavour = block.get("sys:flavour"),
+      type = block.get("prop:type"),
+      value = block.get("prop:text");
+    const kind = {
+      "affine:paragraph": type === "text" ? "p" : type,
+      "affine:list": type === "todo" ? `li-todo-${block.get("prop:checked") === true}` : `li-${type === "numbered" ? "numbered" : "bullet"}`,
+      "affine:code": "code",
+      "affine:divider": "hr",
+      "affine:table": "table",
+      "affine:bookmark": "p",
+      "affine:latex": "math",
+    }[flavour] ?? flavour;
+    kinds.push(`${kind}@${depth}`);
+    space();
+    if (flavour === "affine:code") for (const ch of value.toString()) /\s/.test(ch) ? space() : chars.push(ch + "|code");
+    else if (flavour === "affine:bookmark") deltas([{ insert: block.get("prop:caption") ?? "" }], block.get("prop:url"));
+    else if (flavour === "affine:table")
+      for (const row of tableAxes(block, "rows"))
+        for (const column of tableAxes(block, "columns")) space(), deltas(block.get(`prop:cells.${row}:${column}.text`)?.toDelta() ?? []);
+    else if (value instanceof Y.Text) deltas(value.toDelta());
+    for (const child of children(block)) walk(child, depth + 1);
+  };
+  for (const id of children(note)) walk(id, 0);
+  space();
+  return { kinds, chars: chars.slice(chars[0] === " " ? 1 : 0, chars.at(-1) === " " ? -1 : undefined) };
+}
+
+const atoms = [
+  "plain words", "**bold**", "*italic*", "~~strike~~", "`code`", "[link](https://example.com/a)",
+  "[Alpha\nBeta](https://example.com/b)", "[Alpha  \nBeta](https://example.com/c)", "[Alpha\\\nBeta](https://example.com/d)",
+  '[titled](https://example.com/e "Tip")', "[**bold link**](https://example.com/f)", "[](https://example.com/g)",
+  "[Page](LinkedPage:page-1)", "**[Page](LinkedPage:page-2)**", "[**Page**](LinkedPage:page-3)", "line\nbreak",
+  "hard  \nbreak", "back\\\nslash", "$x^2$", "\\*escaped\\*", "a &amp; b", "https://example.com/bare", "*a **b** c*",
+];
+const wrappers = [
+  (s) => s,
+  (s) => "# " + s,
+  (s) => "### " + s,
+  (s) => "> " + s.replace(/\n/g, "\n> "),
+  (s) => "> > " + s.replace(/\n/g, "\n> > "),
+  (s) => "- " + s.replace(/\n/g, "\n  "),
+  (s) => "1. " + s.replace(/\n/g, "\n   "),
+  (s) => "- [x] " + s.replace(/\n/g, "\n  "),
+  (s) => "- Parent\n  - " + s.replace(/\n/g, "\n    "),
+  (s) => "- Item\n\n  " + s.replace(/\n/g, "\n  "),
+  (s) => "- Item\n\n  > " + s.replace(/\n/g, "\n  > "),
+  (s) => "| H | I |\n| --- | --- |\n| " + s.replace(/\n/g, " ") + " | x |",
+  (s) => "| H |\n| :--- |\n| " + s.replace(/\n/g, " ") + " |",
+  (s) => "```js\n" + s + "\n```",
+  (s) => s + "\n\n---\n\n" + s,
+];
+{
+  const counts = { lossless: 0, reported: 0 };
+  const inputs = new Set();
+  for (const a of atoms) for (const wrap of wrappers) inputs.add(wrap(a));
+  for (let i = 0; i < 1500; i += 1) inputs.add(pick(wrappers)(pick(atoms) + " " + pick(atoms)) + "\n\n" + pick(wrappers)(pick(atoms)));
+  for (const markdown of inputs) {
+    const parsed = parseMarkdownToOperations(markdown);
+    let native;
+    try {
+      native = page(markdown);
+    } catch (error) {
+      assert.ok(parsed.lossy, `the contract refused a lossless parse of ${JSON.stringify(markdown)}: ${error.message}`);
+      assert.ok(parsed.warnings.length, `lossy without a warning: ${JSON.stringify(markdown)}`);
+      // A report must be real: written anyway, the operations really lose something.
+      const forced = page("");
+      insertContractBlocks(session, forced.blocks, forced.note, parsed.operations);
+      assert.notDeepEqual(nativeContent(forced), sourceContent(markdown), `reported lossy but nothing was lost: ${JSON.stringify(markdown)}: ${parsed.warnings}`);
+      forced.doc.destroy();
+      counts.reported += 1;
+      continue;
+    }
+    assert.ok(!parsed.lossy, `the contract wrote a lossy parse of ${JSON.stringify(markdown)}: ${parsed.warnings}`);
+    assert.deepEqual(nativeContent(native), sourceContent(markdown), `lossless claim lost content: ${JSON.stringify(markdown)}`);
+    native.doc.destroy();
+    counts.lossless += 1;
+  }
+  assert.ok(counts.lossless > 800 && counts.reported > 100, JSON.stringify(counts));
+  console.log(`PASS guard A fuzzer: ${inputs.size} Markdown shapes, ${counts.lossless} lossless and verified, ${counts.reported} reported`);
+}
+{
+  // Audit 3 F1: a multiline link label keeps its line break and its link.
+  for (const markdown of ["[Alpha\nBeta](https://example.com/a)", "[Alpha  \nBeta](https://example.com/a)", "[Alpha\\\nBeta](https://example.com/a)"]) {
+    const parsed = parseMarkdownToOperations(markdown);
+    assert.equal(parsed.lossy, false, markdown);
+    assert.deepEqual(parsed.operations, [
+      { type: "paragraph", text: "Alpha\nBeta", deltas: ["Alpha", "\n", "Beta"].map((insert) => ({ insert, attributes: { link: "https://example.com/a" } })) },
+    ]);
+  }
+  // Link titles, alignment and empty labels have no native form, so they report.
+  for (const markdown of ['[Link](https://example.com/a "Tooltip content")', "| L | R |\n| :--- | ---: |\n| A | B |", "[](https://example.com/a)"])
+    assert.ok(parseMarkdownToOperations(markdown).lossy, markdown);
+  console.log("PASS guard A: multiline link labels are kept; link titles, alignment and empty labels report");
+}
+
+// ---------- Guard B: native state on rows, notes and paragraphs is kept or warned ----------
+
+// Every attribute value, and every reference detail, the deltas hold.
+const textState = (deltas) =>
+  deltas.flatMap((d) =>
+    Object.entries(d.attributes ?? {}).flatMap(([key, value]) =>
+      key === "reference"
+        ? [["text attribute reference", value.pageId], ...Object.entries(value).filter(([k]) => !["type", "pageId"].includes(k)).map(([k, v]) => ["reference " + k, v])]
+        : [["text attribute " + key, value]],
+    ),
+  );
+const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped", "native_state_preserved"].includes(w.code) && w.message.includes(item));
+
+{
+  // Title promotion over generated row texts.
+  let checked = 0;
+  for (let n = 0; n < 300; n += 1) {
+    const doc = new Y.Doc(),
+      blocks = doc.getMap("blocks"),
+      root = newBlock("affine:page", {}, "root");
+    blocks.set("root", root);
+    const note = newBlock("affine:note", {}, "note");
+    attach(blocks, root, note);
+    const db = newBlock("affine:database", { cells: new Y.Map() }, "db");
+    attach(blocks, note, db);
+    const row = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "row");
+    attach(blocks, db, row);
+    db.get("prop:cells").set("row", { name: { value: "Migration name" } });
+    const annotate = () => Object.fromEntries(subset([["underline", true], ["background", "yellow"], ["comment-a", true], ["bold", true], ["color", "red"]]));
+    const segments = [];
+    if (random() < 0.7)
+      segments.push({ insert: " ", attributes: { ...annotate(), reference: { type: "LinkedPage", pageId: "row-page", ...Object.fromEntries(subset([["alias", "Alias"], ["params", { mode: "inspect" }]])) } } });
+    for (const insert of subset(["Migration ", "name", " tail"])) segments.push({ insert, attributes: annotate() });
+    if (random() < 0.2) segments.push({ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: "other-page" } } });
+    if (!segments.length) segments.push({ insert: "Migration name", attributes: annotate() });
+    segments.forEach((s) => Object.keys(s.attributes).length || delete s.attributes);
+    row.get("prop:text").applyDelta(segments);
+    if (!segments.some((s) => s.attributes?.reference?.pageId === "row-page")) row.set("prop:contractDocId", "row-page");
+    const before = row.get("prop:text").toDelta();
+    const entries = doc.getMap("pages"),
+      entry = (id) => entries.get(id) ?? (entries.set(id, new Y.Map([["id", id]])), entries.get(id));
+    entry("row-page").set("title", "Migration name");
+    const fake = {
+      format: (ref) => `${ref.docId}:${ref.blockId}`,
+      pages: () => [...entries.values()],
+      entry,
+      create: async (title) => ({ id: "created", loaded: { blocks: new Y.Map() } }),
+      load: async () => ({ blocks: new Y.Map() }),
+      save: async () => {},
+    };
+    const warnings = await promoteTitleRows(fake, { ref: { docId: "host", blockId: "db" }, loaded: { blocks }, block: db }, { id: "name", name: "Name", type: "rich-text", data: {} });
+    const after = textState(row.get("prop:text").toDelta());
+    for (const [item, value] of textState(before)) {
+      const kept = after.some(([k, v]) => k === item && same(v, value));
+      assert.ok(kept || warned(warnings, item), `row ${JSON.stringify(before)} lost ${item}=${JSON.stringify(value)} silently: ${JSON.stringify(warnings)}`);
+      checked += 1;
+    }
+    doc.destroy();
+  }
+  console.log(`PASS guard B fuzzer: title promotion keeps or warns ${checked} row text states across 300 generated rows`);
+}
+{
+  // Column removal over generated continuation-note state.
+  const group = "<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>";
+  let checked = 0;
+  const states = [
+    ["background", "red"],
+    ["background", { light: "#111111", dark: "#222222" }],
+    ["background", "var(--affine-background-primary-color)"],
+    ["comments", { review: "Keep" }],
+    ["hidden", true],
+    ["edgeless", { style: { borderRadius: 12 } }],
+    ["lockedBySelf", true],
+    ["customFlag", "x"],
+  ];
+  // Each state alone, then generated combinations.
+  const cases = [...states.map((state) => [state]), ...Array.from({ length: 60 }, () => subset(states))];
+  for (const chosen of cases) {
+    const p = page(`Before\n\n${group}\n\nAfter`);
+    layoutColumns(p.blocks);
+    const notes = () => children(p.blocks.get("root")).map((id) => p.blocks.get(id));
+    const continuation = notes().find((b) => b.get("prop:contractColumnContinuation"));
+    const props = Object.fromEntries(chosen);
+    for (const [key, value] of Object.entries(props)) continuation.set("prop:" + key, value);
+    const markdown = markdownOf(session, p.doc, docId).markdown;
+    const warnings = editContent(session, docId, p.doc, [{ old_str: markdown.slice(markdown.indexOf("<columns>"), markdown.indexOf("</columns>") + 10), new_str: "" }]);
+    const holder = notes().find((b) => children(b).some((id) => p.blocks.get(id).get("prop:text")?.toString() === "After"));
+    for (const [key, value] of Object.entries(props)) {
+      // The constructors' own background is not the user's state.
+      if (key === "background" && value === "var(--affine-background-primary-color)") continue;
+      const kept = same(holder.get("prop:" + key), value);
+      assert.ok(kept || warned(warnings, "prop:" + key), `note lost prop:${key}=${JSON.stringify(value)} silently: ${JSON.stringify(warnings)}`);
+      checked += 1;
+    }
+    // A note whose only state is the default background merges back into the note before it.
+    if (Object.keys(props).every((key) => key === "background") && props.background === "var(--affine-background-primary-color)")
+      assert.equal(holder, notes()[0], "a continuation with no state of its own stayed separate");
+    p.doc.destroy();
+  }
+  console.log(`PASS guard B fuzzer: column removal keeps or warns ${checked} continuation-note states across ${cases.length} generated pages`);
+}
+{
+  // Paragraph rewrites and caption moves over generated paragraph state.
+  let checked = 0;
+  for (let n = 0; n < 120; n += 1) {
+    const p = page("Alpha beta gamma\n\nTail");
+    const paragraph = p.blocks.get(children(p.note)[0]);
+    const text = paragraph.get("prop:text");
+    const marks = subset([[0, 5, { "comment-a": true }], [6, 4, { underline: true }], [11, 5, { background: "yellow" }], [0, 16, { color: "red" }]]);
+    for (const [index, length, attributes] of marks) text.format(index, length, attributes);
+    const props = Object.fromEntries(subset([["comments", { c: "Keep" }], ["textAlign", "center"], ["customFlag", "x"]]));
+    for (const [key, value] of Object.entries(props)) paragraph.set("prop:" + key, value);
+    const before = [...textState(text.toDelta()), ...Object.entries(props).map(([k, v]) => ["property prop:" + k, v])];
+    const edit = pick([
+      ["Tail", "Tail edited"],
+      ["beta", "delta"],
+      ["gamma", "gamma more"],
+      ["Alpha beta gamma", "Completely new words"],
+    ]);
+    let warnings;
+    try {
+      warnings = editContent(session, docId, p.doc, [{ old_str: edit[0], new_str: edit[1] }]);
+    } catch {
+      p.doc.destroy();
+      continue;
+    }
+    const states = [...p.blocks.values()].flatMap((b) => [
+      ...textState(b.get("prop:text") instanceof Y.Text ? b.get("prop:text").toDelta() : []),
+      ...Object.keys(props).filter((k) => b.has("prop:" + k)).map((k) => ["property prop:" + k, b.get("prop:" + k)]),
+    ]);
+    for (const [item, value] of before) {
+      const kept = states.some(([k, v]) => k === item && same(v, value));
+      assert.ok(kept || warned(warnings, item.replace(/^property /, "")), `edit ${JSON.stringify(edit)} lost ${item}=${JSON.stringify(value)} silently: ${JSON.stringify(warnings)}`);
+      checked += 1;
+    }
+    p.doc.destroy();
+  }
+  for (let n = 0; n < 60; n += 1) {
+    const p = page(`<file src="file://vid">clip.mp4</file>\n\nCaption words`);
+    for (const b of p.blocks.values()) b.delete("prop:" + pendingFile);
+    const paragraph = [...p.blocks.values()].find((b) => b.get("prop:text")?.toString() === "Caption words");
+    const props = Object.fromEntries(subset([["comments", { c: "Keep" }], ["textAlign", "center"]]));
+    for (const [key, value] of Object.entries(props)) paragraph.set("prop:" + key, value);
+    const attributes = Object.fromEntries(subset([["comment-a", true], ["underline", true], ["bold", true]]));
+    if (Object.keys(attributes).length) paragraph.get("prop:text").format(0, 7, attributes);
+    const id = paragraph.get("sys:id");
+    const { warnings } = await repairVideos(p.blocks, async () => ({ type: "video/mp4", size: 68755 }), undefined, true);
+    // A caption is a plain string: native state keeps the paragraph, and dropped Markdown marks warn.
+    const native = Object.keys(props).length > 0 || Object.keys(attributes).some((key) => key !== "bold");
+    assert.equal(p.blocks.has(id), native, `caption move of ${JSON.stringify({ props, attributes })}`);
+    if (native) assert.ok(warned(warnings, id), JSON.stringify(warnings));
+    else if (attributes.bold) assert.ok(warnings.some((w) => w.code === "caption_formatting_dropped"), JSON.stringify(warnings));
+    checked += Object.keys(props).length + Object.keys(attributes).length;
+    p.doc.destroy();
+  }
+  console.log(`PASS guard B fuzzer: paragraph rewrites and caption moves keep or warn ${checked} paragraph states`);
+}

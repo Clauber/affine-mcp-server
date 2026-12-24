@@ -29,7 +29,8 @@ async function call(name, args = {}) {
   const r = await client.callTool(
     { name, arguments: { ...(workspace_id ? { workspace_id } : {}), ...args } },
     undefined,
-    { timeout: 60000 },
+    // A shared server with hundreds of workspaces lists teams slowly, as tests/contract/harness.mjs allows.
+    { timeout: Number(process.env.MCP_TOOL_TIMEOUT_MS || 60000) },
   );
   const payload = r.structuredContent ?? JSON.parse(r.content[0].text);
   assert.ok(!r.isError, `${name}: ${JSON.stringify(payload)}\n${log.slice(-2000)}`);

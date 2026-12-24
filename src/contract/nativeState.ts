@@ -57,6 +57,7 @@ const defaults: Record<string, Record<string, unknown>> = {
   "affine:note": {
     hidden: false,
     lockedBySelf: false,
+    background: "var(--affine-background-primary-color)",
     edgeless: {
       style: { borderRadius: 8, borderSize: 4, borderStyle: "none", shadowType: "--affine-note-shadow-box" },
     },
@@ -65,7 +66,7 @@ const defaults: Record<string, Record<string, unknown>> = {
 const contractProps: Record<string, Set<string>> = {
   "affine:attachment": new Set(["type", "size", "embed"]),
   "affine:image": new Set(["size"]),
-  "affine:note": new Set(["xywh", "index", "background", "displayMode"]),
+  "affine:note": new Set(["xywh", "index", "displayMode"]),
 };
 
 export type TableProp =
@@ -88,30 +89,50 @@ export function tableProp(key: string): TableProp | undefined {
 }
 export const tableLayoutField = (p: TableProp) => p.kind === "axis" && ["rowId", "columnId", "order"].includes(p.field);
 
-export function nativeTextState(deltas: { insert?: any; attributes?: Record<string, any> }[]): string[] {
-  const state = new Set<string>();
+/** Each state item of rich text with the values it holds; marks adds the attributes Markdown can express. */
+type Snapshot = Map<string, Set<string>>;
+function textSnapshot(deltas: { insert?: any; attributes?: Record<string, any> }[], marks = false, prefix = ""): Snapshot {
+  const state: Snapshot = new Map();
+  const add = (item: string, value: unknown) => {
+    const values = state.get(prefix + item) ?? new Set<string>();
+    values.add(JSON.stringify(value));
+    state.set(prefix + item, values);
+  };
   for (const delta of deltas) {
-    if (typeof delta.insert !== "string") state.add("embedded text object");
+    if (typeof delta.insert !== "string") add("embedded text object", delta.insert);
     for (const [key, value] of Object.entries(delta.attributes ?? {})) {
-      if (!inlineMarkdownAttributes.has(key)) state.add("text attribute " + key);
-      if (key === "reference" && value && typeof value === "object")
-        for (const extra of Object.keys(value))
-          if (!["type", "pageId", "contractLabel"].includes(extra)) state.add("reference " + extra);
+      const reference = key === "reference" && value && typeof value === "object";
+      if (!inlineMarkdownAttributes.has(key) || marks)
+        add("text attribute " + key, reference ? { type: value.type, pageId: value.pageId } : value);
+      if (reference)
+        for (const [extra, detail] of Object.entries(value))
+          if (!["type", "pageId", "contractLabel"].includes(extra)) add("reference " + extra, detail);
     }
   }
-  return [...state];
+  return state;
 }
 
-export function nativeBlockState(block: Y.Map<any>, retainedProps?: ReadonlySet<string>): string[] {
+export const nativeTextState = (deltas: { insert?: any; attributes?: Record<string, any> }[]): string[] => [
+  ...textSnapshot(deltas).keys(),
+];
+
+/**
+ * The user-authored state of a block, each item with its values as JSON: everything Markdown cannot
+ * express, or with marks also the text marks it can. The native-state guard compares two snapshots.
+ */
+export function nativeSnapshot(
+  block: Y.Map<any>,
+  options: { retainedProps?: ReadonlySet<string>; marks?: boolean } = {},
+): Snapshot {
   const flavour = block.get("sys:flavour");
-  const state: string[] = [];
+  const state: Snapshot = new Map();
   for (const [key, value] of block.entries()) {
     const prop = key.replace(/^prop:/, "");
-    if (value === undefined || retainedProps?.has(prop)) continue;
+    if (value === undefined || options.retainedProps?.has(prop)) continue;
     if (/^(sys:|meta:)/.test(prop) || markdownBookkeepingProps.has(prop)) continue;
     const cell = flavour === "affine:table" ? tableProp(prop) : undefined;
     if ((prop === "text" || (cell?.kind === "cell" && cell.field === "text")) && value instanceof Y.Text) {
-      state.push(...nativeTextState(value.toDelta()).map((item) => key + " " + item));
+      for (const [item, values] of textSnapshot(value.toDelta(), options.marks, key + " ")) state.set(item, values);
       continue;
     }
     if (Object.hasOwn(markdownProps[flavour] ?? {}, prop) || (cell && tableLayoutField(cell))) continue;
@@ -120,10 +141,18 @@ export function nativeBlockState(block: Y.Map<any>, retainedProps?: ReadonlySet<
     const plain = value instanceof Y.AbstractType ? value.toJSON() : value;
     if (prop === "comments" && plain && typeof plain === "object" && !Object.keys(plain).length) continue;
     if (fallback && Object.hasOwn(fallback, prop) && same(plain, fallback[prop])) continue;
-    state.push("property " + key);
+    state.set("property " + key, new Set([JSON.stringify(plain)]));
   }
   return state;
 }
+
+export const nativeBlockState = (block: Y.Map<any>, retainedProps?: ReadonlySet<string>): string[] => [
+  ...nativeSnapshot(block, { retainedProps }).keys(),
+];
+
+/** Items of a snapshot that the block now holding its content no longer holds with every value. */
+export const droppedState = (before: Snapshot, after?: Snapshot): string[] =>
+  [...before].filter(([item, values]) => [...values].some((value) => !after?.get(item)?.has(value))).map(([item]) => item);
 
 // Compare content across Markdown block kinds, including paragraph-to-list conversions.
 export const markdownBlockMarker = /^\s*(?:#{1,6}\s+|>\s*|(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?)/m;

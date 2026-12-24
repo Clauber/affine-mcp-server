@@ -7,6 +7,7 @@ import {
 } from "./richText.js";
 import { markdownItMath } from "./math.js";
 import { type Kept, unkeptTokenWarnings } from "./accounting.js";
+import { contentLoss, type GuardToken } from "./guard.js";
 
 type TokenLike = {
   type: string;
@@ -288,8 +289,9 @@ function renderInline(children: TokenLike[], kept?: Kept): TextDelta[] {
           output.push({ insert: "\n" });
           break;
         case "hardbreak":
+          // AFFiNE text has one kind of line break; the marker spaces or backslash are syntax.
           kept?.set(token, "native");
-          output.push({ insert: "  \n" });
+          output.push({ insert: "\n" });
           break;
         case "image": {
           kept?.set(token, "text");
@@ -307,9 +309,14 @@ function renderInline(children: TokenLike[], kept?: Kept): TextDelta[] {
           const href = getAttr(token, "href");
           const linkedPageId = linkedPageIdFromHref(href);
           if (linkedPageId) {
-            // The reference shows the linked page's title, so the label is held by the reference too.
-            for (let j = i + 1; j < close; j += 1) kept?.set(children[j], "native");
-            output.push(linkedPageDelta(linkedPageId));
+            // The reference shows the linked page's title, so the label is held by the reference too,
+            // and marks that cover the whole label move onto the reference.
+            const label = renderRange(i + 1, close).filter(delta => delta.insert.trim());
+            const reference = linkedPageDelta(linkedPageId);
+            for (const mark of ["bold", "italic", "strike", "code"])
+              if (label.length && label.every(delta => delta.attributes?.[mark] === true))
+                reference.attributes = { [mark]: true, ...reference.attributes };
+            output.push(reference);
             i = close;
             break;
           }
@@ -343,9 +350,6 @@ function renderInline(children: TokenLike[], kept?: Kept): TextDelta[] {
 
 function extractSingleLink(children: TokenLike[]): { href: string; text: string } | null {
   const filtered = children.filter(token => {
-    if (token.type === "softbreak" || token.type === "hardbreak") {
-      return false;
-    }
     if (token.type === "text" && token.content.trim() === "") {
       return false;
     }
@@ -915,6 +919,20 @@ export function parseInlineMarkdown(source: string): TextDelta[] {
   return renderInline((md.parseInline(source, {})[0]?.children ?? []) as unknown as TokenLike[]);
 }
 
+const reparse = (markdown: string) => md.parse(markdown, {}) as unknown as GuardToken[];
+
+/** The content guard for inline Markdown, such as a toggle summary: null when its deltas hold all of it. */
+export function inlineMarkdownLoss(source: string): string | null {
+  const children = (md.parseInline(source, {})[0]?.children ?? []) as unknown as GuardToken[];
+  const deltas = renderInline(children as TokenLike[]);
+  const block = (type: string, nesting: number): GuardToken => ({ type, nesting, level: 0, content: "" });
+  return contentLoss(
+    [block("paragraph_open", 1), { ...block("inline", 0), children }, block("paragraph_close", -1)],
+    [{ type: "paragraph", text: deltaToText(deltas), deltas }],
+    reparse,
+  );
+}
+
 export function parseMarkdownToOperations(markdown: string): MarkdownParseResult {
   const state: ParseState = {
     operations: [],
@@ -937,6 +955,12 @@ export function parseMarkdownToOperations(markdown: string): MarkdownParseResult
   for (const warning of unkeptTokenWarnings(tokens, state.kept)) {
     state.unsupportedCount += 1;
     addWarning(state, warning);
+  }
+  // Token accounting names the known losses; the content guard catches any other one by rendering back.
+  const loss = state.unsupportedCount ? null : contentLoss(tokens as GuardToken[], state.operations, reparse);
+  if (loss) {
+    state.unsupportedCount += 1;
+    addWarning(state, loss);
   }
   const countBlocks = (operations: MarkdownOperation[]): number => operations.reduce(
     (count, operation) => count + 1 + (operation.type === "list" ? countBlocks(operation.children ?? []) : 0),
