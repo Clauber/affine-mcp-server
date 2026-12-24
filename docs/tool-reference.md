@@ -165,12 +165,15 @@ formatted label stays a paragraph with a link. A numbered list keeps a start
 other than 1. A page reference holds one set of marks, so a mark on only part
 of its label reports.
 
-`replace_doc_with_markdown` rebuilds the main note. A rebuilt block with the
-same Markdown as a removed one takes back that block's native state, such as
-comments, alignment and backgrounds. Every other removed block whose native
-state no rebuilt block holds gets a `native_state_dropped:` warning naming the
-block and its state, the result reports `lossy: true`, and `strict: true`
-refuses the replacement before writing.
+`replace_doc_with_markdown` replaces the page body, every page-visible note,
+through the same reconciliation as `affine_update_page`. The legacy importer
+builds the new blocks, and each block whose content is unchanged keeps its ID
+and native state, such as comments, alignment, backgrounds and block links that
+point at it. A repeated block is matched within its own section. An identical
+replacement changes nothing. Every native state the replacement drops, including
+a block link whose target it removes, gets a `native_state_dropped:` warning
+naming the block, the result reports `lossy: true`, and `strict: true` refuses
+the replacement before writing.
 
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline
@@ -194,7 +197,7 @@ imported as an inline equation in that block.
 | `create_semantic_page` | Create an AFFiNE-native page with an intentional section skeleton and native block composition | High-level authoring helper |
 | `append_semantic_section` | Append a semantic section to an existing page by heading title | High-level authoring helper |
 | `append_markdown` | Append Markdown content to an existing document | |
-| `replace_doc_with_markdown` | Replace the main note content with Markdown | Destructive; requires `full` with the `destructive` group enabled. Applies the replacement as an all-or-nothing local batch; empty output requires `allowEmpty: true` |
+| `replace_doc_with_markdown` | Replace the page body with Markdown | Destructive; requires `full` with the `destructive` group enabled. Applies the replacement as an all-or-nothing local batch; empty output requires `allowEmpty: true` |
 
 Document creation initializes the page's workspace `updatedDate`, and successful content edits advance it after the document write is acknowledged. This keeps AFFiNE's Updated lists and sorting in sync with MCP writes. Transient metadata failures, including `Too many concurrent writings` and transport timeouts, receive up to three retries after 500, 1000, and 2000 ms. Each retry reloads the workspace root and skips the write if its timestamp is already current; saved page content is never replayed. If the timestamp still cannot be confirmed, the tool returns `workspace_page_updated_date_failed` with `retryable: false`; inspect the saved document and repair its metadata rather than repeating the content edit.
 

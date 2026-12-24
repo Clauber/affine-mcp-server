@@ -12,7 +12,7 @@ import { parseMarkdownToOperations, parseInlineMarkdown, inlineMarkdownLoss } fr
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { renderMarkdownImage, escapeMarkdownLinkLabel, escapeMarkdownLinkDestination } from "../markdown/safety.js";
 import type { MarkdownRenderableBlock } from "../markdown/types.js";
-import { attach, children, newBlock, pageFor, textValue, type ContractSession } from "../affine/contractSession.js";
+import { attach, children, newBlock, pageFor, textValue, type ContractSession, type MarkdownSession } from "../affine/contractSession.js";
 import { invalid, type Warning } from "./errors.js";
 import { plain } from "./properties.js";
 import { normalizeBlockUrl } from "../urlSafety.js";
@@ -325,7 +325,7 @@ export function parseContractMarkdown(
   return result;
 }
 export function insertContractBlocks(
-  session: ContractSession,
+  session: MarkdownSession,
   blocks: Y.Map<any>,
   parent: Y.Map<any>,
   operations: ContractBlock[],
@@ -506,6 +506,8 @@ export type MarkdownSpan = {
   ownMarkdown: string;
   opaque: boolean;
   children: MarkdownSpan[];
+  /** What an opaque block matches by instead of its ID, set when the new blocks carry no protected tokens. */
+  key?: string;
 };
 export type RenderedMarkdown = {
   markdown: string;
@@ -534,7 +536,7 @@ function canonicalInline(source: string) {
   return parts.join("");
 }
 
-export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string): RenderedMarkdown {
+export function markdownOf(session: MarkdownSession, doc: Y.Doc, docId: string): RenderedMarkdown {
   const mentions = new Map<string, string>();
   const expandMentions = (markdown: string) => {
     const result = markdown.replace(/contractmention[a-f0-9]{32}/g, (token) => mentions.get(token) ?? token);

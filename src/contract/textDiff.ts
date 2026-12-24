@@ -11,7 +11,7 @@ const MAX_GAP_CELLS = 16_384;
 const GAP_BAND = 64;
 
 export const normalized = (node: MarkdownSpan): string => {
-  if (node.opaque) return node.flavour + "\n" + node.id;
+  if (node.opaque) return node.flavour + "\n" + (node.key ?? node.id);
   let own = node.flavour.startsWith("contract:") ? "" : node.ownMarkdown || node.markdown;
   if (node.flavour === "affine:list" && !own.startsWith("<details>"))
     own = own.trimStart().replace(/^\d+\.(?= )/, "1.");
@@ -123,8 +123,25 @@ function orderedMatches<T>(
 
 export function siblingMatches(old: MarkdownSpan[], nodes: MarkdownSpan[]) {
   const matches = new Map<number, MarkdownSpan>();
+  const oldValues = old.map(normalized),
+    newValues = nodes.map(normalized);
+  const count = (values: string[]) => values.reduce((n, v) => n.set(v, (n.get(v) ?? 0) + 1), new Map<string, number>());
+  const oldCount = count(oldValues),
+    newCount = count(newValues);
+  const repeated = (value: string) => (oldCount.get(value) ?? 0) > 1 || (newCount.get(value) ?? 0) > 1;
+  // A repeated block is told apart by its section: a heading by the block it leads, others by the block before.
+  const keyed = (values: string[]) =>
+    values.map((v, i) => (repeated(v) ? v + "\0" + (values[/^affine:paragraph\n#{1,6} /.test(v) ? i + 1 : i - 1] ?? "") : v));
   // Myers gives an LCS within the shared distance bound; over-bound middles have no exact anchors.
-  const anchors = orderedMatches(old.map(normalized), nodes.map(normalized), (a, b) => a === b);
+  const anchors = orderedMatches(keyed(oldValues), keyed(newValues), (a, b) => a === b);
+  const anchoredOld = new Set(anchors.map(([i]) => i)),
+    anchoredNew = new Set(anchors.map(([, j]) => j));
+  const freeOld = count(oldValues.filter((_, i) => !anchoredOld.has(i))),
+    freeNew = count(newValues.filter((_, j) => !anchoredNew.has(j)));
+  // Outside anchors a repeated block pairs only with the one unanchored block of the same content on each side.
+  const pairable = (i: number, j: number) =>
+    !(repeated(oldValues[i]) || repeated(newValues[j])) ||
+    (oldValues[i] === newValues[j] && freeOld.get(oldValues[i]) === 1 && freeNew.get(newValues[j]) === 1);
   const bigrams = new Map<MarkdownSpan, { keys: Uint32Array; counts: Uint32Array }>();
   const pairs = (node: MarkdownSpan) => {
     let result = bigrams.get(node);
@@ -225,7 +242,9 @@ export function siblingMatches(old: MarkdownSpan[], nodes: MarkdownSpan[]) {
         for (let j = lo; j <= hi; j++) {
           const up = previousScore(j);
           const diagonal = previousScore(j - 1);
-          const score = similarity(old[oldStart + i - 1], nodes[nextStart + j - 1]);
+          const score = pairable(oldStart + i - 1, nextStart + j - 1)
+            ? similarity(old[oldStart + i - 1], nodes[nextStart + j - 1])
+            : 0;
           let best = up,
             direction = 1;
           if (current[j - 1] > best) {

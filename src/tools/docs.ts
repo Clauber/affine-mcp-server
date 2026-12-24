@@ -45,9 +45,10 @@ import {
 } from "../ws.js";
 import * as Y from "yjs";
 import { makeWorkspacePageEntry, pageIsTrashed } from "../affine/metadata.js";
-import { isLayoutNote, isTextNote } from "../affine/contractSession.js";
+import { attach, isTextNote, newBlock } from "../affine/contractSession.js";
 import { layoutColumns } from "../contract/columns.js";
-import { captureRemovedState } from "../contract/nativeState.js";
+import { formatContractRef, parseContractRef, type ContractRef } from "../contract/ids.js";
+import { replaceWithBlocks } from "../contract/reconcile.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
@@ -1911,19 +1912,12 @@ export function registerDocTools(
     return noteId;
   }
 
-  // The contract's column layout splits page text into several notes (see contract/columns.ts).
-  function contractLayoutNoteIds(blocks: Y.Map<any>): { text: string[]; layout: string[] } {
-    const pageId = findBlockIdByFlavour(blocks, "affine:page");
-    const ids = pageId ? childIdsFrom(findBlockById(blocks, pageId)?.get("sys:children")) : [];
-    return {
-      text: ids.filter(id => isTextNote(findBlockById(blocks, id))),
-      layout: ids.filter(id => isLayoutNote(findBlockById(blocks, id))),
-    };
-  }
-
   /** Default append target: the page's last text note in page order, as in the contract tools. */
   function appendNoteBlock(blocks: Y.Map<any>): string {
-    return contractLayoutNoteIds(blocks).text.at(-1) ?? ensureNoteBlock(blocks);
+    // The contract's column layout splits page text into several notes (see contract/columns.ts).
+    const pageId = findBlockIdByFlavour(blocks, "affine:page");
+    const ids = pageId ? childIdsFrom(findBlockById(blocks, pageId)?.get("sys:children")) : [];
+    return ids.filter(id => isTextNote(findBlockById(blocks, id))).at(-1) ?? ensureNoteBlock(blocks);
   }
 
   function buildDefaultNoteBackground(): Y.Map<any> {
@@ -4410,57 +4404,8 @@ export function registerDocTools(
     const strict = parsed.strict !== false;
     const replaceExisting = parsed.replaceExisting === true;
     const blocks = doc.getMap("blocks") as Y.Map<any>;
-    let replaceParentId: string | undefined;
     let skippedCount = 0;
-    let removedCount = 0;
-    let removedEmptyParagraphCount = 0;
     const blockIds: string[] = [];
-    let restoreState: ((created: string[]) => string[]) | undefined;
-
-    if (replaceExisting) {
-      replaceParentId = contractLayoutNoteIds(blocks).text[0] ?? ensureNoteBlock(blocks);
-      const noteBlock = findBlockById(blocks, replaceParentId);
-      if (!noteBlock) {
-        throw new Error("Unable to resolve note block for markdown replacement.");
-      }
-      const noteChildren = ensureChildrenArray(noteBlock);
-      const existingChildren = childIdsFrom(noteChildren);
-      const descendantBlockIds = collectDescendantBlockIds(blocks, existingChildren);
-      // Column and continuation notes hold the rest of a contract-split page, so they go too.
-      const layoutIds = contractLayoutNoteIds(blocks).layout;
-      restoreState = captureRemovedState(blocks, [
-        ...descendantBlockIds,
-        ...layoutIds.flatMap(id => [id, ...collectDescendantBlockIds(blocks, childIdsFrom(findBlockById(blocks, id)?.get("sys:children")))]),
-      ]);
-      for (const descendantId of descendantBlockIds) {
-        const descendant = findBlockById(blocks, descendantId);
-        if (descendant) {
-          removedCount += 1;
-          if (
-            descendant.get("sys:flavour") === "affine:paragraph" &&
-            asText(descendant.get("prop:text")).length === 0
-          ) {
-            removedEmptyParagraphCount += 1;
-          }
-        }
-        blocks.delete(descendantId);
-      }
-      if (noteChildren.length > 0) {
-        noteChildren.delete(0, noteChildren.length);
-      }
-      const pageBlock = findBlockById(blocks, findBlockIdByFlavour(blocks, "affine:page") ?? "");
-      const pageChildren = pageBlock?.get("sys:children");
-      for (const layoutId of layoutIds) {
-        for (const id of [layoutId, ...collectDescendantBlockIds(blocks, childIdsFrom(findBlockById(blocks, layoutId)?.get("sys:children")))]) {
-          if (findBlockById(blocks, id)) removedCount += 1;
-          blocks.delete(id);
-        }
-        if (pageChildren instanceof Y.Array) {
-          const at = childIdsFrom(pageChildren).indexOf(layoutId);
-          if (at >= 0) pageChildren.delete(at, 1);
-        }
-      }
-    }
 
     let operationIndex = 0;
     const subtreeSize = (operation: MarkdownOperation): number => 1 + (
@@ -4521,20 +4466,59 @@ export function registerDocTools(
         }
       }
     };
-    appendOperations(parsed.operations, replaceParentId ? { parentId: replaceParentId } : parsed.placement);
-    // An identical rebuilt block takes back the removed block's native state; anything else lost is reported.
-    const stateWarnings = (restoreState?.(blockIds) ?? []).map(message => `native_state_dropped: ${message}`);
-    if (parsed.strict === true && stateWarnings.length) {
-      throw new Error(`strict=true refused a replacement that would drop native state; nothing was written. ${stateWarnings.join(" ")}`);
-    }
+    appendOperations(parsed.operations, parsed.placement);
     return {
       appendedCount: blockIds.length,
       skippedCount,
-      removedCount,
-      removedEmptyParagraphCount,
+      removedCount: 0,
+      removedEmptyParagraphCount: 0,
       blockIds,
-      stateWarnings,
+      stateWarnings: [] as string[],
     };
+  }
+
+  /**
+   * Replaces the page body. The legacy writer builds the new blocks on an empty page, and the contract
+   * reconciler keeps each unchanged block with its ID and native state and reports every state it drops.
+   */
+  function replaceDocBody(doc: Y.Doc, parsed: {
+    workspaceId: string;
+    docId: string;
+    operations: MarkdownOperation[];
+    strict?: boolean;
+  }) {
+    const built = new Y.Doc();
+    try {
+      const builtBlocks = built.getMap("blocks") as Y.Map<any>;
+      const pageId = crypto.randomUUID();
+      builtBlocks.set(pageId, newBlock("affine:page", {}, pageId));
+      const noteId = attach(builtBlocks, builtBlocks.get(pageId), newBlock("affine:note"));
+      const result = applyMarkdownOperationsToDoc(built, { ...parsed, placement: { parentId: noteId }, replaceExisting: true }, []);
+      const blocks = doc.getMap("blocks") as Y.Map<any>;
+      const emptyBefore = new Map([...blocks].map(([id, block]) => [
+        id,
+        block.get("sys:flavour") === "affine:paragraph" && asText(block.get("prop:text")).length === 0,
+      ]));
+      const session = {
+        ref: (input: string) => parseContractRef(input, parsed.workspaceId),
+        format: (ref: ContractRef) => formatContractRef(ref, parsed.workspaceId, gql.baseUrl),
+        resolveFile: (reference: string) => reference.replace(/^file:\/\//, ""),
+      };
+      const warnings = replaceWithBlocks(session, parsed.docId, doc, built).map(warning => `${warning.code}: ${warning.message}`);
+      const dropped = warnings.filter(warning => warning.startsWith("native_state_dropped:"));
+      if (parsed.strict === true && dropped.length) {
+        throw new Error(`strict=true refused a replacement that would drop native state; nothing was written. ${dropped.join(" ")}`);
+      }
+      const removed = [...emptyBefore].filter(([id]) => !blocks.has(id));
+      return {
+        ...result,
+        removedCount: removed.length,
+        removedEmptyParagraphCount: removed.filter(([, empty]) => empty).length,
+        stateWarnings: warnings,
+      };
+    } finally {
+      built.destroy();
+    }
   }
 
   async function applyMarkdownOperationsInternal(parsed: {
@@ -4568,7 +4552,7 @@ export function registerDocTools(
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
       const pendingUpdate = captureDocUpdate(doc);
       const databaseRows: Y.Map<any>[] = [];
-      const result = applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
+      const result = parsed.replaceExisting ? replaceDocBody(doc, parsed) : applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
       // Text after a column group's anchor belongs after the group, as the contract tools keep it.
       const layoutWarnings = layoutColumns(doc.getMap("blocks") as Y.Map<any>).map(warning => warning.message);
       await setNewDatabaseRowCreators(databaseRows);
@@ -7576,7 +7560,7 @@ export function registerDocTools(
     const parsedMarkdown = parseMarkdownForImport(parsed);
     if (parsedMarkdown.operations.length === 0 && parsed.allowEmpty !== true) {
       throw new Error(
-        "Refusing to replace the document with empty Markdown. Pass allowEmpty=true to confirm clearing the main note.",
+        "Refusing to replace the document with empty Markdown. Pass allowEmpty=true to confirm clearing the page body.",
       );
     }
     const applied = await applyMarkdownOperationsInternal({
@@ -7601,7 +7585,7 @@ export function registerDocTools(
       docId: parsed.docId,
       replaced: true,
       warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings, applied.stateWarnings),
-      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.length > 0,
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.some(warning => warning.startsWith("native_state_dropped:")),
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7615,13 +7599,13 @@ export function registerDocTools(
     "replace_doc_with_markdown",
     {
       title: "Replace Document With Markdown",
-      description: "Replace the main note content of a document with markdown content.",
+      description: "Replace the page body of a document with markdown content. Unchanged blocks keep their IDs and native state.",
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         markdown: MarkdownContent.describe("Markdown content to replace with"),
         strict: z.boolean().optional().describe("true refuses Markdown that would lose content and writes nothing; omitted applies it and reports lossy with warnings"),
-        allowEmpty: z.boolean().optional().describe("Set true to explicitly allow clearing the main note when Markdown produces no blocks."),
+        allowEmpty: z.boolean().optional().describe("Set true to explicitly allow clearing the page body when Markdown produces no blocks."),
       },
     },
     replaceDocWithMarkdownHandler as any

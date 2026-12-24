@@ -101,6 +101,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
       columns.get(group)!.some((note) => prop(note, layoutPendingKey)),
     ]);
   const before = new Map([...anchors()].map(([group, owner]) => [group, signature(group, owner)]));
+  const warnings: Warning[] = [];
 
   // 1. Each anchor ends its text note; what follows it moves to the start of the group's continuation note.
   for (let split = true; split; ) {
@@ -112,6 +113,15 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
       const group = prop(blocks.get(ids[at]), columnAnchorKey),
         moved = ids.slice(at + 1);
       let next = continuation(group);
+      // Moved text keeps the background it shows, so a continuation with another one becomes an ordinary text note.
+      if (next && !same(background(next), background(note))) {
+        next.delete("prop:" + continuationKey);
+        warnings.push({
+          code: "native_state_preserved",
+          message: `Note "${next.get("sys:id")}" stays a separate text note, because the text moving after its column group has another background.`,
+        });
+        next = undefined;
+      }
       if (!next) {
         const id = crypto.randomUUID();
         next = newBlock(
@@ -138,8 +148,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
   // 2. A continuation whose group is gone merges into the text note before it; an empty one is removed.
   // One whose native state, such as comments or its own background, the merge would drop stays as an
   // ordinary text note instead.
-  const owners = anchors(),
-    warnings: Warning[] = [];
+  const owners = anchors();
   for (const note of notesOnPage()) {
     const group = prop(note, continuationKey);
     if (!group || (owners.has(group) && children(note).length)) continue;
