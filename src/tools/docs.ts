@@ -7785,6 +7785,34 @@ export function registerDocTools(
   }, listChildrenHandler as any);
 
   // ─── update_doc_title ───────────────────────────────────────────────────────
+  // Sets the sidebar title (workspace metadata) and the doc's page block title on a joined socket.
+  async function writeDocTitle(socket: any, workspaceId: string, docId: string, newTitle: string): Promise<void> {
+    const wsDoc = await loadWorkspaceMetadataDoc(socket, workspaceId);
+    const page = workspacePageById(wsDoc, docId);
+    if (!page) {
+      throw new Error(`Document ${docId} is not present in workspace ${workspaceId}.`);
+    }
+    const pendingUpdate = captureDocUpdate(wsDoc);
+    page.set("title", newTitle);
+    const delta = pendingUpdate.finish();
+    await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(delta).toString("base64"));
+    const snap = await loadDoc(socket, workspaceId, docId);
+    if (snap.missing) {
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
+      const pendingUpdate = captureDocUpdate(doc);
+      const blocks = doc.getMap("blocks") as Y.Map<any>;
+      for (const [, raw] of blocks) {
+        if (!(raw instanceof Y.Map)) continue;
+        if (raw.get("sys:flavour") === "affine:page") {
+          const titleText = new Y.Text(); titleText.insert(0, newTitle);
+          raw.set("prop:title", titleText); break;
+        }
+      }
+      const delta = pendingUpdate.finish();
+      await pushPageDocUpdate(socket, workspaceId, docId, Buffer.from(delta).toString("base64"));
+    }
+  }
   const updateDocTitleHandler = async (parsed: { workspaceId?: string; docId: string; title: string }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required.");
@@ -7795,31 +7823,7 @@ export function registerDocTools(
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
     try {
       await joinWorkspace(socket, workspaceId);
-      const wsDoc = await loadWorkspaceMetadataDoc(socket, workspaceId);
-      const page = workspacePageById(wsDoc, parsed.docId);
-      if (!page) {
-        throw new Error(`Document ${parsed.docId} is not present in workspace ${workspaceId}.`);
-      }
-      const pendingUpdate = captureDocUpdate(wsDoc);
-      page.set("title", newTitle);
-      const delta = pendingUpdate.finish();
-      await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(delta).toString("base64"));
-      const snap = await loadDoc(socket, workspaceId, parsed.docId);
-      if (snap.missing) {
-        const doc = new Y.Doc();
-        Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
-        const pendingUpdate = captureDocUpdate(doc);
-        const blocks = doc.getMap("blocks") as Y.Map<any>;
-        for (const [, raw] of blocks) {
-          if (!(raw instanceof Y.Map)) continue;
-          if (raw.get("sys:flavour") === "affine:page") {
-            const titleText = new Y.Text(); titleText.insert(0, newTitle);
-            raw.set("prop:title", titleText); break;
-          }
-        }
-        const delta = pendingUpdate.finish();
-        await pushPageDocUpdate(socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-      }
+      await writeDocTitle(socket, workspaceId, parsed.docId, newTitle);
       return receipt("doc.update_title", {
         workspaceId,
         updated: true,
@@ -9114,14 +9118,21 @@ export function registerDocTools(
         }
       }
 
+      // A linked row's text is its LinkedPage reference, and AFFiNE shows the linked doc's title there,
+      // so a title write renames that doc instead of replacing the reference with plain text.
+      const linkedDocId = parsed.linkedDocId || readLinkedDocId(rowBlock);
+      const linkedTitle = titleValue === null
+        ? ""
+        : (typeof titleValue === "string" ? titleValue : titleValue.map(delta => delta.insert).join("")).trim();
       if (parsed.linkedDocId) {
         rowBlock.set("prop:text", makeLinkedDocText(parsed.linkedDocId));
-      } else if (titleValue !== null) {
+      } else if (titleValue !== null && !linkedDocId) {
         rowBlock.set("prop:text", makeText(titleValue));
       }
 
       const delta = ctx.pendingUpdate.finish();
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
+      if (linkedDocId && linkedTitle) await writeDocTitle(ctx.socket, workspaceId, linkedDocId, linkedTitle);
 
       return text({
         updated: true,

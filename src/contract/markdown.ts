@@ -6,7 +6,7 @@ import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { renderMarkdownImage, escapeMarkdownLinkLabel, escapeMarkdownLinkDestination } from "../markdown/safety.js";
 import type { MarkdownRenderableBlock } from "../markdown/types.js";
 import { attach, children, newBlock, pageFor, textValue, type ContractSession } from "../affine/contractSession.js";
-import { invalid } from "./errors.js";
+import { invalid, type Warning } from "./errors.js";
 import { plain } from "./properties.js";
 import { normalizeBlockUrl } from "../urlSafety.js";
 export type ContractBlock = {
@@ -143,6 +143,59 @@ function calloutIcon(attributes: Record<string, string>) {
 
 export const unsupportedPlaceholder = /<!--\s*unsupported\b/i;
 
+// CommonMark HTML block starts (types 1, 6 and 7). Contract tags and comments, which carry native
+// placeholders, are not HTML blocks here.
+const contractTags = new Set(["details", "summary", "callout", "columns", "column", "file", "database", "mention-page"]);
+const rawHtmlTags = new Set(["pre", "script", "style", "textarea"]);
+const htmlBlockTags = new Set(
+  (
+    "address article aside base basefont blockquote body caption center col colgroup dd dialog dir div dl dt " +
+    "fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li " +
+    "link main menu menuitem nav noframes ol optgroup option p param search section table tbody td tfoot th thead " +
+    "title tr track ul"
+  ).split(" "),
+);
+const completeTag =
+  /^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
+// Line ranges [from, to) of the HTML blocks outside code in a Markdown string.
+function htmlBlocks(markdown: string) {
+  const literals = codeRanges(markdown),
+    lines = markdown.split("\n"),
+    starts: number[] = [],
+    found: { from: number; to: number; first: string }[] = [];
+  lines.reduce((offset, line) => (starts.push(offset), offset + line.length + 1), 0);
+  for (let i = 0; i < lines.length; i++) {
+    const tag = /^ {0,3}<(\/?)([A-Za-z][A-Za-z0-9-]*)(?=[\s/>]|$)/.exec(lines[i]),
+      name = tag?.[2].toLowerCase();
+    if (!name || contractTags.has(name) || literals.some(([a, b]) => a <= starts[i] && starts[i] < b)) continue;
+    const raw = rawHtmlTags.has(name) && !tag![1];
+    // Type 7 (any complete tag alone on its line) cannot interrupt a paragraph.
+    if (!raw && !htmlBlockTags.has(name) && !((i === 0 || !lines[i - 1].trim()) && completeTag.test(lines[i]))) continue;
+    let end = i;
+    if (raw) while (end < lines.length - 1 && !new RegExp(`</${name}\\s*>`, "i").test(lines[end])) end++;
+    else while (end < lines.length - 1 && lines[end + 1].trim()) end++;
+    found.push({ from: i, to: end + 1, first: lines[i].trim() });
+    i = end;
+  }
+  return found;
+}
+// The contract keeps each HTML block as an html code block, since AFFiNE has no native HTML block.
+function htmlBlocksAsCode(markdown: string) {
+  const lines = markdown.split("\n");
+  for (const block of htmlBlocks(markdown).reverse()) {
+    const body = lines.slice(block.from, block.to),
+      indent = body[0].match(/^ */)![0],
+      fence = "`".repeat(Math.max(3, ...body.flatMap((l) => [...l.matchAll(/`+/g)].map((m) => m[0].length + 1))));
+    lines.splice(block.from, body.length, `${indent}${fence}html`, ...body, `${indent}${fence}`);
+  }
+  return lines.join("\n");
+}
+export const unsupportedMarkdownWarnings = (markdown: string): Warning[] =>
+  htmlBlocks(markdown).map((block) => ({
+    code: "unsupported_markdown",
+    message: `HTML block "${block.first}" has no native AFFiNE block, so it is kept as an html code block.`,
+  }));
+
 export function parseContractMarkdown(
   source: string,
   session: Pick<ContractSession, "ref">,
@@ -172,7 +225,7 @@ export function parseContractMarkdown(
     );
     const parsed = inline
       ? { operations: [{ type: "paragraph", deltas: parseInlineMarkdown(transformed) }], lossy: false, warnings: [] }
-      : parseMarkdownToOperations(transformed);
+      : parseMarkdownToOperations(htmlBlocksAsCode(transformed));
     if (parsed.lossy) invalid(parsed.warnings.join(" "));
     const labelReferences = (operations: ContractBlock[]) => {
       for (const operation of operations) {

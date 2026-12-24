@@ -17,7 +17,12 @@ import {
   textValue,
   copyBlocksInto,
 } from "../../affine/contractSession.js";
-import { parseContractMarkdown, insertContractBlocks, markdownOf } from "../../contract/markdown.js";
+import {
+  parseContractMarkdown,
+  insertContractBlocks,
+  markdownOf,
+  unsupportedMarkdownWarnings,
+} from "../../contract/markdown.js";
 import { columnsOf } from "../../contract/schema.js";
 import { propertyCodecs, columnType, inputValue, richText } from "../../contract/properties.js";
 import {
@@ -164,7 +169,7 @@ export function registerPageTools(context: ContractContext) {
       plans.push({ page, title, encoded, markdown, parsed });
     }
     const pages: any[] = [],
-      warnings: Warning[] = [];
+      warnings: Warning[] = plans.flatMap((plan) => unsupportedMarkdownWarnings(plan.page.content_markdown ?? ""));
     for (const plan of plans) {
       let id: string | undefined;
       try {
@@ -335,7 +340,7 @@ export function registerPageTools(context: ContractContext) {
         if (typeof a.selection !== "string" || !a.selection || typeof a.new_str !== "string")
           invalid("selection and new_str are required.");
         warnings.push(...insertAfterSelection(s, ref.docId, loaded.doc, a.selection, a.new_str));
-        if (warnings.length) return { page_id: ref.docId, warnings };
+        if (warnings.some((w) => w.code === "no_match")) return { page_id: ref.docId, warnings };
         break;
       }
       default:

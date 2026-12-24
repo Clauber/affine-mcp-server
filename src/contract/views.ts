@@ -1,6 +1,6 @@
 import * as Y from "yjs";
 import { columnsOf, yValue } from "./schema.js";
-import { columnType, propertyCodecs, plain } from "./properties.js";
+import { columnType, propertyCodecs, plain, type Column } from "./properties.js";
 import { compileFilter, compileSorts } from "./filters.js";
 import { invalid, missing } from "./errors.js";
 import type { ContractSession } from "../affine/contractSession.js";
@@ -27,6 +27,34 @@ export async function findView(s: ContractSession, input: string) {
   if (!view) missing("View not found.");
   return { ...db, ref, views, view };
 }
+// A view's column entries: listed properties first in list order, the rest in schema order.
+// Entries keep their current fields; an unlisted column keeps its current visibility.
+export function orderViewColumns(columns: Column[], requested?: any[], current: any[] = []) {
+  if (requested !== undefined && !Array.isArray(requested)) invalid("properties must be a list.");
+  const listed = (requested ?? []).map((p: any) => {
+    const column = columns.find((c) => c.id === p?.property_id || c.name === p?.property_id);
+    if (!column) invalid(`Unknown view property "${p?.property_id}".`);
+    if (p.visible === false && columnType(column) === "title")
+      invalid(`The title property "${column.name}" cannot be hidden.`);
+    return { column, hide: p.visible === false };
+  });
+  if (new Set(listed.map((l) => l.column.id)).size !== listed.length) invalid("A view property is listed twice.");
+  const order = [...listed.map((l) => l.column), ...columns.filter((c) => !listed.some((l) => l.column === c))];
+  return order.map((c) => {
+    const prior = current.find((x) => x?.id === c.id);
+    return { ...(prior ?? { id: c.id, width: 200 }), hide: listed.find((l) => l.column === c)?.hide ?? prior?.hide ?? false };
+  });
+}
+export function setTitleColumn(views: Y.Array<any> | undefined, titleColumnId: string) {
+  for (const view of views?.toArray() ?? []) {
+    if (!(view instanceof Y.Map)) continue;
+    const header = view.get("header");
+    if (header instanceof Y.Map) {
+      if (header.get("titleColumn") !== titleColumnId) header.set("titleColumn", titleColumnId);
+    } else if (plain(header)?.titleColumn !== titleColumnId)
+      view.set("header", { iconColumn: "type", ...(plain(header) ?? {}), titleColumn: titleColumnId });
+  }
+}
 export function buildView(block: Y.Map<any>, input: any, id: string = crypto.randomUUID()) {
   if (!["table", "board"].includes(input.type)) invalid("AFFiNE 0.27.4 supports table and board views only.");
   const columns = columnsOf(block);
@@ -37,7 +65,7 @@ export function buildView(block: Y.Map<any>, input: any, id: string = crypto.ran
     if (!c) invalid(`Unknown view property "${key}".`);
     return c;
   };
-  for (const p of input.properties ?? []) property(p.property_id);
+  const viewColumns = orderViewColumns(columns, input.properties);
   const group = input.group_by
     ? typeof input.group_by === "string"
       ? property(input.group_by)
@@ -49,11 +77,7 @@ export function buildView(block: Y.Map<any>, input: any, id: string = crypto.ran
     id,
     name: input.name,
     mode: input.type === "board" ? "kanban" : "table",
-    columns: columns.map((c) => ({
-      id: c.id,
-      width: 200,
-      hide: input.properties?.find((p: any) => p.property_id === c.id || p.property_id === c.name)?.visible === false,
-    })),
+    columns: viewColumns,
     filter: filter.native(),
     sort: sorts.native(),
     groupBy: group ? { columnId: group.id, name: group.type, type: "groupBy" } : null,

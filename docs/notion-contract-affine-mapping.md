@@ -27,7 +27,7 @@ Every input ID may also be a full AFFiNE URL, `https://<host>/workspace/<workspa
 | title | `title` | Exactly one per database. Its value is the row doc's title. |
 | rich_text | `rich-text` | |
 | number | `number` | |
-| select | `select` | Option IDs are AFFiNE option IDs and never change on update. |
+| select | `select` | Option IDs are AFFiNE option IDs and never change on update. Option colors follow the table below. |
 | multi_select | `multi-select` | Same option rules as select. |
 | status | `select` with `data.contractType: "status"` | AFFiNE has no status column. |
 | date | `date` | AFFiNE stores one timestamp per cell. The end date is kept in an extra cell key that the AFFiNE UI does not show. |
@@ -41,9 +41,36 @@ Every input ID may also be a full AFFiNE URL, `https://<host>/workspace/<workspa
 | unique_id | `number` with `data.contractType: "unique_id"`, assigned on row creation | Read-only. |
 | formula, rollup | Not supported | AFFiNE has no formula engine. Creating one returns `validation_error`. A column of an unknown type is returned read-only with its raw value. Native cells take precedence over contract copies after a UI edit. Values that cannot be decoded return read-only with `raw_text`; queries also include a warning. |
 
+## Option colors
+
+An option `color` takes a Notion color name or an AFFiNE tag variable such as `var(--affine-tag-teal)`, which is stored as given. `src/contract/colors.ts` holds the one table that writes and reads use. The AFFiNE 0.27.4 palette is red, pink, orange, yellow, green, teal, blue, purple, gray and white.
+
+| Notion color | Stored AFFiNE color | Reads back as |
+| --- | --- | --- |
+| default | `var(--affine-tag-white)` | default |
+| gray, orange, yellow, green, blue, purple, pink, red | `var(--affine-tag-<same name>)` | the same name |
+| brown | `var(--affine-tag-gray)`, with one `color_fallback` warning naming the property, the option and both colors | gray |
+
+AFFiNE has no brown, so brown falls back to the closest neutral. An unknown color name returns `validation_error`. A new option without a color is stored white. An updated option without a color keeps its stored color. A stored color with no Notion name, such as teal from the old tools, reads back as its variable.
+
 ## Views
 
 AFFiNE database views have two modes, `table` and `kanban`. The contract's `board` maps to `kanban`. Creating a `list`, `calendar`, `gallery` or `timeline` view returns `validation_error`, because AFFiNE cannot render them. Filters and sorts are stored in AFFiNE's own view filter and sort format so the AFFiNE UI shows them.
+
+The `properties` key order in `affine_create_database` is the column order and the first view's column order. The first view is named `initial_view.name`, or "Default view". In `initial_view`, `affine_create_view` and `affine_update_view`, a `properties` list sets the order of the view's `columns`: listed properties first in list order, then the rest in schema order. `visible: false` sets the column's `hide`. An unlisted column keeps its visibility. Hiding the title column, an unknown property or a property listed twice returns `validation_error` and leaves the view unchanged. Every view's `header.titleColumn` is the title column ID.
+
+## Repairing databases built by the old tools
+
+The old tools left a database with no title column: its Name column is `rich-text`, every view's `header.titleColumn` is null, and its rows link to docs through a LinkedPage reference in the row text, sometimes to a doc with a zero-width title. `affine_update_data_source` repairs it in place with `update_properties: { Name: { type: "title" } }`:
+
+- The column becomes the `title` column with the same ID. Only a `rich_text` column can be promoted, and only while the database has no title. Any other type change is still `validation_error`.
+- Every view's `header.titleColumn` becomes that column ID.
+- Each row becomes a contract row. Its text becomes the LinkedPage reference to its doc. A linked doc whose title is empty or zero-width takes the old cell text as its title. A linked doc with another title keeps it, and a `row_title_kept` warning names the row. A row with no doc gets a new page with that title. An empty cell gives "Untitled" and a `row_title_defaulted` warning. Row, option and linked doc IDs and every cell stay the same.
+- Running the same call again changes nothing and returns no warnings.
+
+Option colors are repaired with `update_properties` options by ID or name plus a color, and they keep their IDs. This works before the promotion too, because an update to a database that never had a title does not require one. The view is renamed with `affine_update_view`.
+
+The legacy `update_database_row` keeps a linked row's LinkedPage reference when `cells.title` is written and sets the linked doc's title instead.
 
 ## Deletes
 
@@ -62,6 +89,8 @@ AFFiNE database views have two modes, `table` and `kanban`. The contract's `boar
 ## Markdown columns and canonical formatting
 
 The AFFiNE 0.27.4 frontend has no native columns block. Contract columns are adjacent native note blocks with separate horizontal bounds. Their contents remain visible in AFFiNE. Column group metadata keeps their structure for Markdown export. An empty native paragraph anchors each group in the main note's reading order. Column notes are parents in the edit tree, so edits inside a column preserve the other blocks and notes.
+
+AFFiNE has no HTML block. An HTML block in written Markdown, a line that opens with a CommonMark block-level tag such as `<div>` up to the next blank line, is stored as a code block with language `html`. The write returns one `unsupported_markdown` warning per block, naming "HTML block" and its first line. Contract tags and comments are not HTML blocks. Inline HTML stays escaped paragraph text. Nested lists keep their native nesting at every level.
 
 Native blocks are the only content source. One renderer produces the fetched Markdown and each block's span in that string. Writes normalize accepted alternatives, including Notion tab-indented columns and database references using bare IDs. Fetch returns canonical Markdown. Rendering, parsing, writing and rendering again preserves that canonical string. Code uses backtick fences longer than any backtick run in its text and preserves an absent language.
 

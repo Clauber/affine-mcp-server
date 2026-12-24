@@ -21,6 +21,7 @@ import {
   codeRanges,
   blockTagAt,
   unsupportedPlaceholder,
+  unsupportedMarkdownWarnings,
   tableAxes,
   inlineMarkdownAttributes,
   type ContentUpdate,
@@ -775,6 +776,8 @@ function reconcileMarkdown(
   const transformed = transform(rendered, protectedNodes);
   const { markdown, warnings } = transformed;
   if (markdown === rendered.markdown) return warnings;
+  // Rendered Markdown escapes raw HTML, so an HTML block in the new Markdown came from this edit.
+  warnings.push(...unsupportedMarkdownWarnings(markdown));
   const { operations, losses, removed, referencedPages } = operationPlan(
     session,
     docId,

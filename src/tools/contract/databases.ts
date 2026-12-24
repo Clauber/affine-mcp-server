@@ -4,10 +4,10 @@ import * as Y from "yjs";
 import { ContractTools, str, any, object, parent, paging, type ContractContext } from "./context.js";
 import { attach, children, newBlock, ensureNote, textValue } from "../../affine/contractSession.js";
 import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from "../../contract/schema.js";
-import { optionsFor, plain } from "../../contract/properties.js";
-import { trashDatabase, readCell, rowProperties, rowDocId } from "../../contract/database.js";
+import { columnType, optionsFor, plain, type Column } from "../../contract/properties.js";
+import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
 import { compileFilter, compileSorts } from "../../contract/filters.js";
-import { buildView, viewResult, findView } from "../../contract/views.js";
+import { buildView, viewResult, findView, orderViewColumns, setTitleColumn } from "../../contract/views.js";
 import { paginate } from "../../contract/pagination.js";
 import { invalid, type Warning } from "../../contract/errors.js";
 import { confirmed, checkParent } from "./pages.js";
@@ -30,19 +30,20 @@ export function registerDatabaseTools(context: ContractContext) {
     async (s, a) => {
       if (a.is_inline !== true || !a.parent.page_id) invalid("Databases must be inline in a parent page.");
       await checkParent(s, a.parent);
-      const columns: ReturnType<typeof columnFromInput>[] = [];
+      const columns: ReturnType<typeof columnFromInput>[] = [],
+        warnings: Warning[] = [];
       for (const [name, spec] of Object.entries(a.properties))
-        columns.push(columnFromInput(name, await withPeopleOptions(s, spec)));
+        columns.push(columnFromInput(name, await withPeopleOptions(s, spec), undefined, warnings));
       validateColumns(columns);
       const docId = s.pageRef(a.parent.page_id).docId,
         { blocks } = await s.load(docId),
         block = newBlock("affine:database", { title: textValue(a.title), columns: columns, cells: {}, views: [] });
       const blockId = attach(blocks, ensureNote(blocks), block),
-        view = buildView(block, { name: "Default", type: "table", ...(a.initial_view ?? {}) });
+        view = buildView(block, { name: "Default view", type: "table", ...(a.initial_view ?? {}) });
       (block.get("prop:views") as Y.Array<any>).push([view]);
       await s.save(docId);
       const ref = s.format({ kind: "block", docId, blockId });
-      return { ...ref, database_id: ref.id, data_source_id: ref.id, properties: schemaOf(block), warnings: [] };
+      return { ...ref, database_id: ref.id, data_source_id: ref.id, properties: schemaOf(block), warnings };
     },
   );
   tools.registerTool(
@@ -60,19 +61,28 @@ export function registerDatabaseTools(context: ContractContext) {
         invalid("remove_properties is a separate operation.");
       if (a.remove_properties && a.user_confirmed !== true)
         invalid("Removing properties requires user_confirmed: true.");
-      const { ref, block } = await s.database(a.data_source_id),
+      const db = await s.database(a.data_source_id),
+        { ref, block } = db,
         old = columnsOf(block),
         columns = old.map((c) => structuredClone(c)),
         warnings: Warning[] = [];
+      let promoted: Column | undefined;
       for (const [name, spec] of Object.entries(a.add_properties ?? {})) {
         if (columns.some((c) => c.name === name)) invalid(`Property "${name}" already exists.`);
-        columns.push(columnFromInput(name, await withPeopleOptions(s, spec)));
+        columns.push(columnFromInput(name, await withPeopleOptions(s, spec), undefined, warnings));
       }
       for (const [key, patch] of Object.entries(a.update_properties ?? {})) {
         const index = columns.findIndex((c) => c.id === key || c.name === key);
         if (index < 0) invalid(`Property "${key}" not found.`);
         const prev = columns[index],
-          next = columnFromInput(prev.name, patch, prev);
+          promote = (patch as any)?.type === "title" && columnType(prev) !== "title";
+        // Repair of a database the old tools built without a title: its rich-text column becomes the title in place.
+        if (promote && columnType(prev) !== "rich_text")
+          invalid(`Only a rich_text property can become the title. "${prev.name}" is ${columnType(prev) ?? prev.type}.`);
+        if (promote && columns.some((c) => columnType(c) === "title"))
+          invalid(`The database already has a title property, so "${prev.name}" cannot become one.`);
+        const next = columnFromInput(prev.name, patch, promote ? { ...prev, type: "title" } : prev, warnings);
+        if (promote) promoted = next;
         columns[index] = next;
         const removed = optionsFor(prev).filter((o) => !optionsFor(next).some((n) => n.id === o.id));
         for (const o of removed)
@@ -92,7 +102,7 @@ export function registerDatabaseTools(context: ContractContext) {
         if (i < 0) invalid(`Property "${name}" not found.`);
         columns.splice(i, 1);
       }
-      validateColumns(columns);
+      validateColumns(columns, old.some((c) => columnType(c) === "title"));
       const raw = block.get("prop:columns") as Y.Array<any>;
       for (let i = raw.length - 1; i >= 0; i--) {
         const previous = plain(raw.get(i)),
@@ -120,6 +130,9 @@ export function registerDatabaseTools(context: ContractContext) {
           for (const c of added) cols.push([yValue({ id: c.id, width: 200, hide: false })]);
         }
       }
+      const titleColumn = columns.find((c) => columnType(c) === "title");
+      if (titleColumn) setTitleColumn(block.get("prop:views"), titleColumn.id);
+      if (promoted) warnings.push(...(await promoteTitleRows(s, db, promoted)));
       if (a.title !== undefined) block.set("prop:title", textValue(a.title));
       await s.save(ref.docId);
       return { data_source_id: s.format({ ...ref, kind: "block" }).id, properties: schemaOf(block), warnings };
@@ -238,6 +251,7 @@ export function registerDatabaseTools(context: ContractContext) {
           ...Object.fromEntries(
             Object.entries(a).filter(([k, v]) => k !== "workspace_id" && k !== "view_id" && v !== undefined),
           ),
+          properties: a.properties,
         };
       const next = buildView(block, merged, ref.viewId);
       const preview = new Y.Doc();
@@ -253,21 +267,12 @@ export function registerDatabaseTools(context: ContractContext) {
           for (const nativeKey of nativeKeys)
             view.set(nativeKey, next.get(nativeKey)?.clone?.() ?? next.get(nativeKey));
       if (a.properties !== undefined) {
-        const requested = new Map(a.properties.map((p: any) => [p.property_id, p.visible !== false]));
-        const columns = columnsOf(block);
-        const rawColumns = view.get("columns") as Y.Array<any>;
-        for (const column of rawColumns.toArray()) {
-          const id = plain(column).id,
-            definition = columns.find((c) => c.id === id);
-          const visible = requested.get(id) ?? requested.get(definition?.name);
-          if (visible !== undefined) {
-            if (column instanceof Y.Map) column.set("hide", !visible);
-            else {
-              const i = rawColumns.toArray().indexOf(column);
-              rawColumns.delete(i, 1);
-              rawColumns.insert(i, [yValue({ ...column, hide: !visible })]);
-            }
-          }
+        const rawColumns = view.get("columns") as Y.Array<any>,
+          current = rawColumns.toArray().map(plain),
+          ordered = orderViewColumns(columnsOf(block), a.properties, current);
+        if (JSON.stringify(current) !== JSON.stringify(ordered)) {
+          rawColumns.delete(0, rawColumns.length);
+          rawColumns.insert(0, ordered.map(yValue));
         }
       }
       await s.save(ref.docId);
