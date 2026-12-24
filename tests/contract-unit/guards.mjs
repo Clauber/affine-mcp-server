@@ -15,6 +15,7 @@ import { editContent, replaceMarkdown, replaceWithBlocks } from "../../dist/cont
 import { promoteTitleRows } from "../../dist/contract/database.js";
 import { repairVideos } from "../../dist/contract/attachments.js";
 import { pendingFile } from "../../dist/contract/keys.js";
+import { ContractError } from "../../dist/contract/errors.js";
 import { docId, page, session } from "./fixture.mjs";
 
 let seed = 415;
@@ -664,4 +665,230 @@ const warned = (warnings, item) => warnings.some((w) => ["native_state_dropped",
       cases += 1;
     }
   console.log(`PASS guard B generator: block links keep a target or name it across ${cases} legacy replacements`);
+}
+const permutations = (items) =>
+  items.length < 2 ? [items] : items.flatMap((item, k) => permutations(items.filter((_, i) => i !== k)).map((rest) => [item, ...rest]));
+const engines = {
+  legacy: (p, target) => {
+    const built = page(target);
+    try {
+      return replaceWithBlocks(session, docId, p.doc, built.doc);
+    } finally {
+      built.doc.destroy();
+    }
+  },
+  replace: (p, target) => replaceMarkdown(session, docId, p.doc, target),
+  confirmed: (p, target) => replaceMarkdown(session, docId, p.doc, target, true),
+  edit: (p, target) => editContent(session, docId, p.doc, [{ old_str: markdownOf(session, p.doc, docId).markdown, new_str: target }]),
+};
+// Applies a write and returns its warnings, or the refusal after checking that it changed nothing.
+function attempt(p, apply, target, label) {
+  let changed = false;
+  const onUpdate = () => (changed = true);
+  p.doc.on("update", onUpdate);
+  try {
+    return { warnings: apply(p, target) };
+  } catch (error) {
+    assert.ok(error instanceof ContractError, `${label}: ${error.stack}`);
+    assert.ok(!changed, `${label}: a refused write changed the page`);
+    return { error };
+  } finally {
+    p.doc.off("update", onUpdate);
+  }
+}
+const names = (warnings, id) => warnings.some((w) => w.code === "native_state_dropped" && w.message.includes(`"${id}"`));
+{
+  // Round 8 F1: repeated paragraphs whose neighbours repeat too. One to three repeated paragraphs precede
+  // each copy, so no finite context tells the copies apart. Every reorder, drop and insertion of whole
+  // sections, edits, every annotated subset and every engine: no state lands on another paragraph, and an
+  // annotated paragraph whose state is gone is named by a warning, or the write refuses unchanged.
+  const fillers = [
+    ["Context"],
+    ["Context", "Subcontext"],
+    ["Context", "Subcontext", "Detail"],
+    ["Repeated text"],
+    ["Context", "Repeated text"],
+    ["Repeated text", "Repeated text"],
+  ];
+  const inserted = "Inserted paragraph";
+  const stateOf = (b) => [
+    ...(b.get("prop:text")?.toDelta() ?? []).flatMap((d) => Object.keys(d.attributes ?? {}).filter((k) => k.startsWith("comment-")).map((k) => k.slice(8))),
+    ...(b.has("prop:background") ? [b.get("prop:background")] : []),
+  ];
+  let cases = 0,
+    kept = 0,
+    named = 0,
+    refused = 0;
+  for (const filler of fillers)
+    for (const n of [2, 3]) {
+      const indexes = [...Array(n).keys()];
+      const variants = [
+        ...permutations(indexes).map((order) => ({ order })),
+        ...indexes.map((dropped) => ({ order: indexes.filter((i) => i !== dropped) })),
+        ...[...Array(n + 1).keys()].map((at) => ({ order: [...indexes.slice(0, at), 9, ...indexes.slice(at)] })),
+        ...[indexes, [...indexes].reverse()].flatMap((order) => [order[0], order.at(-1)].map((edited) => ({ order, edited }))),
+        // A new paragraph inside a section, before its last copy, holds no one's state.
+        ...indexes.map((inside) => ({ order: indexes, inside })),
+      ];
+      const section = (i, edited, inside) =>
+        [`## Section ${i}`, ...filler, ...(inside === i ? [inserted] : []), "Repeated text" + (edited === i ? " updated" : "")].join("\n\n");
+      for (const { order, edited, inside } of variants)
+        for (let mask = 1; mask < 1 << n; mask += 1)
+          for (const every of [false, true])
+            for (const [engine, apply] of Object.entries(engines)) {
+              const p = page(indexes.map((i) => section(i)).join("\n\n"));
+              const annotated = [];
+              let current = -1,
+                position = 0;
+              for (const id of children(p.note)) {
+                const b = p.blocks.get(id);
+                if (b.get("prop:type") === "h2") {
+                  current += 1;
+                  position = 0;
+                  continue;
+                }
+                if (mask & (1 << current) && (every || position === filler.length)) {
+                  const value = `s${current}p${position}`;
+                  b.get("prop:text").format(0, 4, { [`comment-${value}`]: true });
+                  b.set("prop:background", value);
+                  annotated.push({ id, value });
+                }
+                position += 1;
+              }
+              const label = `filler ${filler}, order ${order}, edited ${edited}, inside ${inside}, mask ${mask}, every ${every}, ${engine}`;
+              const { warnings, error } = attempt(p, apply, order.map((i) => section(i, edited, inside)).join("\n\n"), label);
+              cases += 1;
+              if (error) {
+                refused += 1;
+                p.doc.destroy();
+                continue;
+              }
+              const seen = new Map();
+              current = -1;
+              for (const id of children(p.note)) {
+                const b = p.blocks.get(id);
+                if (b.get("prop:type") === "h2") {
+                  current = Number(b.get("prop:text").toString().split(" ")[1]);
+                  position = 0;
+                  continue;
+                }
+                if (b.get("prop:text").toString() === inserted) {
+                  assert.deepEqual(stateOf(b), [], `${label}: the inserted paragraph took state: ${JSON.stringify(warnings)}`);
+                  continue;
+                }
+                for (const value of stateOf(b)) {
+                  assert.equal(value, `s${current}p${position}`, `${label}: state ${value} sits on section ${current} paragraph ${position}: ${JSON.stringify(warnings)}`);
+                  seen.set(value, (seen.get(value) ?? 0) + 1);
+                }
+                position += 1;
+              }
+              for (const { id, value } of annotated) {
+                assert.ok((seen.get(value) ?? 0) <= 2, `${label}: state ${value} was copied`);
+                if (seen.get(value) === 2) kept += 1;
+                else {
+                  assert.ok(names(warnings, id), `${label}: ${value} lost state silently: ${JSON.stringify(warnings)}`);
+                  named += 1;
+                }
+              }
+              p.doc.destroy();
+            }
+    }
+  console.log(`PASS guard B generator: ${cases} writes over repeated neighbours misplace no state; ${kept} states kept, ${named} named, ${refused} writes refused`);
+}
+{
+  // Round 8 F1: an empty paragraph with state after repeated text keeps it on an empty paragraph of its own
+  // section, or a warning names it, or the write refuses unchanged. Its state never moves onto text.
+  // update_content keeps empty paragraphs, which Markdown cannot show, before the next kept block, so there
+  // their section is not checked; bef8dd1 places them the same way.
+  const targets = [
+    "## Section 0\n\nContext\n\n## Section 1\n\nContext edited",
+    "## Section 0\n\nContext edited\n\n## Section 1\n\nContext",
+    "## Section 1\n\nContext\n\n## Section 0\n\nContext",
+    "## Section 0\n\nContext",
+    "## Section 1\n\nContext",
+    "## Section 9\n\nContext\n\n## Section 0\n\nContext\n\n## Section 1\n\nContext",
+  ];
+  let cases = 0;
+  for (const target of targets)
+    for (let mask = 1; mask < 4; mask += 1)
+      for (const [engine, apply] of Object.entries(engines)) {
+        const p = page("");
+        const empties = [0, 1].map((i) => {
+          for (const [type, text] of [["h2", `Section ${i}`], ["text", "Context"]]) attach(p.blocks, p.note, newBlock("affine:paragraph", { type, text: textValue(text) }));
+          return attach(p.blocks, p.note, newBlock("affine:paragraph", { type: "text", text: textValue(""), ...(mask & (1 << i) ? { background: `e${i}` } : {}) }));
+        });
+        const label = `${JSON.stringify(target)}, mask ${mask}, ${engine}`;
+        const { warnings, error } = attempt(p, apply, target, label);
+        cases += 1;
+        if (!error) {
+          let section;
+          for (const b of children(p.note).map((id) => p.blocks.get(id))) {
+            if (b.get("prop:type") === "h2") section = b.get("prop:text").toString().split(" ")[1];
+            if (b.has("prop:background"))
+              assert.ok(
+                b.get("prop:text").toString() === "" && (engine === "edit" || b.get("prop:background") === `e${section}`),
+                `${label}: ${b.get("prop:background")} sits on "${b.get("prop:text")}" in section ${section}`,
+              );
+          }
+          empties.forEach((id, i) => {
+            if (mask & (1 << i) && !p.blocks.has(id)) assert.ok(names(warnings, id), `${label}: e${i} lost silently: ${JSON.stringify(warnings)}`);
+          });
+        }
+        p.doc.destroy();
+      }
+  console.log(`PASS guard B generator: ${cases} writes keep empty-paragraph state off other blocks`);
+}
+{
+  // Round 8 F2: a block shows the background of the note it sits in. Text that moves between page notes
+  // with different backgrounds, by any reorder, drop or insertion and through every engine, keeps the
+  // background it showed, or a warning names the block it came from, or the write refuses unchanged.
+  const lines = ["Alpha", "Beta", "Gamma", "Delta"];
+  const targets = [
+    ...permutations([0, 1, 2, 3]),
+    ...[[0, 2], [1, 3], [2, 0], [3, 1], [0, 1, 3], [2, 3, 0], [3, 0]],
+    ...[0, 1, 2, 3, 4].map((at) => [...[2, 3, 0, 1].slice(0, at), -1, ...[2, 3, 0, 1].slice(at)]),
+  ].map((order) => order.map((i) => (i < 0 ? "Inserted" : lines[i])));
+  const backgroundOf = (note) => note.get("prop:background") ?? "var(--affine-background-primary-color)";
+  let cases = 0,
+    moved = 0;
+  for (const [first, second] of [["red", "blue"], ["red", "red"]])
+    for (const target of targets)
+      for (const [engine, apply] of Object.entries(engines)) {
+        const p = page("Alpha\n\nBeta");
+        p.note.set("prop:background", first);
+        const other = attach(p.blocks, p.blocks.get("root"), newBlock("affine:note", { displayMode: "both", background: second, xywh: "[0,0,800,100]", index: "a1" }));
+        for (const text of ["Gamma", "Delta"]) attach(p.blocks, p.blocks.get(other), newBlock("affine:paragraph", { type: "text", text: textValue(text) }));
+        const original = new Map(
+          ["note", other].flatMap((note) => children(p.blocks.get(note)).map((id) => [p.blocks.get(id).get("prop:text").toString(), { id, background: backgroundOf(p.blocks.get(note)) }])),
+        );
+        const label = `${first}/${second}, ${target}, ${engine}`;
+        const { warnings, error } = attempt(p, apply, target.join("\n\n"), label);
+        cases += 1;
+        if (!error) {
+          for (const note of children(p.blocks.get("root")).map((id) => p.blocks.get(id)))
+            for (const id of children(note)) {
+              const was = original.get(p.blocks.get(id).get("prop:text")?.toString());
+              if (!was || same(was.background, backgroundOf(note))) continue;
+              assert.ok(names(warnings, was.id), `${label}: ${p.blocks.get(id).get("prop:text")} changed background silently: ${JSON.stringify(warnings)}`);
+              moved += 1;
+            }
+          if (first === second) assert.ok(!warnings.some((w) => w.message.includes("note background")), `${label}: ${JSON.stringify(warnings)}`);
+        }
+        p.doc.destroy();
+      }
+  console.log(`PASS guard B generator: ${cases} multi-note writes keep each text's note background or name it (${moved} named)`);
+}
+{
+  // Round 8 F3: replacing the body with empty Markdown clears a body that holds only empty paragraphs,
+  // while an identical nonempty replacement still keeps them with their IDs.
+  for (const [source, empties, target, left] of [["", 1, "", 0], ["", 2, "", 0], ["Keep", 1, "Keep", 2], ["Keep", 1, "", 0]]) {
+    const p = page(source);
+    for (let i = 0; i < empties; i += 1) attach(p.blocks, p.note, newBlock("affine:paragraph", { type: "text", text: textValue("") }));
+    const ids = children(p.note);
+    engines.legacy(p, target);
+    assert.equal(children(p.note).length, left, `${JSON.stringify(source)} with ${empties} empty paragraphs replaced by ${JSON.stringify(target)}`);
+    if (left) assert.deepEqual(children(p.note), ids);
+    p.doc.destroy();
+  }
+  console.log("PASS guard B: an empty replacement clears an empty-only body; identical replacements keep empty paragraphs");
 }

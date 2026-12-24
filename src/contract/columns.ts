@@ -24,10 +24,30 @@ const textOf = (block: Y.Map<any> | undefined) => {
   return text instanceof Y.Text ? text.toString() : "";
 };
 const defaultBackground = "var(--affine-background-primary-color)";
-const background = (note: Y.Map<any>) => {
+/** The background a note shows, which every block in it inherits. */
+export const noteBackground = (note: Y.Map<any>) => {
   const value = prop(note, "background") ?? defaultBackground;
   return value instanceof Y.AbstractType ? value.toJSON() : value;
 };
+export type TextCopy = { id: string; background: unknown };
+
+/**
+ * Pairs text that left blocks, grouped by content key, with text that landed in notes, one to one and on the
+ * same background first. Returns each left copy whose text landed on another background.
+ */
+export function backgroundMoves(left: Map<string, TextCopy[]>, landed: { key: string; background: unknown }[]) {
+  const moved: TextCopy[] = [];
+  for (const exact of [true, false])
+    for (const { key, background } of landed.splice(0)) {
+      const copies = left.get(key) ?? [],
+        at = copies.findIndex((copy) => !exact || same(copy.background, background));
+      if (at < 0) landed.push({ key, background });
+      else if (exact) copies.splice(at, 1);
+      else moved.push(...copies.splice(at, 1));
+    }
+  return moved;
+}
+
 const setProp = (block: Y.Map<any>, key: string, value: unknown) => {
   if (block.get("prop:" + key) !== value) block.set("prop:" + key, value);
 };
@@ -114,7 +134,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
         moved = ids.slice(at + 1);
       let next = continuation(group);
       // Moved text keeps the background it shows, so a continuation with another one becomes an ordinary text note.
-      if (next && !same(background(next), background(note))) {
+      if (next && !same(noteBackground(next), noteBackground(note))) {
         next.delete("prop:" + continuationKey);
         warnings.push({
           code: "native_state_preserved",
@@ -155,7 +175,7 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
     const previous = notesOnPage().slice(0, children(page).indexOf(note.get("sys:id"))).filter(isTextNote).at(-1);
     const state = droppedState(nativeSnapshot(note), previous && nativeSnapshot(previous));
     // Merged content takes the previous note's background, so a difference either way is state, defaults included.
-    if (previous && children(note).length && !same(background(note), background(previous)) && !state.includes("property prop:background"))
+    if (previous && children(note).length && !same(noteBackground(note), noteBackground(previous)) && !state.includes("property prop:background"))
       state.push("property prop:background");
     if (state.length) {
       if (owners.has(group)) continue;

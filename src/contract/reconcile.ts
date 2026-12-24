@@ -43,7 +43,7 @@ import {
   type TableProp,
 } from "./nativeState.js";
 import { columnAnchorKey, columnGroupKey, columnIndexKey, pendingFile } from "./keys.js";
-import { layoutColumns } from "./columns.js";
+import { backgroundMoves, layoutColumns, noteBackground, type TextCopy } from "./columns.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
   p.kind === "cell"
@@ -380,7 +380,18 @@ function operationPlan(
       operations.push(() => {
         ensureNote(blocks, rootNote);
       });
-    const losses = new Map<string, { state: Set<string>; requiresPermission: boolean }>();
+    const losses = new Map<string, { state: Set<string>; requiresPermission: boolean; ambiguous?: boolean }>();
+    // Blocks whose repeated text left no certain place, with their subtrees. Their state needs permission to drop.
+    const ambiguousIds = new Set<string>();
+    const carriesState = (id: string): boolean => {
+      const block = blocks.get(id);
+      return !!block && (nativeBlockState(block).length > 0 || children(block).some(carriesState));
+    };
+    const markAmbiguous = (id: string) => {
+      ambiguousIds.add(id);
+      const block = blocks.get(id);
+      if (block) children(block).forEach(markAmbiguous);
+    };
     const created = new Map<string, Y.Map<any>>();
     const removed = new Map<string, MarkdownSpan>();
     // Blocks rewritten in place, with their native state before the rewrite, for the native-state guard.
@@ -477,7 +488,7 @@ function operationPlan(
           };
           for (const axis of ["rows", "columns"] as const) {
             const nodes = axes(from, axis);
-            const matched = siblingMatches(axes(target, axis), nodes);
+            const { matches: matched } = siblingMatches(axes(target, axis), nodes);
             table[axis] = nodes.map((node, i) => matched.get(i)?.id ?? node.id);
           }
         }
@@ -582,7 +593,8 @@ function operationPlan(
       reconcile(old.children, node.children, old.id);
     };
     const reconcile = (old: MarkdownSpan[], nodes: MarkdownSpan[], parentId: string) => {
-      const matched = siblingMatches(old, nodes);
+      const { matches: matched, ambiguous } = siblingMatches(old, nodes, (node) => node.opaque || carriesState(node.id));
+      for (const node of ambiguous) markAmbiguous(node.id);
       const used = new Set([...matched.values()].map((node) => node.id));
       const invisible = new Set(
         old
@@ -666,6 +678,30 @@ function operationPlan(
       const keptOrder = parentOrder.filter((id) => perParent.has(id));
       const requestedOrder = [...perParent.keys()].filter((id) => parentSet.has(id));
       if (!same(keptOrder, requestedOrder)) invalid("An edit cannot reorder native note containers.");
+      // Text that leaves a block, by its removal or rewrite, and lands in a new or rewritten block of a note
+      // with another background loses the background it showed.
+      const left = new Map<string, TextCopy[]>(),
+        landed: { key: string; background: unknown }[] = [],
+        rewrittenTo = new Map<string, string>();
+      const isNote = (id: string) => blocks.get(id)?.get("sys:flavour") === "affine:note";
+      const shown = new Set(
+        [parentId, ...old.map((node) => node.parentId)].filter(isNote).map((id) => JSON.stringify(noteBackground(blocks.get(id)!))),
+      );
+      if (shown.size > 1)
+        matched.forEach((existing, i) => normalized(existing) !== normalized(nodes[i]) && rewrittenTo.set(existing.id, nodes[i].id));
+      for (const node of shown.size > 1 ? old : []) {
+        if (!isNote(node.parentId) || (used.has(node.id) && !rewrittenTo.has(node.id))) continue;
+        const key = recreationKey(blocks.get(node.id)!);
+        if (key) left.set(key, (left.get(key) ?? []).concat({ id: node.id, background: noteBackground(blocks.get(node.parentId)!) }));
+      }
+      for (const [ownerId, ids] of left.size ? perParent : [])
+        for (const id of ids) {
+          const from = owners.has(id) ? rewrittenTo.get(id) : id,
+            key = from && isNote(ownerId) ? recreationKey(source.get(from)!) : undefined;
+          if (key && left.has(key)) landed.push({ key, background: noteBackground(blocks.get(ownerId)!) });
+        }
+      for (const { id, background } of backgroundMoves(left, landed))
+        recordLoss(id, [`note background ${JSON.stringify(background)}`], true);
       for (const ownerId of new Set([...parentOrder, ...perParent.keys()])) {
         const desiredChildren = perParent.get(ownerId) ?? [];
         if (same(previousByParent.get(ownerId) ?? [], desiredChildren)) continue;
@@ -717,6 +753,10 @@ function operationPlan(
       retainedProps.set(id, props);
     }
     classifyRemovals(blocks, created, removed, retainedProps, recordLoss);
+    for (const id of ambiguousIds) {
+      const loss = losses.get(id);
+      if (loss) loss.requiresPermission = loss.ambiguous = true;
+    }
     const referencedPages = new Set<string>();
     const references = (nodes: MarkdownSpan[]) => {
       for (const node of nodes) {
@@ -794,7 +834,8 @@ function reconcileMarkdown(
     protectedNodes = protectedSpans(rendered);
   const transformed = transform(rendered, protectedNodes);
   const { markdown, warnings } = transformed;
-  if (markdown === rendered.markdown) return warnings;
+  // An empty replacement still clears a body of empty paragraphs, which render as nothing.
+  if (markdown === rendered.markdown && (markdown || !transformed.replacing || !rendered.roots.length)) return warnings;
   // Rendered Markdown escapes raw HTML, so an HTML block in the new Markdown came from this edit.
   if (!transformed.built) warnings.push(...unsupportedMarkdownWarnings(markdown));
   const { operations, losses, removed, referencedPages, rewritten } = operationPlan(
@@ -818,8 +859,9 @@ function reconcileMarkdown(
     transformed.replacing ?? false,
   );
   // The planned state-loss guard runs after matching and text planning, before any native mutation.
-  const describe = ([id, loss]: [string, { state: Set<string> }]) =>
-    `Block "${id}" would lose ${[...loss.state].join(", ")}.`;
+  const describe = ([id, loss]: [string, { state: Set<string>; ambiguous?: boolean }]) =>
+    `Block "${id}" would lose ${[...loss.state].join(", ")}.` +
+    (loss.ambiguous ? " Its text repeats with the same neighbours, so its place in the new Markdown is ambiguous." : "");
   const blocked = [...losses].filter(([, loss]) => loss.requiresPermission).map(describe);
   if (blocked.length && !allowDeleting)
     invalid(
