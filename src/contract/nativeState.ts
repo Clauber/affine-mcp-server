@@ -63,8 +63,13 @@ const defaults: Record<string, Record<string, unknown>> = {
     },
   },
 };
+// AFFiNE 0.27.4 plays an attachment inline when embed is true, its type starts with video/ and its
+// size is the real byte count, at most FileSizeLimitService.maxFileSize (2 GiB).
+const maxEmbedBytes = 0x80000000;
+export const isPlayableVideo = (type: unknown, size: unknown) =>
+  typeof type === "string" && type.startsWith("video/") && typeof size === "number" && size > 0 && size <= maxEmbedBytes;
 const contractProps: Record<string, Set<string>> = {
-  "affine:attachment": new Set(["type", "size", "embed"]),
+  "affine:attachment": new Set(["type", "size"]),
   "affine:image": new Set(["size"]),
   "affine:note": new Set(["xywh", "index", "displayMode"]),
 };
@@ -147,9 +152,15 @@ export function nativeSnapshot(
       continue;
     }
     if (Object.hasOwn(markdownProps[flavour] ?? {}, prop) || (cell && tableLayoutField(cell))) continue;
-    if (contractProps[flavour]?.has(prop)) continue;
     const fallback = defaults[flavour],
       json = plain(value);
+    // The contract plays a stored video inline and shows any other file as a card, so only the other choice is state.
+    if (flavour === "affine:attachment" && prop === "embed") {
+      if (json !== isPlayableVideo(block.get("prop:type"), block.get("prop:size")))
+        state.set("property " + key, new Map([[JSON.stringify(json), 1]]));
+      continue;
+    }
+    if (contractProps[flavour]?.has(prop)) continue;
     if (prop === "comments" && json && typeof json === "object" && !Object.keys(json).length) continue;
     if (fallback && Object.hasOwn(fallback, prop) && same(json, fallback[prop])) continue;
     state.set("property " + key, new Map([[JSON.stringify(json), 1]]));
@@ -160,6 +171,39 @@ export function nativeSnapshot(
 export const nativeBlockState = (block: Y.Map<any>, retainedProps?: ReadonlySet<string>): string[] => [
   ...nativeSnapshot(block, { retainedProps }).keys(),
 ];
+
+// Layout positions the writers recompute wherever a block lands, so they never tell two copies apart.
+const positionalProps = new Set(["order", columnAnchorKey, columnGroupKey, columnIndexKey, continuationKey, layoutPendingKey]);
+const sortedKeys = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.map(sortedKeys)
+    : value && typeof value === "object"
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, sortedKeys((value as Record<string, unknown>)[key])]),
+        )
+      : value;
+
+/**
+ * Everything a block stores except its identity, timestamps and layout position, with exact inline deltas,
+ * as JSON with sorted keys: two blocks with equal results cannot be told apart. A value equal to the default
+ * AFFiNE or the Markdown constructors supply counts as unset.
+ */
+export function exactState(block: Y.Map<any>): string {
+  const flavour = block.get("sys:flavour"),
+    fallback: Record<string, unknown> = { ...markdownProps[flavour], ...defaults[flavour] };
+  const state: [string, unknown][] = [];
+  for (const [key, value] of block.entries()) {
+    const prop = key.replace(/^prop:/, "");
+    if (value === undefined || /^(sys:|meta:)/.test(prop) || positionalProps.has(prop)) continue;
+    const json = value instanceof Y.Text ? value.toDelta() : plain(value);
+    if (Object.hasOwn(fallback, prop) && same(json, fallback[prop])) continue;
+    if (prop === "comments" && json && typeof json === "object" && !Object.keys(json).length) continue;
+    state.push([key, json]);
+  }
+  return JSON.stringify(sortedKeys(state.sort(([a], [b]) => (a < b ? -1 : 1))));
+}
 
 /** Items of a snapshot that the block now holding its content no longer holds with every value, as often. */
 export const droppedState = (before: Snapshot, after?: Snapshot): string[] =>

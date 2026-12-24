@@ -123,6 +123,12 @@ function orderedMatches<T>(
 
 const count = (values: string[]) => values.reduce((n, v) => n.set(v, (n.get(v) ?? 0) + 1), new Map<string, number>());
 
+type StateMatching = {
+  stateful: (node: MarkdownSpan) => boolean;
+  signature: (node: MarkdownSpan) => string;
+  guessed?: (node: MarkdownSpan) => void;
+};
+
 /**
  * Pairs new sibling blocks with old ones. With `stateful`, a block that carries native state keeps a partner
  * only where its place is certain; `ambiguous` lists those left without one, whose state the caller reports.
@@ -130,7 +136,7 @@ const count = (values: string[]) => values.reduce((n, v) => n.set(v, (n.get(v) ?
 export function siblingMatches(
   old: MarkdownSpan[],
   nodes: MarkdownSpan[],
-  state?: { stateful: (node: MarkdownSpan) => boolean; signature: (node: MarkdownSpan) => string },
+  state?: StateMatching,
 ) {
   const matches = new Map<number, MarkdownSpan>();
   const oldValues = old.map(normalized),
@@ -299,18 +305,20 @@ export function siblingMatches(
 /**
  * Native state follows a block only to the one place nothing else could claim. A block with state keeps the
  * partner whose text is the same and unique on both sides, or the block at its own offset when the run between
- * the nearest blocks unique on both sides is unchanged apart from rewrites, or the rewrite of its own text.
+ * the nearest blocks unique on both sides is unchanged apart from rewrites, or apart from insertions its old texts
+ * fit around in one way only, or the rewrite of its own text.
  * A rewrite pairs two texts only one side holds that are each other's closest. Neighbouring text can repeat
  * at any distance, so no other context is trusted. A block with state and no certain place gets no partner;
  * `ambiguous` lists those the new side still holds text for, or that the matcher had paired, so the caller
- * refuses or reports their state.
+ * refuses or reports their state. `guessed` hears of each kept block whose place is not certain, stateless
+ * ones and copies taken as interchangeable included, so a caller can learn whether its identity is state.
  */
 function certainState(
   old: MarkdownSpan[],
   nodes: MarkdownSpan[],
   values: { oldValues: string[]; newValues: string[]; oldCount: Map<string, number>; newCount: Map<string, number> },
   matches: Map<number, MarkdownSpan>,
-  { stateful, signature }: { stateful: (node: MarkdownSpan) => boolean; signature: (node: MarkdownSpan) => string },
+  { stateful, signature, guessed }: StateMatching,
   similarity: (a: MarkdownSpan, b: MarkdownSpan) => number,
 ): MarkdownSpan[] {
   const { oldValues, newValues, oldCount, newCount } = values;
@@ -323,7 +331,7 @@ function certainState(
   const risky = old
     .map((_, i) => i)
     .filter((i) => !(unique(oldValues[i]) && partner.get(old[i]) === newAt.get(oldValues[i])) && stateful(old[i]));
-  if (!risky.length) return [];
+  if (!risky.length && !guessed) return [];
   // Copies of one text that all hold the same state are interchangeable. When the new side holds no more
   // copies, each new copy takes one of them wherever it sits, keeping the matcher's pairs, and the rest drop.
   const settled = new Map<number, number>();
@@ -389,13 +397,30 @@ function certainState(
     if (runs.has(a)) return runs.get(a)!;
     const b = a >= 0 ? next[a] : unique(oldValues[0]) ? 0 : next[0],
       start = image(a),
+      end = image(b),
       length = b - a - 1;
-    let result: Int32Array | null = image(b) - start === b - a ? new Int32Array(length) : null;
+    let result: Int32Array | null = end - start === b - a ? new Int32Array(length) : null;
     for (let k = 0; result && k < length; k++) {
       const i = a + 1 + k,
         j = start + 1 + k;
       result[k] = j;
       if (oldValues[i] !== newValues[j] && rewriteOf(i) !== j) result = null;
+    }
+    if (!result && end - start > b - a) {
+      // Insertions alone changed the run when its old texts fit the new run one way only: the earliest fit is the latest.
+      const fit = (step: 1 | -1) => {
+        const at = new Int32Array(length);
+        for (let n = 0, j = step > 0 ? start + 1 : end - 1; n < length; n++, j += step) {
+          const k = step > 0 ? n : length - 1 - n;
+          while (j > start && j < end && newValues[j] !== oldValues[a + 1 + k]) j += step;
+          if (j <= start || j >= end) return null;
+          at[k] = j;
+        }
+        return at;
+      };
+      const earliest = fit(1),
+        latest = earliest && fit(-1);
+      if (earliest && latest && earliest.every((j, k) => j === latest[k])) result = earliest;
     }
     runs.set(a, result);
     return result;
@@ -405,12 +430,12 @@ function certainState(
     const j = rewriteOf(o);
     return j >= 0 && similarity(old[o], nodes[j]) >= 0.5 ? j : -1;
   };
-  const target = (o: number) => {
-    if (settled.has(o)) return settled.get(o)!;
+  const certain = (o: number) => {
     if (unique(oldValues[o])) return newAt.get(oldValues[o])!;
     const offsets = run(previous[o]);
     return offsets ? offsets[o - previous[o] - 1] : rewritten(o);
   };
+  const target = (o: number) => (settled.has(o) ? settled.get(o)! : certain(o));
   const moving = risky
     .map((o) => ({ o, t: target(o), j: partner.get(old[o]) }))
     .filter(({ t, j }) => t !== j);
@@ -421,6 +446,13 @@ function certainState(
     // Certain places are distinct, so only a block without state can hold one; it gives the place up.
     if (t >= 0 && !(holder && stateful(holder))) matches.set(t, old[o]);
     else if (!settled.has(o) && (j !== undefined || newCount.has(oldValues[o]))) ambiguous.push(old[o]);
+  }
+  if (guessed) {
+    const placed = new Map([...matches].map(([j, node]) => [node, j]));
+    old.forEach((node, o) => {
+      const j = placed.get(node);
+      if (j !== undefined && j !== certain(o)) guessed(node);
+    });
   }
   return ambiguous;
 }

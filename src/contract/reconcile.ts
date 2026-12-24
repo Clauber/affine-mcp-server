@@ -32,6 +32,7 @@ import {
 import { normalized, siblingMatches, textOperations, type Operation } from "./textDiff.js";
 
 import {
+  exactState,
   markdownProps,
   nativeBlockState,
   nativeSnapshot,
@@ -44,6 +45,7 @@ import {
 import { columnAnchorKey, columnGroupKey, columnIndexKey, pendingFile } from "./keys.js";
 import { layoutColumns, noteBackground, shownBackgrounds } from "./columns.js";
 import { classifyRemovals, committedStateWarnings } from "./stateGuard.js";
+import { IncomingLinksNeeded, linkedBlockIds } from "./backlinks.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
   p.kind === "cell"
@@ -326,39 +328,35 @@ function operationPlan(
     const ambiguousIds = new Set<string>();
     // A block another block links to is state too: its identity is what the link shows. A link to this page
     // renders as a mention of its URL, so a page whose Markdown never names it has no such link to scan for.
+    // Links from other pages come from the session, read only once a plan placed a block by guess.
+    const incoming = session.linkedFrom?.get(docId);
+    const guesses = session.linkedFrom && !incoming ? new Set<string>() : undefined;
     let linked: Set<string> | undefined;
-    const linkTargets = () => {
-      if (linked) return linked;
-      linked = new Set();
-      if (rendered.markdown.includes(docId))
-        for (const block of blocks.values())
-          for (const value of block.values())
-            if (value instanceof Y.Text)
-              for (const { attributes } of value.toDelta() as { attributes?: Record<string, any> }[])
-                if (attributes?.reference?.pageId === docId)
-                  for (const id of attributes.reference.params?.blockIds ?? []) linked.add(id);
-      return linked;
-    };
+    const linkTargets = () =>
+      (linked ??= new Set([
+        ...(rendered.markdown.includes(docId) ? linkedBlockIds(blocks, docId) : []),
+        ...(incoming?.ids ?? []),
+      ]));
     const carriesState = (id: string): boolean => {
       const block = blocks.get(id);
       return !!block && (linkTargets().has(id) || nativeBlockState(block).length > 0 || children(block).some(carriesState));
     };
-    // Everything a block and its subtree show beyond Markdown, so copies with equal signatures are interchangeable.
-    // Inline state counts with its exact ranges and a link target with its own ID, so copies whose comments
-    // select different text, or that other blocks link to, never are.
+    // Copies are interchangeable only when nothing but their IDs tells them apart: every stored property and
+    // exact inline delta, the background they show, and their subtrees, hidden children included. An opaque
+    // block or a link target adds its own ID, so it never is.
     const stateSignature = (node: MarkdownSpan): string => {
-      const block = blocks.get(node.id);
-      const inline = block
-        ? [...block.entries()]
-            .filter(([, value]) => value instanceof Y.Text && value.toDelta().some((d: any) => d.attributes))
-            .map(([key, value]) => [key, (value as Y.Text).toDelta()])
-        : [];
+      const block = blocks.get(node.id),
+        shown = new Set(node.children.map((child) => child.id));
+      const hidden = (id: string): unknown => {
+        const child = blocks.get(id);
+        return child ? [linkTargets().has(id) ? id : "", exactState(child), children(child).map(hidden)] : id;
+      };
       return JSON.stringify([
         node.opaque || linkTargets().has(node.id) ? node.id : "",
-        block ? [...nativeSnapshot(block)].map(([item, values]) => [item, [...values]]) : [],
-        inline,
+        block ? exactState(block) : "",
         shownBefore.get(node.id) ?? "",
         node.children.map(stateSignature),
+        block ? children(block).filter((id) => !shown.has(id)).map(hidden) : [],
       ]);
     };
     const markAmbiguous = (id: string) => {
@@ -587,6 +585,7 @@ function operationPlan(
       const { matches: matched, ambiguous } = siblingMatches(old, nodes, {
         stateful: (node) => node.opaque || carriesState(node.id),
         signature: stateSignature,
+        guessed: guesses && ((node) => guesses.add(node.id)),
       });
       for (const node of ambiguous) markAmbiguous(node.id);
       const used = new Set([...matched.values()].map((node) => node.id));
@@ -707,6 +706,8 @@ function operationPlan(
       }
     };
     reconcile(rendered.roots, nextRoots, rootNoteId);
+    // Nothing has changed yet, so the caller can read which guessed blocks other pages link to and plan again.
+    if (guesses?.size) throw new IncomingLinksNeeded(guesses);
     const media = new Map<string, Y.Map<any>[]>();
     const mediaKey = (block: Y.Map<any>) =>
       mediaSystemProps[block.get("sys:flavour")] && block.get("prop:sourceId")
@@ -726,7 +727,8 @@ function operationPlan(
     for (const id of removed.keys()) {
       const block = blocks.get(id)!;
       const key = mediaKey(block);
-      const from = key ? media.get(key)?.shift() : undefined;
+      // A block with no certain place hands its media state to no copy; the guard reports it instead.
+      const from = key && !ambiguousIds.has(id) ? media.get(key)?.shift() : undefined;
       if (!from) continue;
       const props = new Set<string>();
       for (const prop of [...mediaSystemProps[block.get("sys:flavour")], "caption"]) {
@@ -751,7 +753,12 @@ function operationPlan(
     const holders = new Map([...created, ...rewrittenFrom]);
     classifyRemovals(blocks, holders, removed, rewrittenFrom.keys(), retainedProps, recordLoss, shownBefore, plannedBackground);
     for (const id of ambiguousIds) {
-      if (linkTargets().has(id) && removed.has(id)) recordLoss(id, ["block links that point to it"]);
+      if (linkTargets().has(id) && removed.has(id))
+        recordLoss(id, [
+          incoming?.complete === false && incoming.ids.has(id)
+            ? "block links other pages may hold to it, which could not be read"
+            : "block links that point to it",
+        ]);
       const loss = losses.get(id);
       if (loss) loss.requiresPermission = loss.ambiguous = true;
     }

@@ -169,7 +169,7 @@ of its label reports.
 through the same reconciliation as `affine_update_page`. The legacy importer
 builds the new blocks, and each block whose content is unchanged keeps its ID
 and native state, such as comments, alignment, backgrounds and block links that
-point at it. A repeated block is matched within its own section. An annotated
+point at it, from this page or another. A repeated block is matched within its own section. An annotated
 block whose text and neighbours repeat keeps its state only where its place is
 certain; otherwise the warning says its place is ambiguous. Text that moves into
 a note with another background warns that it loses its note background. An

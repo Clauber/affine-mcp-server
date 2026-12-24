@@ -1,6 +1,7 @@
 import { writeCoordinator, lockScope } from "../../util/writeCoordinator.js";
 import { nativeBlockState } from "../../contract/nativeState.js";
 import { editContent, insertAfterSelection, replaceMarkdown } from "../../contract/reconcile.js";
+import { readIncomingLinks, withIncomingLinks } from "../../contract/backlinks.js";
 import { requireToolGroup } from "../../toolSurface.js";
 import { trashKey, parentLinkKey, parentLinkMarker } from "../../contract/keys.js";
 import { z } from "zod";
@@ -259,6 +260,13 @@ export function registerPageTools(context: ContractContext) {
       warnings: Warning[] = [];
     const dirtyDocs = new Set<string>();
     let repaired: any[] | undefined;
+    const linked = <T>(write: () => T) =>
+      withIncomingLinks(
+        s,
+        ref.docId,
+        () => readIncomingLinks(s.socket, s.workspaceId, ref.docId, { pageIds: s.pages().map((p) => p.get("id")), open: s.loaded }),
+        write,
+      );
     switch (a.command) {
       case "update_properties": {
         if (!a.properties || typeof a.properties !== "object") invalid("properties is required.");
@@ -301,7 +309,7 @@ export function registerPageTools(context: ContractContext) {
         };
         loaded.doc.on("update", onUpdate);
         try {
-          warnings.push(...editContent(s, ref.docId, loaded.doc, a.content_updates));
+          warnings.push(...(await linked(() => editContent(s, ref.docId, loaded.doc, a.content_updates))));
         } finally {
           loaded.doc.off("update", onUpdate);
         }
@@ -316,7 +324,9 @@ export function registerPageTools(context: ContractContext) {
         const preview = new Y.Doc();
         try {
           Y.applyUpdate(preview, Y.encodeStateAsUpdate(loaded.doc));
-          warnings.push(...replaceMarkdown(s, ref.docId, preview, newMarkdown, a.allow_deleting_content === true));
+          warnings.push(
+            ...(await linked(() => replaceMarkdown(s, ref.docId, preview, newMarkdown, a.allow_deleting_content === true))),
+          );
         } finally {
           preview.destroy();
         }
@@ -338,13 +348,13 @@ export function registerPageTools(context: ContractContext) {
               page.delete("inTrash");
             }
         }
-        replaceMarkdown(s, ref.docId, loaded.doc, newMarkdown, a.allow_deleting_content === true);
+        await linked(() => replaceMarkdown(s, ref.docId, loaded.doc, newMarkdown, a.allow_deleting_content === true));
         break;
       }
       case "insert_content_after": {
         if (typeof a.selection !== "string" || !a.selection || typeof a.new_str !== "string")
           invalid("selection and new_str are required.");
-        warnings.push(...insertAfterSelection(s, ref.docId, loaded.doc, a.selection, a.new_str));
+        warnings.push(...(await linked(() => insertAfterSelection(s, ref.docId, loaded.doc, a.selection, a.new_str))));
         if (warnings.some((w) => w.code === "no_match")) return { page_id: ref.docId, warnings };
         break;
       }
