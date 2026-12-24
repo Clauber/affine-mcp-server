@@ -8,7 +8,7 @@ An agent migrates a Notion database, the VibeGate feature database from `tests/c
 - `N03` to `N05` keep all 16 properties in source type and order, in the schema and in the default view, with the row values intact.
 - `N06` to `N08`, `N12` to `N14` map Notion option colors to AFFiNE tag colors, store brown as gray with one `color_fallback` warning, reject unknown names, default a color-less option to white and keep option IDs on color updates.
 - `N09` to `N11`, `N15` to `N18` cover the view: its name, rename, reorder and hiding after a reload, the default name, the order in `create_view`, the title column that cannot be hidden, and unknown properties.
-- `L00` to `L09` build the pilot's old-tools shape, promote Name to the title in place, keep database, column, option, row and linked-doc IDs, repair colors and the view name, and repeat the repair without changes.
+- `L00` to `L10` build the live pilot's exact shape (old tools plus the web app's first open: no database title, null header, the `{id: "title", width: 260}` view entry, U+200B row text and doc titles), repair it in one `affine_update_data_source` call (`L10`: title, Name as title, colors by id), keep database, column, option, row and linked-doc IDs, drop the stray view entry, rename the view, and repeat the repair with no change to the full read-back or the stored doc (`L07`).
 - `N19`, `N20` check the old `update_database_row` title write on a linked row.
 - `P01` to `P03` keep three-level nested lists and turn an HTML block into an html code block with an `unsupported_markdown` warning.
 - `U00` to `U06` (browser) sign in from the signed-out base URL and check the title column, column order, hidden column, view name and every option chip's color after a reload.

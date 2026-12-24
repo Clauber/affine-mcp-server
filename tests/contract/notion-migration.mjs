@@ -13,7 +13,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { SHAPES, collectAll, createRun, freshWorkspaceServer, readValue, startServer, writeProperties, writeValue } from "./harness.mjs";
+import { pathToFileURL } from "node:url";
+import { SHAPES, collectAll, config, createRun, freshWorkspaceServer, readValue, startServer, writeProperties, writeValue } from "./harness.mjs";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/notion-vibegate-features.json", import.meta.url), "utf8"));
 const run = createRun("notion-migration");
@@ -41,7 +42,6 @@ const page = (text, markdown) => ({ properties: title(text), content_markdown: m
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const legacyRef = id => { const [docId, databaseBlockId] = String(id).split(":"); return { docId, databaseBlockId }; };
 const sortedIfList = (type, value) => (type === "multi_select" ? [...value].sort() : value);
-const isZeroWidth = text => typeof text === "string" && text.replace(/[\u200b\u200c\u200d\ufeff\s]/g, "") === "";
 
 async function schemaOf(r, id) {
   return (await r.tool("affine_fetch", { id }, SHAPES.fetch_data_source, `fetch ${id}`)).properties;
@@ -86,10 +86,78 @@ async function legacyRow(r, db, cells, linkedDocTitle) {
   r.ok(await r.call("update_database_row", { docId: db.docId, databaseBlockId: db.databaseBlockId, rowBlockId, cells: {}, linkedDocId: doc.docId }), "update_database_row linkedDocId");
   return { rowBlockId, docId: doc.docId };
 }
+// Opens the stored doc over the workspace socket, as the AFFiNE web app does. `edit` runs in one
+// transaction, its changes are pushed, and its return value is returned.
+async function withStoredDoc(docId, edit) {
+  const repo = path.resolve(path.dirname(config.entry), "..");
+  const load = file => import(pathToFileURL(path.join(repo, file)).href);
+  const [Y, { loginWithPassword }, ws] = await Promise.all([load("node_modules/yjs/dist/yjs.mjs"), load("dist/auth.js"), load("dist/ws.js")]);
+  const { cookieHeader } = await loginWithPassword(config.baseUrl, config.email, config.password);
+  const socket = await ws.connectWorkspaceSocket(ws.wsUrlFromGraphQLEndpoint(`${config.baseUrl}/graphql`), cookieHeader);
+  try {
+    await ws.joinWorkspace(socket, workspaceId);
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, Buffer.from((await ws.loadDoc(socket, workspaceId, docId)).missing, "base64"));
+    const updates = [];
+    doc.on("update", update => updates.push(update));
+    let result;
+    doc.transact(() => { result = edit(doc, Y); });
+    if (updates.length) await ws.pushDocUpdate(socket, workspaceId, docId, Buffer.from(Y.mergeUpdates(updates)).toString("base64"));
+    return result;
+  } finally {
+    socket.disconnect();
+  }
+}
+// The live pilot as the web app left it (read 2026-12-23), which the old tools cannot write: no database
+// title, a null header, the {id: "title", width: 260} stand-in the app appends to each view on first open
+// while no column is the title, and U+200B as each row's LinkedPage text.
+const PILOT_STAND_IN = { id: "title", width: 260 };
+const asTheWebAppLeftIt = db => withStoredDoc(db.docId, (doc, Y) => {
+  const blocks = doc.getMap("blocks"), block = blocks.get(db.databaseBlockId);
+  block.delete("prop:title");
+  for (const view of block.get("prop:views")) {
+    view.set("header", new Y.Map(Object.entries({ titleColumn: null, iconColumn: null })));
+    view.get("columns").push([new Y.Map(Object.entries(PILOT_STAND_IN))]);
+  }
+  for (const rowId of block.get("sys:children")) {
+    const text = blocks.get(rowId).get("prop:text");
+    const reference = text.toDelta().find(d => d.attributes?.reference?.type === "LinkedPage")?.attributes.reference;
+    if (!reference) throw new Error(`row ${rowId} has no LinkedPage text`);
+    text.delete(0, text.length);
+    text.insert(0, ZERO_WIDTH, { reference });
+  }
+});
+// The stored doc's Yjs state vector moves on any write, even one that reads back the same.
+const storedClock = docId => withStoredDoc(docId, (doc, Y) => Buffer.from(Y.encodeStateVector(doc)).toString("base64"));
 const promoteName = id => ({ data_source_id: id, update_properties: { Name: { type: "title" } } });
+// The live pilot repair in one call: the database title, Name as the title, and every option recolored by id.
+const PILOT_TITLE = "Product Bible: VibeGate features";
+const pilotRepair = (id, columns) => ({
+  data_source_id: id,
+  title: PILOT_TITLE,
+  update_properties: {
+    Name: { type: "title" },
+    ...Object.fromEntries(optionProps.map(p => [p.name, {
+      options: columns.find(c => c.name === p.name).options.map(o => ({ id: o.id, name: o.value, color: p.options.find(x => x.name === o.value).color })),
+    }])),
+  },
+});
 async function snapshot(r, id) {
-  const { columns, views } = await nativeColumns(r, id);
-  return { columns, views, rows: await nativeRows(r, id) };
+  const { title, columns, views } = await nativeColumns(r, id);
+  return { title, columns, views, rows: await nativeRows(r, id) };
+}
+// Everything a reader sees, through both tool sets, with no edit timestamps.
+async function fullRead(r, id) {
+  const rows = await rowsOf(r, id);
+  const docTitles = [];
+  for (const row of rows) docTitles.push((await r.tool("affine_fetch", { id: row.id }, SHAPES.fetch_page, `fetch ${row.id}`)).title);
+  return {
+    native: await snapshot(r, id),
+    data_source: await r.tool("affine_fetch", { id }, SHAPES.fetch_data_source, `fetch ${id}`),
+    views: await viewsOf(r, id),
+    rows: rows.map(row => ({ id: row.id, properties: row.properties })),
+    docTitles,
+  };
 }
 const optionIds = columns => Object.fromEntries(columns.filter(c => c.options?.length).map(c => [c.name, c.options.map(o => o.id)]));
 
@@ -369,23 +437,32 @@ await run.check("N18-hide-all-but-title", "spec edge: hiding every column but th
 
 // ---------- AC4: repair in place of a database built with the old tools ----------
 
-await run.check("L00-legacy-pilot-shape", "AC4: the old tools build a copy shaped like the pilot (Name rich-text, no title, Table View, rotated colors, row linked to a zero-width-titled doc)", async r => {
+await run.check("L00-legacy-pilot-shape", "AC4: the old tools plus the web app's first open build the live pilot's exact shape (Name rich-text, no title column, null database title and header, Table View with the 16 columns and the title stand-in, rotated colors, U+200B row text and doc title)", async r => {
   r.need(workspaceId, "workspace");
   const shape = fixture.pilot_legacy_shape;
   f.legacy = await legacyDatabase(r, "VibeGate features (legacy copy)", props);
   f.legacyRow = await legacyRow(r, f.legacy, sourceRow, ZERO_WIDTH);
+  await asTheWebAppLeftIt(f.legacy);
   f.legacyBefore = await snapshot(r, f.legacy.id);
   const native = await nativeColumns(r, f.legacy.id);
+  const row = f.legacyBefore.rows[0];
   const doc = await r.tool("affine_fetch", { id: f.legacyRow.docId }, SHAPES.fetch_page, "fetch legacy row doc");
-  r.output("before", { titleColumnId: native.titleColumnId, views: native.views, row: f.legacyBefore.rows[0], doc_title: doc.title });
+  r.output("before", { title: native.title, titleColumnId: native.titleColumnId, views: native.views, row, doc_title: doc.title });
+  r.assert(native.title === null, `legacy copy has a database title ${JSON.stringify(native.title)}`);
   r.assert(native.titleColumnId === null, `legacy copy has a title column ${native.titleColumnId}`);
   r.assert(native.columns.find(c => c.name === "Name")?.type === "rich-text", "legacy Name is not rich-text");
   r.assert(same(native.views.map(v => v.name), [shape.view_name]), `legacy views are ${JSON.stringify(native.views.map(v => v.name))}`);
-  r.assert(native.views.every(v => v.header?.titleColumn == null), "a legacy view header names a title column");
+  for (const v of native.views) {
+    r.assert(same(v.header, { titleColumn: null, iconColumn: null }), `view "${v.name}" header is ${JSON.stringify(v.header)}`);
+    r.assert(same(v.columns.slice(0, -1).map(x => x.id), native.columns.map(c => c.id)), `view "${v.name}" does not list the ${native.columns.length} columns in order first`);
+    const last = v.columns.at(-1);
+    r.assert(v.columns.length === props.length + 1 && last?.id === PILOT_STAND_IN.id && last?.width === PILOT_STAND_IN.width, `view "${v.name}" does not end with the title stand-in ${JSON.stringify(PILOT_STAND_IN)}: ${JSON.stringify(last)}`);
+  }
   for (const c of native.columns.filter(c => c.options?.length))
     c.options.forEach((o, i) => r.assert(o.color === `var(--affine-tag-${shape.rotation[i % shape.rotation.length]})`, `${c.name}.${o.value} color ${o.color} does not follow the pilot rotation`));
-  r.assert(f.legacyBefore.rows[0]?.linkedDocId === f.legacyRow.docId, `legacy row links to ${f.legacyBefore.rows[0]?.linkedDocId}`);
-  r.assert(isZeroWidth(doc.title), `legacy row doc title is ${JSON.stringify(doc.title)}, not zero-width`);
+  r.assert(row?.linkedDocId === f.legacyRow.docId, `legacy row links to ${row?.linkedDocId}`);
+  r.assert(row?.titleDeltas?.length === 1 && row.titleDeltas[0].insert === ZERO_WIDTH && same(linkedPageIds(row.titleDeltas), [f.legacyRow.docId]), `legacy row text is not one U+200B LinkedPage: ${JSON.stringify(row?.titleDeltas)}`);
+  r.assert(doc.title === ZERO_WIDTH, `legacy row doc title is ${JSON.stringify(doc.title)}, not U+200B`);
 });
 
 await run.check("N19-legacy-title-on-linked-row", "AC6/spec 5: update_database_row cells.title on a row linked to a doc succeeds and keeps the LinkedPage (pilot shape)", async r => {
@@ -412,11 +489,34 @@ await run.check("N20-legacy-title-on-native-row", "AC6/spec 5: update_database_r
   r.assert(same(linkedPageIds(after?.titleDeltas), [row.id]), `row text lost its LinkedPage to ${row.id}: ${JSON.stringify(after?.titleDeltas)}`);
 });
 
+await run.check("L10-repair-pilot-one-call", "AC4: one update_data_source call (title, Name as title, option colors by id) repairs the pilot shape: database title, the 16 real view entries unchanged, every header on Name, only color_fallback, row and doc IDs kept, doc titles from Name", async r => {
+  const db = r.need(f.legacy, "legacy copy"), before = r.need(f.legacyBefore, "legacy snapshot");
+  f.pilotRepair = pilotRepair(db.id, before.columns);
+  r.input("repair", f.pilotRepair);
+  const res = await r.call("affine_update_data_source", f.pilotRepair);
+  r.output("result", res.payload);
+  f.repair = r.ok(res, "one-call pilot repair");
+  const after = await snapshot(r, db.id);
+  const nameId = before.columns.find(c => c.name === "Name").id;
+  const codes = (f.repair.warnings ?? []).map(w => w.code);
+  const docTitles = [];
+  for (const row of after.rows) docTitles.push((await r.tool("affine_fetch", { id: row.linkedDocId }, SHAPES.fetch_page, "fetch row doc")).title);
+  r.output("after", { title: after.title, views: after.views, warning_codes: codes, doc_titles: docTitles });
+  r.assert(after.title === PILOT_TITLE, `database title reads ${JSON.stringify(after.title)}, expected ${JSON.stringify(PILOT_TITLE)}`);
+  for (const v of after.views) {
+    const was = before.views.find(x => x.id === v.id);
+    r.assert(same(v.columns, was?.columns.filter(x => x.id !== PILOT_STAND_IN.id)), `view "${v.name}" entries are not the ${props.length} real ones with unchanged order, width and visibility: ${JSON.stringify(v.columns).slice(0, 600)}`);
+    r.assert(v.header?.titleColumn === nameId, `view "${v.name}" header.titleColumn is ${v.header?.titleColumn}, expected Name ${nameId}`);
+  }
+  r.assert(same(codes, ["color_fallback"]), `warnings are ${JSON.stringify(codes)}, expected only color_fallback`);
+  r.assert(same(after.rows.map(x => x.rowBlockId), before.rows.map(x => x.rowBlockId)), "row block ids changed");
+  r.assert(same(after.rows.map(x => x.linkedDocId), before.rows.map(x => x.linkedDocId)), `linked doc ids changed: ${JSON.stringify(after.rows.map(x => x.linkedDocId))}`);
+  before.rows.forEach((was, i) => r.assert(docTitles[i] === was.cells?.Name?.value, `row ${was.rowBlockId} doc title is ${JSON.stringify(docTitles[i])}, expected its old Name ${JSON.stringify(was.cells?.Name?.value)}`));
+});
+
 await run.check("L01-repair-promotes-title", "AC4/spec 4: update_properties Name type title makes Name the native title column and every view header", async r => {
   const db = r.need(f.legacy, "legacy copy");
-  const res = await r.call("affine_update_data_source", promoteName(db.id));
-  r.output("result", res.payload);
-  f.repair = r.ok(res, "promote Name to title");
+  r.need(f.repair, "repair result");
   const schema = await schemaOf(r, db.id);
   const native = await nativeColumns(r, db.id);
   const nameId = f.legacyBefore.columns.find(c => c.name === "Name").id;
@@ -497,15 +597,17 @@ await run.check("L06-repair-view-rename", "AC3/AC4: the legacy Table View rename
   r.assert(same(views.map(v => v.name), [fixture.view.name]), `views are ${JSON.stringify(views.map(v => v.name))}`);
 });
 
-await run.check("L07-repair-idempotent", "spec 4: running the repair again changes nothing and returns no warnings", async r => {
+await run.check("L07-repair-idempotent", "spec 4: running the one-call repair again, title included, changes nothing in the full read-back, writes nothing to the stored doc and warns only color_fallback", async r => {
   const db = r.need(f.legacy, "legacy copy");
-  r.need(f.repair, "repair result");
-  const before = await snapshot(r, db.id);
-  const out = await r.tool("affine_update_data_source", promoteName(db.id), SHAPES.update_data_source, "repeat the repair");
-  const after = await snapshot(r, db.id);
+  const repair = r.need(f.pilotRepair, "one-call repair");
+  const before = await fullRead(r, db.id), clockBefore = await storedClock(db.docId);
+  const out = await r.tool("affine_update_data_source", repair, SHAPES.update_data_source, "repeat the repair");
+  const after = await fullRead(r, db.id), clockAfter = await storedClock(db.docId);
   r.output("warnings", out.warnings);
-  r.assert(!(out.warnings ?? []).length, `second run warned: ${JSON.stringify(out.warnings)}`);
-  r.assert(same(before, after), "second run changed the database");
+  r.output("stored_clock", { before: clockBefore, after: clockAfter });
+  r.assert(same((out.warnings ?? []).map(w => w.code), ["color_fallback"]), `second run warned: ${JSON.stringify(out.warnings)}`);
+  r.assert(same(before, after), "second run changed the full read-back");
+  r.assert(clockBefore === clockAfter, "second run wrote to the stored doc");
 });
 
 await run.check("L08-repair-edge-rows", "spec 4 edges: an unlinked row gets a new page, an empty Name becomes Untitled with a warning, a differing doc title is kept with a warning", async r => {
