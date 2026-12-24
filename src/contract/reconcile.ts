@@ -46,6 +46,7 @@ import { columnAnchorKey, columnGroupKey, columnIndexKey, pendingFile } from "./
 import { layoutColumns, noteBackground, shownBackgrounds } from "./columns.js";
 import { classifyRemovals, committedStateWarnings } from "./stateGuard.js";
 import { IncomingLinksNeeded, linkedBlockIds } from "./backlinks.js";
+import { legacyMedia } from "./attachments.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
   p.kind === "cell"
@@ -971,12 +972,22 @@ export function replaceMarkdown(
  * The page body becomes the blocks another writer, the legacy Markdown importer, built in `built`. Unchanged
  * blocks keep their IDs and native state. The legacy tool is destructive, so every loss is a warning.
  */
-export function replaceWithBlocks(session: MarkdownSession, docId: string, doc: Y.Doc, built: Y.Doc) {
+export function replaceWithBlocks(
+  session: MarkdownSession,
+  docId: string,
+  doc: Y.Doc,
+  built: Y.Doc,
+  /** The Markdown each built paragraph came from, by block ID. */
+  sources = new Map<string, string>(),
+) {
   return reconcileMarkdown(
     session,
     docId,
     doc,
-    () => ({ markdown: markdownOf(session, built, docId).markdown, warnings: [], protectedNodes: [], replacing: true, built }),
+    (rendered) => {
+      legacyMedia(session, doc, rendered, built, sources);
+      return { markdown: markdownOf(session, built, docId).markdown, warnings: [], protectedNodes: [], replacing: true, built };
+    },
     true,
   );
 }

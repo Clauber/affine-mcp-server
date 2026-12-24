@@ -232,7 +232,7 @@ const wrappers = [
     const parsed = parseMarkdownToOperations(markdown);
     assert.equal(parsed.lossy, false, markdown);
     assert.deepEqual(parsed.operations, [
-      { type: "paragraph", text: "Alpha\nBeta", deltas: ["Alpha", "\n", "Beta"].map((insert) => ({ insert, attributes: { link: "https://example.com/a" } })) },
+      { type: "paragraph", text: "Alpha\nBeta", deltas: ["Alpha", "\n", "Beta"].map((insert) => ({ insert, attributes: { link: "https://example.com/a" } })), source: markdown },
     ]);
   }
   // Link titles, alignment and empty labels have no native form, so they report.
