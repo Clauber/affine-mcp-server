@@ -2,7 +2,7 @@ import { pageIsTrashed } from "../../affine/metadata.js";
 import { z } from "zod";
 import * as Y from "yjs";
 import { ContractTools, str, any, object, parent, paging, type ContractContext } from "./context.js";
-import { attach, children, newBlock, ensureNote, textValue } from "../../affine/contractSession.js";
+import { attach, children, newBlock, pageEndNote, textValue } from "../../affine/contractSession.js";
 import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from "../../contract/schema.js";
 import { columnType, optionsFor, plain, type Column } from "../../contract/properties.js";
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
@@ -38,7 +38,7 @@ export function registerDatabaseTools(context: ContractContext) {
       const docId = s.pageRef(a.parent.page_id).docId,
         { blocks } = await s.load(docId),
         block = newBlock("affine:database", { title: textValue(a.title), columns: columns, cells: {}, views: [] });
-      const blockId = attach(blocks, ensureNote(blocks), block),
+      const blockId = attach(blocks, pageEndNote(blocks), block),
         view = buildView(block, { name: "Default view", type: "table", ...(a.initial_view ?? {}) });
       (block.get("prop:views") as Y.Array<any>).push([view]);
       await s.save(docId);
@@ -260,12 +260,15 @@ export function registerDatabaseTools(context: ContractContext) {
         name: ["name"],
         filter: ["filter", "contractFilter"],
         sorts: ["sort", "contractSorts"],
-        group_by: ["groupBy", "contractGroupBy"],
+        // Hidden-group entries are keyed by the old property's options, so a new grouping starts empty.
+        group_by: ["groupBy", "groupProperties"],
       };
       for (const [key, nativeKeys] of Object.entries(fields))
         if (Object.hasOwn(a, key))
           for (const nativeKey of nativeKeys)
             view.set(nativeKey, next.get(nativeKey)?.clone?.() ?? next.get(nativeKey));
+      // Repairs a board an older version wrote without groupProperties, which AFFiNE cannot render.
+      if (!view.has("groupProperties")) view.set("groupProperties", next.get("groupProperties").clone());
       if (a.properties !== undefined) {
         const rawColumns = view.get("columns") as Y.Array<any>,
           current = rawColumns.toArray().map(plain),

@@ -1,0 +1,126 @@
+import * as Y from "yjs";
+import type { GraphQLClient } from "../graphqlClient.js";
+import type { Warning } from "./errors.js";
+
+// AFFiNE 0.27.4 plays an attachment inline when embed is true, its type starts with video/ and its
+// size is the real byte count, at most FileSizeLimitService.maxFileSize (2 GiB).
+const maxEmbedBytes = 0x80000000;
+export const isPlayableVideo = (type: unknown, size: unknown) =>
+  typeof type === "string" && type.startsWith("video/") && typeof size === "number" && size > 0 && size <= maxEmbedBytes;
+
+/** Marks an attachment the contract created; save fills its type and size from the blob. */
+export const pendingFile = "contractFilePending";
+
+export type BlobInfo = { type: string; size: number };
+export type BlobLookup = (sourceId: string) => Promise<BlobInfo | null>;
+
+export function blobLookup(gql: GraphQLClient, workspaceId: string): BlobLookup {
+  const cache = new Map<string, Promise<BlobInfo | null>>();
+  const head = async (key: string): Promise<BlobInfo | null> => {
+    const auth = await gql.getConnectionAuth();
+    const url = `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/${encodeURIComponent(key)}`;
+    try {
+      const res = await fetch(url, { method: "HEAD", headers: auth.headers, redirect: "error", signal: AbortSignal.timeout(10000) });
+      if (!res.ok) return null;
+      const size = Number(res.headers.get("content-length"));
+      return {
+        type: res.headers.get("content-type")?.split(";")[0].trim() || "application/octet-stream",
+        size: Number.isFinite(size) ? size : 0,
+      };
+    } catch {
+      return null;
+    }
+  };
+  return (key) => {
+    if (/^https?:/.test(key)) return Promise.resolve(null);
+    if (!cache.has(key)) cache.set(key, head(key));
+    return cache.get(key)!;
+  };
+}
+
+/** Gives each attachment the contract created its blob's type and size, and plays videos inline. */
+export async function completePendingFiles(blocks: Y.Map<any>, lookup: BlobLookup) {
+  for (const block of [...blocks.values()]) {
+    if (!block.get("prop:" + pendingFile)) continue;
+    block.delete("prop:" + pendingFile);
+    const info = await lookup(String(block.get("prop:sourceId") ?? ""));
+    if (!info) continue;
+    block.set("prop:type", info.type);
+    block.set("prop:size", info.size);
+    // A recreated block keeps the embed choice it inherited from the block it replaced.
+    if (!block.has("prop:embed") && isPlayableVideo(info.type, info.size)) block.set("prop:embed", true);
+  }
+}
+
+type Repaired = { block_id: string; type: string; size: number; embed: boolean; caption: string };
+
+/**
+ * Repairs video attachments in place: real type and size from the blob, embed on, and with
+ * moveCaptions the plain paragraph right after the video becomes its caption. IDs and sources stay.
+ */
+export async function repairVideos(
+  blocks: Y.Map<any>,
+  lookup: BlobLookup,
+  blockIds: string[] | undefined,
+  moveCaptions: boolean,
+) {
+  const warnings: Warning[] = [],
+    repaired: Repaired[] = [];
+  const targets = blockIds ?? [...blocks.keys()].filter((id) => blocks.get(id)?.get("sys:flavour") === "affine:attachment");
+  const parentOf = (id: string) =>
+    [...blocks.values()].find((b) => (b.get("sys:children") as Y.Array<string> | undefined)?.toArray().includes(id));
+  for (const id of targets) {
+    const block = blocks.get(id);
+    if (block?.get("sys:flavour") !== "affine:attachment") {
+      warnings.push({ code: "not_an_attachment", message: `Block "${id}" is not a file attachment; left unchanged.` });
+      continue;
+    }
+    const info = await lookup(String(block.get("prop:sourceId") ?? ""));
+    if (!info) {
+      warnings.push({ code: "file_not_found", message: `The file of block "${id}" could not be read; left unchanged.` });
+      continue;
+    }
+    if (!isPlayableVideo(info.type, info.size)) {
+      // Without explicit IDs, other attachments on the page are not videos to repair.
+      if (blockIds) warnings.push({ code: "not_a_video", message: `Block "${id}" holds ${info.type} (${info.size} bytes), not a playable video; left unchanged.` });
+      continue;
+    }
+    block.set("prop:type", info.type);
+    block.set("prop:size", info.size);
+    block.set("prop:embed", true);
+    const parent = parentOf(id),
+      siblings = (parent?.get("sys:children") as Y.Array<string> | undefined)?.toArray() ?? [],
+      next = blocks.get(siblings[siblings.indexOf(id) + 1]),
+      text = next?.get("prop:text");
+    if (
+      moveCaptions &&
+      !block.get("prop:caption") &&
+      next?.get("sys:flavour") === "affine:paragraph" &&
+      next.get("prop:type") === "text" &&
+      text instanceof Y.Text &&
+      text.length > 0 &&
+      !(next.get("sys:children") as Y.Array<string>)?.length
+    ) {
+      if (text.toDelta().some((delta: any) => typeof delta.insert !== "string" || delta.attributes))
+        warnings.push({ code: "caption_formatting_dropped", message: `Caption of block "${id}" keeps the text of block "${next.get("sys:id")}" without its formatting.` });
+      block.set("prop:caption", text.toString());
+      (parent!.get("sys:children") as Y.Array<string>).delete(siblings.indexOf(id) + 1, 1);
+      blocks.delete(next.get("sys:id"));
+    }
+    repaired.push({ block_id: id, type: info.type, size: info.size, embed: true, caption: block.get("prop:caption") ?? "" });
+  }
+  return { repaired, warnings };
+}
+
+/** AFFiNE's own Export to Markdown drops attachments and their captions; fetch keeps both. */
+export function exportWarnings(blocks: Y.Map<any>): Warning[] {
+  const ids = [...blocks.keys()].filter((id) => blocks.get(id)?.get("sys:flavour") === "affine:attachment");
+  return ids.length
+    ? [
+        {
+          code: "ui_export_drops_attachments",
+          message: `This page holds ${ids.length} file attachment(s) (${ids.join(", ")}). affine_fetch keeps each file and its caption, but AFFiNE's UI Export to Markdown drops them.`,
+        },
+      ]
+    : [];
+}

@@ -13,6 +13,11 @@ import { parseContractRef, formatContractRef } from "../../dist/contract/ids.js"
 import { markdownOf, unsupportedMarkdownWarnings } from "../../dist/contract/markdown.js";
 import { insertAfterSelection, replaceMarkdown } from "../../dist/contract/reconcile.js";
 import { page, session as pageSession, docId as pageDocId } from "./fixture.mjs";
+import { completePendingFiles, exportWarnings, pendingFile, repairVideos } from "../../dist/contract/attachments.js";
+import { nativeBlockState } from "../../dist/contract/nativeState.js";
+import { layoutColumns } from "../../dist/contract/columns.js";
+import { editContent } from "../../dist/contract/reconcile.js";
+import { children } from "../../dist/affine/contractSession.js";
 
 const ws = "59ac60e0-8e14-4eac-90e5-52d146f2afe5";
 const tag = (name) => `var(--affine-tag-${name})`;
@@ -131,7 +136,15 @@ function workspace() {
       return { id, loaded: docs.get(id) };
     },
     async save(id) {
+      if (s.failSave?.(id)) throw new Error(`socket closed while saving ${id}`);
       saves.push(id);
+    },
+    // Drops unsaved changes to a doc, as a reload from the server would.
+    reload(id, state) {
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, state);
+      docs.set(id, { doc, blocks: doc.getMap("blocks") });
+      return docs.get(id);
     },
     close() {},
   };
@@ -236,6 +249,37 @@ const refused = (r) => {
   ok(await call("affine_update_view", { view_id: view.view_id, properties: [ids.Area, ids.Notes, ids.Media].map((id) => ({ property_id: id, visible: false })) }));
   assert.deepEqual(reordered().columns.filter((c) => !c.hide).map((c) => c.id), [ids.Name]);
   console.log("PASS notion-fidelity: create_database colors, order, Default view and header; create_view and update_view order and visibility");
+
+  // Board views: AFFiNE 0.27.4 needs groupProperties, and group_by carries hide_empty and sort.
+  const board = ok(
+    await call("affine_create_view", {
+      database_id: created.database_id,
+      data_source_id: created.data_source_id,
+      name: "Board",
+      type: "board",
+      group_by: { property: "Area", hide_empty: false, sort: "descending" },
+    }),
+  );
+  const boardView = () => views().find((v) => v.id === s.ref(board.view_id).viewId);
+  assert.deepEqual(boardView().groupProperties, []);
+  assert.deepEqual(boardView().groupBy, { type: "groupBy", columnId: ids.Area, name: "select", sort: { desc: true }, hideEmpty: false });
+  const fetched = ok(await call("affine_fetch_view", { view_id: board.view_id }));
+  assert.deepEqual(fetched.group_by, { property: ids.Area, hide_empty: false, sort: "descending" });
+  const plainBoard = ok(await call("affine_create_view", { database_id: created.database_id, data_source_id: created.data_source_id, name: "Plain board", type: "board", group_by: "Area" }));
+  const plainView = views().find((v) => v.id === s.ref(plainBoard.view_id).viewId);
+  assert.equal(plainView.groupBy.hideEmpty, true);
+  assert.deepEqual(plainView.groupBy.sort, { desc: false });
+  assert.deepEqual(views().find((v) => v.name === "Default view").groupProperties, []);
+  for (const group_by of [{ property: "Area", hide_empty: "no" }, { property: "Area", sort: "up" }, { property: "Nope" }, ["Area"]])
+    refused(await call("affine_create_view", { database_id: created.database_id, data_source_id: created.data_source_id, name: "Bad", type: "board", group_by }));
+  // A board an older version wrote without groupProperties is repaired by any update_view.
+  const rawBoard = block.get("prop:views").toArray().find((v) => v.get("id") === s.ref(plainBoard.view_id).viewId);
+  rawBoard.delete("groupProperties");
+  ok(await call("affine_update_view", { view_id: plainBoard.view_id, name: "Plain board" }));
+  assert.deepEqual(rawBoard.get("groupProperties").toJSON(), []);
+  ok(await call("affine_update_view", { view_id: plainBoard.view_id, group_by: { property: ids.Area, hide_empty: false } }));
+  assert.equal(rawBoard.get("groupBy").get("hideEmpty"), false);
+  console.log("PASS notion-fidelity: board views write groupProperties, hideEmpty and sort; old boards repaired by update_view");
 }
 
 // Spec 4: a database the old tools built (rich-text Name, no title, Table View, rotated colors).
@@ -338,6 +382,41 @@ const snapshot = (db) => JSON.stringify(db.toJSON());
   console.log("PASS notion-fidelity: legacy repair promotes Name in place, keeps IDs, links rows to titled pages, warns, is idempotent; colors repair without a title");
 }
 
+// AEK-415 round 2: title promotion saves row pages before the host, so a retry after a failed host
+// save reuses the pages the first run made instead of making duplicates.
+{
+  const s = workspace(),
+    call = tools(s),
+    legacy = await legacyDatabase(s);
+  const unlinked = await legacy.row("Draft feature", "opt-door"),
+    empty = await legacy.row("", "opt-idea"),
+    pilot = await legacy.row("Sales analytics", "opt-idea", "\u200b");
+  const hostState = Y.encodeStateAsUpdate((await s.load(legacy.docId)).doc),
+    before = s.pages().length;
+  s.failSave = (id) => id === legacy.docId;
+  await assert.rejects(
+    call("affine_update_data_source", { data_source_id: legacy.id, update_properties: { Name: { type: "title" } } }),
+    /socket closed/,
+  );
+  const made = s.pages().length - before;
+  assert.equal(made, 2, "the first run made pages for the two unlinked rows");
+  s.failSave = undefined;
+  const host = s.reload(legacy.docId, hostState);
+  const repaired = ok(await call("affine_update_data_source", { data_source_id: legacy.id, update_properties: { Name: { type: "title" } } }));
+  assert.equal(s.pages().length - before, made, "the retry made no new pages");
+  const docOf = (rowId) => host.blocks.get(rowId).get("prop:contractDocId");
+  const rowPages = (rowId) => s.pages().filter((p) => p.get("contractRowId") === rowId && !p.get("trash"));
+  for (const row of [unlinked, empty, pilot]) {
+    assert.equal(rowPages(row.rowId).length, 1, row.rowId);
+    assert.equal(docOf(row.rowId), rowPages(row.rowId)[0].get("id"));
+  }
+  assert.equal(docOf(pilot.rowId), pilot.linked);
+  assert.equal(s.entry(docOf(unlinked.rowId)).get("title"), "Draft feature");
+  assert.equal(s.entry(docOf(empty.rowId)).get("title"), "Untitled");
+  assert.deepEqual(repaired.warnings.map((w) => w.code), ["row_title_defaulted"]);
+  console.log("PASS notion-fidelity: title promotion retried after a failed host save reuses its row pages");
+}
+
 // Spec 6: nested lists keep three levels and HTML blocks become html code blocks with one warning.
 {
   const render = (markdown) => markdownOf(pageSession, page(markdown).doc, pageDocId).markdown;
@@ -373,4 +452,128 @@ const snapshot = (db) => JSON.stringify(db.toJSON());
   assert.deepEqual(inserted.map((w) => w.code), ["unsupported_markdown"]);
   assert.equal(markdownOf(pageSession, target.doc, pageDocId).markdown, `${kept}\n\n\`\`\`html\n${html}\n\`\`\``);
   console.log("PASS notion-fidelity: three-level lists round-trip; HTML blocks kept as html code with one unsupported_markdown warning");
+}
+
+// AEK-415 round 2: a quote, code block or paragraph inside a list item is a native child of the item.
+{
+  const render = (markdown) => markdownOf(pageSession, page(markdown).doc, pageDocId).markdown;
+  const quotes = [1, 2, 3].map((n) => `${n}. Pain point ${n}\n\n   > "Review ${n}." Source: [review ${n}](https://example.com/r${n})`).join("\n");
+  assert.equal(render(quotes), quotes);
+  assert.equal(render(quotes.replace(/\n\n {3}>/g, "\n\t>")), quotes);
+  const { blocks } = page(quotes);
+  const lists = [...blocks.values()].filter((b) => b.get("sys:flavour") === "affine:list");
+  assert.equal(lists.length, 3);
+  for (const [index, list] of lists.entries()) {
+    const [child, ...rest] = list.get("sys:children").toArray().map((id) => blocks.get(id));
+    assert.equal(rest.length, 0);
+    assert.equal(child.get("prop:type"), "quote");
+    assert.ok(child.get("prop:text").toDelta().some((d) => d.attributes?.link === `https://example.com/r${index + 1}`));
+  }
+  const mixed = "- Run\n\n  ```sh\n  npm test\n  ```\n\n  Then read the output.\n- Next";
+  assert.equal(render(mixed), mixed);
+  // An edit inside the nested quote changes only that quote.
+  const target = page(quotes);
+  replaceMarkdown(pageSession, pageDocId, target.doc, quotes.replace('"Review 2."', '"Review two."'));
+  assert.equal(markdownOf(pageSession, target.doc, pageDocId).markdown, quotes.replace('"Review 2."', '"Review two."'));
+  console.log("PASS notion-fidelity: quotes, code and paragraphs inside list items are native children and round-trip");
+}
+
+// AEK-415 round 2: video attachments play inline, keep their caption and can be repaired in place.
+{
+  const render = (doc) => markdownOf(pageSession, doc, pageDocId).markdown;
+  const blobs = { vid: { type: "video/mp4", size: 68755 }, doc: { type: "application/pdf", size: 900 }, huge: { type: "video/mp4", size: 0x80000001 } };
+  const lookup = async (key) => blobs[key] ?? null;
+  const caption = 'Demo "A" <b> & more';
+  const markdown = `Intro\n\n<file src="file://vid" caption="${caption.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}">clip.mp4</file>\n\n<file src="file://doc">spec.pdf</file>\n\n<file src="file://huge">huge.mp4</file>`;
+  const { doc, blocks } = page(markdown);
+  const files = () => [...blocks.values()].filter((b) => b.get("sys:flavour") === "affine:attachment");
+  assert.ok(files().every((b) => b.get("prop:" + pendingFile) === true));
+  await completePendingFiles(blocks, lookup);
+  const [video, pdf, huge] = files();
+  assert.deepEqual([video.get("prop:type"), video.get("prop:size"), video.get("prop:embed"), video.get("prop:caption")], ["video/mp4", 68755, true, caption]);
+  assert.deepEqual([pdf.get("prop:type"), pdf.get("prop:size"), pdf.has("prop:embed")], ["application/pdf", 900, false]);
+  assert.equal(huge.has("prop:embed"), false);
+  assert.ok(files().every((b) => !b.has("prop:" + pendingFile)));
+  assert.equal(render(doc), markdown);
+  assert.deepEqual(nativeBlockState(video), []);
+  assert.deepEqual(exportWarnings(blocks).map((w) => w.code), ["ui_export_drops_attachments"]);
+  // An edit elsewhere keeps the video block, its embed flag and its caption.
+  replaceMarkdown(pageSession, pageDocId, doc, markdown.replace("Intro", "Intro edited"));
+  assert.equal(files()[0], video);
+  assert.equal(video.get("prop:embed"), true);
+  assert.equal(render(doc), markdown.replace("Intro", "Intro edited"));
+
+  // Repair: a migrated card with octet-stream type, size 0 and its caption in the next paragraph.
+  const migrated = page(`<file src="file://vid">clip.mp4</file>\n\nCaption as a paragraph\n\n<file src="file://doc">spec.pdf</file>\n\nNot a caption`);
+  for (const b of migrated.blocks.values()) b.delete("prop:" + pendingFile);
+  const [card] = [...migrated.blocks.values()].filter((b) => b.get("sys:flavour") === "affine:attachment");
+  const cardId = card.get("sys:id"),
+    source = card.get("prop:sourceId");
+  const fixed = await repairVideos(migrated.blocks, lookup, undefined, true);
+  assert.deepEqual(fixed.repaired, [{ block_id: cardId, type: "video/mp4", size: 68755, embed: true, caption: "Caption as a paragraph" }]);
+  assert.deepEqual(fixed.warnings, []);
+  assert.equal(migrated.blocks.get(cardId), card);
+  assert.equal(card.get("prop:sourceId"), source);
+  assert.equal(render(migrated.doc), `<file src="file://vid" caption="Caption as a paragraph">clip.mp4</file>\n\n<file src="file://doc">spec.pdf</file>\n\nNot a caption`);
+  const again = await repairVideos(migrated.blocks, lookup, undefined, true);
+  assert.equal(again.repaired[0].caption, "Caption as a paragraph");
+  assert.equal(render(migrated.doc), `<file src="file://vid" caption="Caption as a paragraph">clip.mp4</file>\n\n<file src="file://doc">spec.pdf</file>\n\nNot a caption`);
+  const pdfId = [...migrated.blocks.values()].find((b) => b.get("prop:sourceId") === "doc").get("sys:id");
+  assert.deepEqual((await repairVideos(migrated.blocks, lookup, [pdfId], true)).warnings.map((w) => w.code), ["not_a_video"]);
+  const noMove = page(`<file src="file://vid">clip.mp4</file>\n\nStays a paragraph`);
+  await repairVideos(noMove.blocks, lookup, undefined, false);
+  assert.ok(render(noMove.doc).endsWith("\n\nStays a paragraph"));
+  console.log("PASS notion-fidelity: video attachments get blob type and size, play inline, keep captions; repair_media fixes migrated cards in place");
+}
+
+// AEK-415 round 2: column groups split the text note so page mode reads in source order, and the notes
+// are stacked without overlap for edgeless.
+{
+  const group = (n, tag) => `<columns>${Array.from({ length: n }, (_, i) => `<column>\n\n${tag} ${i + 1}\n\n</column>`).join("")}</columns>`;
+  const markdown = `Before\n\n${group(3, "Three")}\n\nMiddle\n\n${group(6, "Six")}\n\nAfter`;
+  const { doc, blocks } = page(markdown);
+  const read = () => markdownOf(pageSession, doc, pageDocId).markdown;
+  const root = blocks.get("root");
+  const pageNotes = () => children(root).map((id) => blocks.get(id)).filter((b) => b.get("sys:flavour") === "affine:note");
+  const shape = () =>
+    pageNotes().map((note) =>
+      note.get("prop:contractColumnGroup")
+        ? `col${note.get("prop:contractColumnIndex") + 1}`
+        : children(note).map((id) => blocks.get(id).get("prop:text")?.toString() || (blocks.get(id).get("prop:contractColumnAnchor") ? "@" : "?")).join("|"),
+    );
+  const warnings = layoutColumns(blocks);
+  assert.deepEqual(warnings.map((w) => w.code), ["columns_stacked_in_page_mode", "columns_stacked_in_page_mode"]);
+  assert.match(warnings[0].message, /Column group 1 has 3 columns \("Three 1", "Three 2", "Three 3"\).*page mode/);
+  assert.match(warnings[1].message, /Column group 2 has 6 columns/);
+  assert.deepEqual(shape(), ["Before|@", "col1", "col2", "col3", "Middle|@", "col1", "col2", "col3", "col4", "col5", "col6", "After"]);
+  assert.equal(read(), markdown);
+  const boxes = () => pageNotes().map((note) => JSON.parse(note.get("prop:xywh")));
+  const overlap = (a, b) => a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+  boxes().forEach((a, i) => boxes().slice(i + 1).forEach((b) => assert.ok(!overlap(a, b), JSON.stringify([a, b]))));
+  const six = pageNotes().filter((n) => children(n).length && blocks.get(children(n)[0]).get("prop:text")?.toString().startsWith("Six"));
+  assert.equal(new Set(six.map((n) => JSON.parse(n.get("prop:xywh"))[1])).size, 1, "a group's columns share one row");
+  assert.deepEqual(pageNotes().map((n) => n.get("prop:index")), [...pageNotes().map((n) => n.get("prop:index"))].sort());
+  // Idempotent: a second pass changes nothing and warns about nothing.
+  const state = JSON.stringify(doc.getMap("blocks").toJSON());
+  assert.deepEqual(layoutColumns(blocks), []);
+  assert.equal(JSON.stringify(doc.getMap("blocks").toJSON()), state);
+  // Edits across the split notes: text in each note, a column, and a new paragraph after a group.
+  assert.deepEqual(replaceMarkdown(pageSession, pageDocId, doc, read().replace("Middle", "Middle edited").replace("Six 4", "Six four")), []);
+  assert.equal(read(), markdown.replace("Middle", "Middle edited").replace("Six 4", "Six four"));
+  editContent(pageSession, pageDocId, doc, [{ old_str: "</columns>\n\nMiddle edited", new_str: "</columns>\n\nInserted\n\nMiddle edited" }]);
+  assert.equal(read(), markdown.replace("Middle", "Inserted\n\nMiddle edited").replace("Six 4", "Six four"));
+  assert.deepEqual(shape().slice(4, 5), ["Inserted|Middle edited|@"]);
+  // A new group typed into the middle of the last text splits that note in place.
+  const added = read().replace("\n\nAfter", `\n\nAfter\n\n${group(2, "Two")}\n\nTail`);
+  const addWarnings = replaceMarkdown(pageSession, pageDocId, doc, added);
+  assert.deepEqual(addWarnings.map((w) => w.code), ["columns_stacked_in_page_mode"]);
+  assert.match(addWarnings[0].message, /Column group 3 has 2 columns/);
+  assert.equal(read(), added);
+  assert.deepEqual(shape().slice(-4), ["After|@", "col1", "col2", "Tail"]);
+  // Removing a group merges its continuation back, so the text is one note again.
+  const removed = read().replace(/\n\n<columns>(?:(?!<\/columns>)[\s\S])*Six[\s\S]*?<\/columns>/, "");
+  replaceMarkdown(pageSession, pageDocId, doc, removed, true);
+  assert.equal(read(), removed);
+  assert.ok(shape().includes("Inserted|Middle edited|After|@"), JSON.stringify(shape()));
+  console.log("PASS notion-fidelity: column groups split the text note, stack without overlap, survive edits, add and remove groups");
 }

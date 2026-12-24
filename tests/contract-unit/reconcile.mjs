@@ -649,11 +649,12 @@ const tabColumns = page(
 );
 const columnNotes = [...tabColumns.blocks.values()].filter((b) => b.get("prop:contractColumnGroup"));
 const columnIds = columnNotes.map((b) => children(b));
-for (const [old_str, new_str] of [
-  ["Outro.", "Outro changed."],
-  ["Left text.", "Left changed."],
+// The fixture has the unsplit layout of older versions, so the first edit lays the group out once.
+for (const [old_str, new_str, codes] of [
+  ["Outro.", "Outro changed.", ["columns_stacked_in_page_mode"]],
+  ["Left text.", "Left changed.", []],
 ])
-  assert.deepEqual(editContent(session, docId, tabColumns.doc, [{ old_str, new_str }]), []);
+  assert.deepEqual(editContent(session, docId, tabColumns.doc, [{ old_str, new_str }]).map((w) => w.code), codes);
 assert.deepEqual(
   columnNotes.map((b) => children(b)),
   columnIds,

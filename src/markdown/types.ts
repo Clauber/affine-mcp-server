@@ -96,6 +96,9 @@ export type MarkdownRenderableBlock = {
   caption: string | null;
   tableData: string[][] | null;
   latex?: string | null;
+  /** Target doc of a linked-doc or synced-doc card, and that doc's title when known. */
+  pageId?: string | null;
+  pageTitle?: string | null;
   textDeltas?: TextDelta[] | null;
   tableCellDeltas?: TextDelta[][][] | null;
 };

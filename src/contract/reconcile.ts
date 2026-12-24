@@ -40,6 +40,8 @@ import {
   tableLayoutField,
   type TableProp,
 } from "./nativeState.js";
+import { pendingFile } from "./attachments.js";
+import { layoutColumns } from "./columns.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
   p.kind === "cell"
@@ -492,6 +494,7 @@ function operationPlan(
               else target.delete("prop:" + prop);
             }
             target.delete("prop:contractFileReference");
+            if (from.get("prop:" + pendingFile)) target.set("prop:" + pendingFile, true);
           }
           for (const [key, fallback] of Object.entries(markdownProps[node.flavour] ?? {})) {
             if (key === "order") continue;
@@ -812,6 +815,7 @@ function reconcileMarkdown(
   warnings.push(...[...losses].map(describe).map((message) => ({ code: "native_state_dropped", message })));
   doc.transact(() => {
     for (const operation of operations) operation();
+    warnings.push(...layoutColumns(doc.getMap("blocks")));
   });
   return warnings;
 }

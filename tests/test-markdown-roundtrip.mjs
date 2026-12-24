@@ -166,24 +166,99 @@ function testMixedNestedListParserPreservesOrderAndTaskStates() {
 
 function testUnsupportedListContentRetainsTruthfulWarnings() {
   const trailing = parseMarkdownToOperations('- Parent\n  - Child\n\n  Tail **after**\n- Next');
-  assert.equal(trailing.operations[0].text, 'Parent\nTail after');
-  assert.equal(trailing.operations[0].children[0].text, 'Child');
+  assert.equal(trailing.operations[0].text, 'Parent');
+  assert.deepEqual(trailing.operations[0].children.map(child => [child.type, child.text]), [
+    ['list', 'Child'],
+    ['paragraph', 'Tail after'],
+  ]);
+  assert.ok(hasDelta(trailing.operations[0].children[1].deltas, 'after', { bold: true }));
   assert.equal(trailing.operations[1].text, 'Next');
-  assert.ok(hasDelta(trailing.operations[0].deltas, 'after', { bold: true }));
-  assert.equal(trailing.stats.blockCount, 3);
-  assert.equal(trailing.lossy, true);
-  assert.ok(trailing.warnings.some(warning => /text after a nested list.*moved before/.test(warning)));
+  assert.equal(trailing.lossy, false);
+  assert.deepEqual(trailing.warnings, []);
 
-  const code = parseMarkdownToOperations('- Parent\n\n  ```js\n  ignored()\n  ```\n  - Child');
+  const code = parseMarkdownToOperations('- Parent\n\n  ```js\n  kept()\n  ```\n  - Child');
   assert.equal(code.operations[0].text, 'Parent');
-  assert.equal(code.operations[0].children[0].text, 'Child');
-  assert.equal(code.lossy, true);
-  assert.ok(code.warnings.some(warning => /Code blocks inside.*ignored/.test(warning)));
+  assert.deepEqual(code.operations[0].children.map(child => [child.type, child.text, child.language]), [
+    ['code', 'kept()', 'js'],
+    ['list', 'Child', undefined],
+  ]);
+  assert.equal(code.lossy, false);
+
+  const quoteHoldsList = parseMarkdownToOperations('> Reasons:\n> - first\n> - second');
+  assert.equal(quoteHoldsList.operations[0].text, 'Reasons:\nfirst\nsecond');
+  assert.equal(quoteHoldsList.lossy, true);
+  assert.ok(quoteHoldsList.warnings.some(warning => /Lists inside markdown blockquotes were flattened/.test(warning)));
 
   const table = parseMarkdownToOperations('- Parent\n\n  | Header | Value |\n  | --- | --- |\n  | A | B |');
   assert.match(table.operations[0].text, /Header\nValue\nA\nB/);
   assert.equal(table.lossy, true);
   assert.ok(table.warnings.some(warning => /Tables inside.*flattened/.test(warning)));
+}
+
+// AEK-415: Notion lists whose items hold a quote with a link lost the quote into the item text.
+function testListItemQuotesBecomeNativeChildren() {
+  const item = n => `"Review ${n}." Source: [review ${n}](https://example.com/r${n})`;
+  const shapes = {
+    blank: [1, 2, 3].map(n => `${n}. Pain point ${n}\n\n   > ${item(n)}`).join('\n\n'),
+    tight: [1, 2, 3].map(n => `${n}. Pain point ${n}\n   > ${item(n)}`).join('\n'),
+    tab: [1, 2, 3].map(n => `${n}. Pain point ${n}\n\t> ${item(n)}`).join('\n'),
+    crlf: [1, 2, 3].map(n => `${n}. Pain point ${n}\r\n\r\n   > ${item(n)}`).join('\r\n\r\n'),
+  };
+  // The Notion export shape: inline HTML titles, <br /> inside the quote and escaped pipes.
+  const notion = [1, 2, 3].map(n =>
+    `${n}. <b>Title ${n} \\| role \\| date</b>\n   > Quoted line ${n}<br />Source: [https://example.com/${n}](https://example.com/${n})`,
+  ).join('\n');
+  for (const markdown of [notion, notion.replace(/^ {3}>/gm, '\t>')]) {
+    const parsed = parseMarkdownToOperations(markdown);
+    assert.equal(parsed.lossy, false);
+    assert.deepEqual(parsed.warnings, []);
+    parsed.operations.forEach((operation, index) => {
+      const n = index + 1;
+      assert.match(operation.text, new RegExp(`Title ${n} \\| role \\| date`));
+      assert.deepEqual(operation.children.map(child => child.type), ['quote']);
+      assert.match(operation.children[0].text, new RegExp(`^Quoted line ${n}`));
+      assert.ok(hasDelta(operation.children[0].deltas, `https://example.com/${n}`, { link: `https://example.com/${n}` }));
+    });
+  }
+  for (const [name, markdown] of Object.entries(shapes)) {
+    const parsed = parseMarkdownToOperations(markdown);
+    assert.equal(parsed.lossy, false, name);
+    assert.deepEqual(parsed.warnings, [], name);
+    assert.equal(parsed.stats.blockCount, 6, name);
+    parsed.operations.forEach((operation, index) => {
+      const n = index + 1;
+      assert.equal(operation.text, `Pain point ${n}`, name);
+      assert.equal(operation.children.length, 1, name);
+      const [quote] = operation.children;
+      assert.equal(quote.type, 'quote', name);
+      assert.equal(quote.text, `"Review ${n}." Source: review ${n}`, name);
+      assert.ok(hasDelta(quote.deltas, `review ${n}`, { link: `https://example.com/r${n}` }), name);
+    });
+
+    // Export keeps each quote inside its item, so a second import gives the same tree.
+    const blocksById = new Map();
+    const rootBlockIds = parsed.operations.map((operation, index) => {
+      const id = `item-${index}`;
+      const quoteId = `quote-${index}`;
+      blocksById.set(id, markdownBlock({ id, flavour: 'affine:list', type: 'numbered', text: operation.text, textDeltas: operation.deltas, childIds: [quoteId] }));
+      blocksById.set(quoteId, markdownBlock({ id: quoteId, parentId: id, type: 'quote', text: operation.children[0].text, textDeltas: operation.children[0].deltas }));
+      return id;
+    });
+    const rendered = renderBlocksToMarkdown({ rootBlockIds, blocksById });
+    assert.equal(rendered.lossy, false, name);
+    assert.equal((rendered.markdown.match(/^ {3}> /gm) ?? []).length, 3, rendered.markdown);
+    assert.equal((rendered.markdown.match(/\]\(https:/g) ?? []).length, 3, rendered.markdown);
+    const reparsed = parseMarkdownToOperations(rendered.markdown);
+    assert.deepEqual(reparsed.operations.map(operation => [operation.text, operation.children?.[0]?.type, operation.children?.[0]?.text]),
+      parsed.operations.map(operation => [operation.text, 'quote', operation.children[0].text]), name);
+  }
+
+  const withSource = parseMarkdownToOperations('1. Pain point\n\n   > "Review."\n\n   Source: [review](https://example.com/r)');
+  assert.equal(withSource.lossy, false);
+  assert.deepEqual(withSource.operations[0].children.map(child => [child.type, child.text]), [
+    ['quote', '"Review."'],
+    ['paragraph', 'Source: review'],
+  ]);
 }
 
 function testMarkdownNestingLimitReportsPossibleLoss() {
@@ -470,6 +545,7 @@ testParserRetainsInlineDeltas();
 testNestedListParserPreservesHierarchyAndRichText();
 testMixedNestedListParserPreservesOrderAndTaskStates();
 testUnsupportedListContentRetainsTruthfulWarnings();
+testListItemQuotesBecomeNativeChildren();
 testMarkdownNestingLimitReportsPossibleLoss();
 testPlainTextExportCompatibility();
 testSupportedRichTextExport();
