@@ -1,0 +1,36 @@
+# Notion database migration
+
+An agent migrates a Notion database, the VibeGate feature database from `tests/contract/fixtures/notion-vibegate-features.json`, and the AFFiNE web app shows the same title, rows, column order, option colors and view as the source. A database built earlier with the old tools is repaired in place without changing its IDs.
+
+## Sub-features
+
+- `N01`, `N02` give one native title property, Name, and a row that opens as a linked page titled from it.
+- `N03` to `N05` keep all 16 properties in source type and order, in the schema and in the default view, with the row values intact.
+- `N06` to `N08`, `N12` to `N14` map Notion option colors to AFFiNE tag colors, store brown as gray with one `color_fallback` warning, reject unknown names, default a color-less option to white and keep option IDs on color updates.
+- `N09` to `N11`, `N15` to `N18` cover the view: its name, rename, reorder and hiding after a reload, the default name, the order in `create_view`, the title column that cannot be hidden, and unknown properties.
+- `L00` to `L09` build the pilot's old-tools shape, promote Name to the title in place, keep database, column, option, row and linked-doc IDs, repair colors and the view name, and repeat the repair without changes.
+- `N19`, `N20` check the old `update_database_row` title write on a linked row.
+- `P01` to `P03` keep three-level nested lists and turn an HTML block into an html code block with an `unsupported_markdown` warning.
+- `U00` to `U06` (browser) sign in from the signed-out base URL and check the title column, column order, hidden column, view name and every option chip's color after a reload.
+
+## How to get to it (user POV)
+
+- Call `affine_create_database` with the Notion properties and colors and `initial_view`, then `affine_create_pages` under its `data_source_id`.
+- Call `affine_create_view` and `affine_update_view` with a `properties` list for order and visibility.
+- Repair an old database with `affine_update_data_source` `update_properties: {Name: {type: "title"}}`, then fix colors by option ID and rename the view.
+- Open the page in the AFFiNE web app.
+
+## Driving it with verify.sh
+
+Preconditions:
+
+- Baseline preconditions from the README hold.
+- Chrome is installed for Playwright on the host.
+
+- **API and browser.** Run `verify.sh notion`. `notion-migration-summary.json` and `notion-migration-ui-summary.json` show no failures. Screenshots and a video are in `$RECEIPTS_DIR/ui`.
+
+## Gotchas
+
+- The browser half reads `notion-migration-ids.json` from the API half's `RECEIPTS_DIR`, so run them in that order with the same directory.
+- Receipt keys named `headers` are redacted by the harness.
+- AFFiNE 0.27.4 has no brown tag color; gray is the documented fallback.
