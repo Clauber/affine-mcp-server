@@ -124,11 +124,14 @@ function orderedMatches<T>(
 const count = (values: string[]) => values.reduce((n, v) => n.set(v, (n.get(v) ?? 0) + 1), new Map<string, number>());
 
 /**
- * Pairs new sibling blocks with old ones. With `stateful`, a block that carries native state and whose text
- * and neighbour repeat keeps a partner only where its place is certain; `ambiguous` lists those left without
- * one, whose state the caller reports.
+ * Pairs new sibling blocks with old ones. With `stateful`, a block that carries native state keeps a partner
+ * only where its place is certain; `ambiguous` lists those left without one, whose state the caller reports.
  */
-export function siblingMatches(old: MarkdownSpan[], nodes: MarkdownSpan[], stateful?: (node: MarkdownSpan) => boolean) {
+export function siblingMatches(
+  old: MarkdownSpan[],
+  nodes: MarkdownSpan[],
+  state?: { stateful: (node: MarkdownSpan) => boolean; signature: (node: MarkdownSpan) => string },
+) {
   const matches = new Map<number, MarkdownSpan>();
   const oldValues = old.map(normalized),
     newValues = nodes.map(normalized);
@@ -287,159 +290,138 @@ export function siblingMatches(old: MarkdownSpan[], nodes: MarkdownSpan[], state
     oldStart = oldAnchor + 1;
     nextStart = nextAnchor + 1;
   }
-  const ambiguous = stateful
-    ? placeAmbiguousState(old, nodes, { oldValues, newValues, oldKeys, newKeys, oldCount, newCount }, matches, stateful)
+  const ambiguous = state
+    ? certainState(old, nodes, { oldValues, newValues, oldCount, newCount }, matches, state, similarity)
     : [];
   return { matches, ambiguous };
 }
 
 /**
- * Any finite context can repeat, so a block with native state whose key (text plus neighbour) repeats keeps
- * a partner only where its place is certain. A landmark is a block whose text is unique on both sides, or the
- * list start. The certain place is the same offset after the block's nearest preceding landmark across an
- * identical run, or the one copy of its text between that landmark and the next on both sides. Sections run
- * forward from a heading, so a place is never measured from the end, where an inserted heading can sit
- * between. A block that
- * another copy took its place from moves there. One without a certain place gets no partner and is returned.
- * Unannotated copies stay matched freely, and a copy displaced here takes a free copy of the same text.
+ * Native state follows a block only to the one place nothing else could claim. A block with state keeps the
+ * partner whose text is the same and unique on both sides, or the block at its own offset when the run between
+ * the nearest blocks unique on both sides is unchanged apart from rewrites, or the rewrite of its own text.
+ * A rewrite pairs two texts only one side holds that are each other's closest. Neighbouring text can repeat
+ * at any distance, so no other context is trusted. A block with state and no certain place gets no partner;
+ * `ambiguous` lists those the new side still holds text for, or that the matcher had paired, so the caller
+ * refuses or reports their state.
  */
-function placeAmbiguousState(
+function certainState(
   old: MarkdownSpan[],
   nodes: MarkdownSpan[],
-  values: {
-    oldValues: string[];
-    newValues: string[];
-    oldKeys: string[];
-    newKeys: string[];
-    oldCount: Map<string, number>;
-    newCount: Map<string, number>;
-  },
+  values: { oldValues: string[]; newValues: string[]; oldCount: Map<string, number>; newCount: Map<string, number> },
   matches: Map<number, MarkdownSpan>,
-  stateful: (node: MarkdownSpan) => boolean,
+  { stateful, signature }: { stateful: (node: MarkdownSpan) => boolean; signature: (node: MarkdownSpan) => string },
+  similarity: (a: MarkdownSpan, b: MarkdownSpan) => number,
 ): MarkdownSpan[] {
-  const { oldValues, newValues, oldKeys, newKeys, oldCount, newCount } = values;
-  const oldKeyCount = count(oldKeys),
-    newKeyCount = count(newKeys);
-  const repeatedKey = (key: string) => (oldKeyCount.get(key) ?? 0) > 1 || (newKeyCount.get(key) ?? 0) > 1;
-  const index = new Map(old.map((node, i) => [node, i]));
-  const partner = new Map<number, number>();
-  for (const [j, node] of matches) partner.set(index.get(node)!, j);
-  const risky = old
-    .map((_, i) => i)
-    .filter((i) => {
-      const j = partner.get(i);
-      return (repeatedKey(oldKeys[i]) || (j !== undefined && repeatedKey(newKeys[j]))) && stateful(old[i]);
-    });
-  if (!risky.length) return [];
-
+  const { oldValues, newValues, oldCount, newCount } = values;
   const unique = (value: string) => oldCount.get(value) === 1 && newCount.get(value) === 1;
-  const landmarks = (list: string[]) => {
-    const result = new Int32Array(list.length);
-    let last = -1;
-    list.forEach((value, i) => {
-      result[i] = last;
-      if (unique(value)) last = i;
-    });
-    return result;
-  };
-  const oldLandmark = landmarks(oldValues),
-    newLandmark = landmarks(newValues);
   const newAt = new Map<string, number>();
   newValues.forEach((value, j) => unique(value) && newAt.set(value, j));
-  const image = (landmark: number) => (landmark < 0 ? -1 : newAt.get(oldValues[landmark])!);
-  // The identical run after each landmark, up to the next one. Every region is scanned once.
-  const runs = new Map<number, number>();
-  const runAfter = (landmark: number) => {
-    let length = runs.get(landmark);
-    if (length === undefined) {
-      const at = image(landmark);
-      length = 0;
-      for (let i = landmark + 1, j = at + 1; i < oldValues.length && j < newValues.length; i++, j++) {
-        if (oldValues[i] !== newValues[j] || unique(oldValues[i])) break;
-        length++;
-      }
-      runs.set(landmark, length);
+  const partner = new Map<MarkdownSpan, number>();
+  for (const [j, node] of matches) partner.set(node, j);
+  // A block whose text is unique on both sides and kept its one copy is certain already.
+  const risky = old
+    .map((_, i) => i)
+    .filter((i) => !(unique(oldValues[i]) && partner.get(old[i]) === newAt.get(oldValues[i])) && stateful(old[i]));
+  if (!risky.length) return [];
+  // Copies of one text that all hold the same state are interchangeable. When the new side holds no more
+  // copies, each new copy takes one of them wherever it sits, keeping the matcher's pairs, and the rest drop.
+  const settled = new Map<number, number>();
+  const copiesOf = (values: string[], value: string) => values.flatMap((v, i) => (v === value ? [i] : []));
+  for (const value of new Set(risky.map((o) => oldValues[o]).filter((v) => oldCount.get(v)! > 1))) {
+    const all = copiesOf(oldValues, value),
+      targets = copiesOf(newValues, value);
+    if (targets.length > all.length || !all.every((i) => stateful(old[i]) && signature(old[i]) === signature(old[all[0]])))
+      continue;
+    const kept = new Map<number, number>();
+    for (const j of targets) {
+      const i = old.indexOf(matches.get(j)!);
+      if (i >= 0 && oldValues[i] === value) kept.set(i, j);
     }
-    return length;
-  };
-  const place = (o: number) => {
-    const landmark = oldLandmark[o],
-      t = image(landmark) + o - landmark;
-    return runAfter(landmark) >= o - landmark - 1 && t < newValues.length ? t : -1;
-  };
-  const sections = (list: string[], marks: Int32Array) => {
-    const counts = new Map<string, number>(),
-      at = new Map<string, number>();
-    list.forEach((value, i) => {
-      const key = marks[i] + "\0" + value;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-      at.set(key, i);
+    const spare = all.filter((i) => !kept.has(i)),
+      taken = new Set(kept.values());
+    for (const j of targets) if (!taken.has(j)) kept.set(spare.shift()!, j);
+    for (const i of all) settled.set(i, kept.get(i) ?? -1);
+  }
+  const image = (i: number) => (i < 0 ? -1 : i >= old.length ? nodes.length : newAt.get(oldValues[i])!);
+  const previous = new Int32Array(old.length),
+    next = new Int32Array(old.length);
+  for (let i = 0, last = -1; i < old.length; i++) {
+    previous[i] = last;
+    if (unique(oldValues[i])) last = i;
+  }
+  for (let i = old.length - 1, last = old.length; i >= 0; i--) {
+    next[i] = last;
+    if (unique(oldValues[i])) last = i;
+  }
+  // The strictly most similar candidate of the same kind, or -1 on a tie or past the budget.
+  let budget = 1_000_000;
+  const closest = (from: MarkdownSpan, candidates: MarkdownSpan[]) => {
+    let best = -1,
+      score = -1,
+      tie = false;
+    if ((budget -= candidates.length) < 0) return -1;
+    candidates.forEach((to, c) => {
+      const value = from.flavour === to.flavour && !to.opaque ? similarity(from, to) : -1;
+      if (value > score) [best, score, tie] = [c, value, false];
+      else if (value === score) tie = true;
     });
-    return { counts, at };
+    return tie || score < 0 ? -1 : best;
   };
-  const oldSections = sections(oldValues, oldLandmark),
-    newSections = sections(newValues, newLandmark);
-  // Copies of the block's text in its section on each side, and where the last new one is.
-  const copies = (o: number) => {
-    const landmark = oldLandmark[o],
-      key = image(landmark) + "\0" + oldValues[o];
-    return {
-      before: oldSections.counts.get(landmark + "\0" + oldValues[o])!,
-      after: newSections.counts.get(key) ?? 0,
-      at: newSections.at.get(key)!,
-    };
+  // Texts that only one side holds, once each. A rewrite pairs an old one with a new one when each is the
+  // other's strictly closest such text on the whole list, so a swap of similar rewritten texts never pairs.
+  const oldOnly = old.filter((node, i) => oldCount.get(oldValues[i]) === 1 && !newCount.has(oldValues[i]) && !node.opaque),
+    rewritable = new Set(oldOnly),
+    newOnlyAt = newValues.flatMap((value, j) => (newCount.get(value) === 1 && !oldCount.has(value) && !nodes[j].opaque ? [j] : [])),
+    newOnly = newOnlyAt.map((j) => nodes[j]);
+  const nearest = new Map<MarkdownSpan, number>();
+  const best = (from: MarkdownSpan, candidates: MarkdownSpan[]) => {
+    if (!nearest.has(from)) nearest.set(from, closest(from, candidates));
+    return nearest.get(from)!;
   };
-  // The one copy of the block's text in its section on the new side: -1 for none, -2 for several or a repeat on the old side.
-  const sectionCopy = (o: number) => {
-    const { before, after, at } = copies(o);
-    return before !== 1 ? -2 : after === 0 ? -1 : after === 1 ? at : -2;
+  const rewriteOf = (i: number) => {
+    const c = rewritable.has(old[i]) ? best(old[i], newOnly) : -1;
+    return c >= 0 && oldOnly[best(newOnly[c], oldOnly)] === old[i] ? newOnlyAt[c] : -1;
   };
-  // j holds o's text or, where a copy of that text left o's section, text of the same kind the old side lacks.
-  const editOf = (o: number, j: number) => {
-    if (newValues[j] === oldValues[o]) return true;
-    const { before, after } = copies(o);
-    return after < before && !oldCount.has(newValues[j]) && nodes[j].flavour === old[o].flavour && !nodes[j].opaque && !old[o].opaque;
+  // Each run between landmarks, checked once: the new offset of each old block, or null when the run changed.
+  const runs = new Map<number, Int32Array | null>();
+  const run = (a: number): Int32Array | null => {
+    if (runs.has(a)) return runs.get(a)!;
+    const b = a >= 0 ? next[a] : unique(oldValues[0]) ? 0 : next[0],
+      start = image(a),
+      length = b - a - 1;
+    let result: Int32Array | null = image(b) - start === b - a ? new Int32Array(length) : null;
+    for (let k = 0; result && k < length; k++) {
+      const i = a + 1 + k,
+        j = start + 1 + k;
+      result[k] = j;
+      if (oldValues[i] !== newValues[j] && rewriteOf(i) !== j) result = null;
+    }
+    runs.set(a, result);
+    return result;
   };
-  const certain = (o: number, j: number) =>
-    editOf(o, j) && (j === place(o) || (newLandmark[j] === image(oldLandmark[o]) && [-1, j].includes(sectionCopy(o))));
+  // Out of place, a rewrite follows its content only when the two texts are mostly the same.
+  const rewritten = (o: number) => {
+    const j = rewriteOf(o);
+    return j >= 0 && similarity(old[o], nodes[j]) >= 0.5 ? j : -1;
+  };
   const target = (o: number) => {
-    const t = place(o);
-    return t >= 0 && editOf(o, t) ? t : sectionCopy(o);
+    if (settled.has(o)) return settled.get(o)!;
+    if (unique(oldValues[o])) return newAt.get(oldValues[o])!;
+    const offsets = run(previous[o]);
+    return offsets ? offsets[o - previous[o] - 1] : rewritten(o);
   };
-
-  const claimed = new Set<number>(),
-    unsettled: number[] = [];
-  for (const o of risky) {
-    const j = partner.get(o);
-    if (j !== undefined && certain(o, j)) claimed.add(j);
-    else unsettled.push(o);
-  }
-  for (const o of unsettled) if (partner.has(o)) matches.delete(partner.get(o)!);
+  const moving = risky
+    .map((o) => ({ o, t: target(o), j: partner.get(old[o]) }))
+    .filter(({ t, j }) => t !== j);
+  for (const { j } of moving) if (j !== undefined) matches.delete(j);
   const ambiguous: MarkdownSpan[] = [];
-  for (const o of unsettled) {
-    const t = target(o),
-      holder = t >= 0 ? matches.get(t) : undefined;
-    if (t < 0 || claimed.has(t) || (holder && stateful(holder))) ambiguous.push(old[o]);
-    else {
-      matches.set(t, old[o]);
-      claimed.add(t);
-    }
+  for (const { o, t, j } of moving) {
+    const holder = t >= 0 ? matches.get(t) : undefined;
+    // Certain places are distinct, so only a block without state can hold one; it gives the place up.
+    if (t >= 0 && !(holder && stateful(holder))) matches.set(t, old[o]);
+    else if (!settled.has(o) && (j !== undefined || newCount.has(oldValues[o]))) ambiguous.push(old[o]);
   }
-  // Unannotated blocks of the moved texts that lost or never had a partner take a free copy of their text.
-  const touched = new Set(unsettled.map((o) => oldValues[o])),
-    matched = new Set(matches.values()),
-    skipped = new Set(ambiguous);
-  const spare = new Map<string, number[]>();
-  for (let i = old.length - 1; i >= 0; i--)
-    if (touched.has(oldValues[i]) && !matched.has(old[i]) && !skipped.has(old[i]) && !stateful(old[i])) {
-      const free = spare.get(oldValues[i]) ?? [];
-      free.push(i);
-      spare.set(oldValues[i], free);
-    }
-  newValues.forEach((value, j) => {
-    const free = matches.has(j) ? undefined : spare.get(value);
-    if (free?.length) matches.set(j, old[free.pop()!]);
-  });
   return ambiguous;
 }
 

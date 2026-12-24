@@ -29,23 +29,21 @@ export const noteBackground = (note: Y.Map<any>) => {
   const value = prop(note, "background") ?? defaultBackground;
   return value instanceof Y.AbstractType ? value.toJSON() : value;
 };
-export type TextCopy = { id: string; background: unknown };
-
-/**
- * Pairs text that left blocks, grouped by content key, with text that landed in notes, one to one and on the
- * same background first. Returns each left copy whose text landed on another background.
- */
-export function backgroundMoves(left: Map<string, TextCopy[]>, landed: { key: string; background: unknown }[]) {
-  const moved: TextCopy[] = [];
-  for (const exact of [true, false])
-    for (const { key, background } of landed.splice(0)) {
-      const copies = left.get(key) ?? [],
-        at = copies.findIndex((copy) => !exact || same(copy.background, background));
-      if (at < 0) landed.push({ key, background });
-      else if (exact) copies.splice(at, 1);
-      else moved.push(...copies.splice(at, 1));
-    }
-  return moved;
+/** The background each block under a page-visible note shows, as JSON, keyed by block ID. */
+export function shownBackgrounds(blocks: Y.Map<any>) {
+  const shown = new Map<string, string>();
+  const visit = (block: Y.Map<any> | undefined, background: string) => {
+    for (const id of block ? children(block) : [])
+      if (!shown.has(id)) {
+        shown.set(id, background);
+        visit(blocks.get(id), background);
+      }
+  };
+  for (const id of children(pageFor(blocks))) {
+    const note = blocks.get(id);
+    if (isNote(note) && prop(note, "displayMode") !== "edgeless") visit(note, JSON.stringify(noteBackground(note)));
+  }
+  return shown;
 }
 
 const setProp = (block: Y.Map<any>, key: string, value: unknown) => {

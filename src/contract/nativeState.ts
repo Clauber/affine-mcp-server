@@ -167,6 +167,10 @@ export const droppedState = (before: Snapshot, after?: Snapshot): string[] =>
     .filter(([item, values]) => [...values].some(([value, count]) => (after?.get(item)?.get(value) ?? 0) < count))
     .map(([item]) => item);
 
+/** Items of the later snapshot holding a value the earlier one never held: state that arrived from elsewhere. */
+export const gainedState = (before: Snapshot, after: Snapshot): string[] =>
+  [...after].filter(([item, values]) => [...values.keys()].some((value) => !before.get(item)?.has(value))).map(([item]) => item);
+
 // Compare content across Markdown block kinds, including paragraph-to-list conversions.
 export const markdownBlockMarker = /^\s*(?:#{1,6}\s+|>\s*|(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?)/m;
 
