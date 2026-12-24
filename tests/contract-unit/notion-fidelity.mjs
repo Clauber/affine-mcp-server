@@ -417,6 +417,64 @@ const snapshot = (db) => JSON.stringify(db.toJSON());
   console.log("PASS notion-fidelity: title promotion retried after a failed host save reuses its row pages");
 }
 
+// AEK-415 pilot shape: zero-width LinkedPage row text and doc titles, no database title, and the
+// stand-in "title" view entry the AFFiNE UI adds while no column is the title. One call repairs it all.
+{
+  const s = workspace(),
+    call = tools(s),
+    legacy = await legacyDatabase(s);
+  const rows = [await legacy.row("Sales analytics", "opt-idea", "\u200b"), await legacy.row("Door scanner", "opt-door", "\u200b")];
+  for (const { rowId, linked } of rows) {
+    const text = legacy.blocks.get(rowId).get("prop:text");
+    text.delete(0, text.length);
+    text.applyDelta([{ insert: "\u200b", attributes: { reference: { type: "LinkedPage", pageId: linked } } }]);
+  }
+  legacy.db.delete("prop:title");
+  const view = legacy.db.get("prop:views").get(0),
+    header = new Y.Map(),
+    standIn = new Y.Map();
+  header.set("titleColumn", null);
+  header.set("iconColumn", null);
+  view.set("header", header);
+  view.get("columns").get(1).set("width", 333);
+  view.get("columns").get(1).set("hide", true);
+  const real = view.get("columns").toJSON();
+  for (const [k, v] of Object.entries({ id: "title", width: 260, hide: false })) standIn.set(k, v);
+  view.get("columns").push([standIn]);
+  const repair = {
+    data_source_id: legacy.id,
+    title: "Product Bible: VibeGate features",
+    update_properties: {
+      Name: { type: "title" },
+      Stage: { options: [{ id: "opt-idea", name: "Idea", color: "orange" }, { id: "opt-door", name: "Door & offline", color: "brown" }] },
+    },
+  };
+  const repaired = ok(await call("affine_update_data_source", repair));
+  assert.deepEqual(repaired.warnings.map((w) => w.code), ["color_fallback"], "zero-width titles count as blank: no row_title_kept");
+  assert.equal(legacy.db.get("prop:title").toString(), "Product Bible: VibeGate features");
+  assert.deepEqual(view.get("columns").toJSON(), real, "the stand-in entry is gone and the real entries keep order, width and visibility");
+  assert.equal(view.get("header").get("titleColumn"), "name-col");
+  assert.deepEqual(columnsOf(legacy.db).find((c) => c.id === "stage-col").data.options.map((o) => [o.id, o.color]), [["opt-idea", tag("orange")], ["opt-door", tag("gray")]]);
+  for (const [i, { rowId, linked }] of rows.entries()) {
+    const name = ["Sales analytics", "Door scanner"][i];
+    assert.equal(legacy.blocks.get(rowId).get("prop:contractDocId"), linked);
+    assert.deepEqual(linkOf(legacy.blocks.get(rowId)), [{ insert: "\u200b", attributes: { reference: { type: "LinkedPage", pageId: linked } } }]);
+    assert.equal(s.entry(linked).get("title"), name);
+    assert.equal((await s.load(linked)).blocks.get(`root-${linked}`).get("prop:title").toString(), name);
+    assert.equal(legacy.db.get("prop:cells").get(rowId).get("name-col").get("value").toString(), name);
+  }
+  assert.deepEqual(legacy.db.get("sys:children").toArray(), rows.map((r) => r.rowId));
+  // The same call again writes nothing at all.
+  let writes = 0;
+  legacy.db.doc.on("update", () => writes++);
+  const pages = s.pages().length;
+  const again = ok(await call("affine_update_data_source", repair));
+  assert.deepEqual(again.warnings.map((w) => w.code), ["color_fallback"]);
+  assert.equal(writes, 0, "a second repair writes no update to the host doc");
+  assert.equal(s.pages().length, pages);
+  console.log("PASS notion-fidelity: pilot shape repairs in one call (zero-width titles blank, database title, stand-in title entry dropped) and a rerun writes nothing");
+}
+
 // Spec 6: nested lists keep three levels and HTML blocks become html code blocks with one warning.
 {
   const render = (markdown) => markdownOf(pageSession, page(markdown).doc, pageDocId).markdown;

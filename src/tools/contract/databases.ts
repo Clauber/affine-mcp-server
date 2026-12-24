@@ -120,20 +120,20 @@ export function registerDatabaseTools(context: ContractContext) {
         }
       }
       for (const column of columns) if (!old.some((c) => c.id === column.id)) raw.push([yValue(column)]);
-      const removedIds = old.filter((c) => !columns.some((n) => n.id === c.id)).map((c) => c.id),
-        added = columns.filter((c) => !old.some((o) => o.id === c.id));
+      const added = columns.filter((c) => !old.some((o) => o.id === c.id));
       for (const view of (block.get("prop:views") as Y.Array<any>).toArray()) {
         if (!(view instanceof Y.Map)) continue;
         const cols = view.get("columns") as Y.Array<any>;
         if (cols instanceof Y.Array) {
-          for (let i = cols.length - 1; i >= 0; i--) if (removedIds.includes(plain(cols.get(i)).id)) cols.delete(i, 1);
+          // Entries naming no column go too, such as the "title" stand-in AFFiNE adds while no column is the title.
+          for (let i = cols.length - 1; i >= 0; i--) if (!columns.some((c) => c.id === plain(cols.get(i))?.id)) cols.delete(i, 1);
           for (const c of added) cols.push([yValue({ id: c.id, width: 200, hide: false })]);
         }
       }
       const titleColumn = columns.find((c) => columnType(c) === "title");
       if (titleColumn) setTitleColumn(block.get("prop:views"), titleColumn.id);
       if (promoted) warnings.push(...(await promoteTitleRows(s, db, promoted)));
-      if (a.title !== undefined) block.set("prop:title", textValue(a.title));
+      if (a.title !== undefined && String(block.get("prop:title") ?? "") !== a.title) block.set("prop:title", textValue(a.title));
       await s.save(ref.docId);
       return { data_source_id: s.format({ ...ref, kind: "block" }).id, properties: schemaOf(block), warnings };
     },
