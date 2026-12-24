@@ -90,10 +90,10 @@ async function legacyRow(r, db, cells, linkedDocTitle) {
 // transaction, its changes are pushed, and its return value is returned.
 // AFFiNE rate-limits sign-in, so every call reuses one session cookie.
 let storedDocCookie;
+// A module from the checkout that holds the server under test.
+const repoModule = file => import(pathToFileURL(path.join(path.resolve(path.dirname(config.entry), ".."), file)).href);
 async function withStoredDoc(docId, edit) {
-  const repo = path.resolve(path.dirname(config.entry), "..");
-  const load = file => import(pathToFileURL(path.join(repo, file)).href);
-  const [Y, { loginWithPassword }, ws] = await Promise.all([load("node_modules/yjs/dist/yjs.mjs"), load("dist/auth.js"), load("dist/ws.js")]);
+  const [Y, { loginWithPassword }, ws] = await Promise.all([repoModule("node_modules/yjs/dist/yjs.mjs"), repoModule("dist/auth.js"), repoModule("dist/ws.js")]);
   storedDocCookie ??= (await loginWithPassword(config.baseUrl, config.email, config.password)).cookieHeader;
   const cookieHeader = storedDocCookie;
   const socket = await ws.connectWorkspaceSocket(ws.wsUrlFromGraphQLEndpoint(`${config.baseUrl}/graphql`), cookieHeader);
@@ -1026,7 +1026,7 @@ await run.check("W62-legacy-identical-replace-keeps-state", "legacy replace_doc_
   r.assert(same(state, PARAGRAPH_STATE), `the stored paragraph is ${JSON.stringify(state)}, expected ${JSON.stringify(PARAGRAPH_STATE)}`);
 });
 
-await run.check("W63-legacy-changed-replace-reports-state", "legacy replace_doc_with_markdown with changed text: strict is refused with the export and paragraph unchanged; without strict it is lossy and warns native_state_dropped naming prop:textAlign", async r => {
+await run.check("W63-legacy-changed-replace-reports-state", "legacy replace_doc_with_markdown with changed text: strict is refused with the export and paragraph unchanged; without strict it is lossy, warns native_state_dropped naming the comment on the deleted characters, and the stored paragraph keeps center alignment and the red background", async r => {
   const docId = await statePage(r, "Legacy changed replace");
   const read = async () => ({ markdown: await exported(r, docId), paragraph: await paragraphState(docId) });
   const before = await read();
@@ -1036,9 +1036,11 @@ await run.check("W63-legacy-changed-replace-reports-state", "legacy replace_doc_
   r.assert(refused.isError, `strict replace succeeded: ${JSON.stringify(refused.payload).slice(0, 300)}`);
   r.assert(same(after, before), `the refused replace changed the page: ${JSON.stringify(after)}`);
   const out = await r.tool("replace_doc_with_markdown", { docId, markdown: "Changed text" }, undefined, "changed replace");
-  r.output("not_strict", { lossy: out.lossy, warnings: out.warnings });
+  const stored = await paragraphState(docId);
+  r.output("not_strict", { lossy: out.lossy, warnings: out.warnings, stored_paragraph: stored });
   r.assert(out.lossy === true, `lossy is ${out.lossy}, expected true`);
-  r.assert((out.warnings ?? []).some(w => /^native_state_dropped: .*prop:textAlign/.test(w)), `no native_state_dropped warning names prop:textAlign: ${JSON.stringify(out.warnings)}`);
+  r.assert((out.warnings ?? []).some(w => /^native_state_dropped: .*comment-w62/.test(w)), `no native_state_dropped warning names the comment comment-w62: ${JSON.stringify(out.warnings)}`);
+  r.assert(stored?.textAlign === "center" && stored?.background === "red", `the edited paragraph is ${JSON.stringify(stored)}, expected center alignment and a red background`);
 });
 
 await run.check("W64-column-removal-default-after-red", "removing a column group after a red first note keeps After in its own default-background continuation note and warns native_state_preserved naming prop:background; equal default backgrounds merge with no warning", async r => {
@@ -1130,6 +1132,189 @@ await run.check("W68-edgeless-note-keeps-index", "an edgeless-only note with ind
   r.output("edgeless_index", { afterMarkdown, afterBlock });
   r.assert(afterMarkdown === "z9", `append_markdown moved the edgeless note to index ${afterMarkdown}`);
   r.assert(afterBlock === "z9", `append_block moved the edgeless note to index ${afterBlock}`);
+});
+
+// Round 7: a page-body replacement keeps each block's state on its own block, or a warning names the block.
+async function eachCase(r, cases, check) {
+  const failed = [];
+  for (const c of cases)
+    try { await check(c); } catch (error) { failed.push(`${JSON.stringify(c)}: ${error.message}`); }
+  r.assert(!failed.length, failed.join("\n"));
+}
+// The old tool's warnings are strings; the affine_* tools' are { code, message }.
+const warningTexts = payload => (payload?.warnings ?? []).map(w => (typeof w === "string" ? w : `${w.code}: ${w.message}`));
+// The two page-body replacements. replace_content has no strict flag; checks that need strict demand no warnings.
+const REPLACERS = {
+  legacy: (r, id, markdown, strict = true) => r.call("replace_doc_with_markdown", { docId: id, markdown, ...(strict && { strict: true }) }),
+  replace_content: (r, id, markdown) => r.call("affine_update_page", { page_id: id, command: "replace_content", new_str: markdown }),
+};
+const textOf = b => b?.get("prop:text")?.toString?.() ?? "";
+// The blocks of the page's notes in page order.
+const noteBlocks = doc => {
+  const blocks = doc.getMap("blocks"), kids = b => b?.get("sys:children")?.toArray().map(id => blocks.get(id)).filter(Boolean) ?? [];
+  return kids([...blocks.values()].find(b => b.get("sys:flavour") === "affine:page")).filter(b => b.get("sys:flavour") === "affine:note").flatMap(kids);
+};
+// [heading, block] for each non-empty block under an h2; Markdown cannot hold an empty paragraph.
+const sections = doc => {
+  let heading = null;
+  return noteBlocks(doc).flatMap(b => (b.get("prop:type") === "h2" ? ((heading = textOf(b)), []) : textOf(b) ? [[heading, b]] : []));
+};
+const sectionState = id => withStoredDoc(id, doc => sections(doc).map(([heading, b]) => [heading, b.get("prop:text").toDelta()]));
+const newPage = async (r, name, markdown) => (await r.tool("affine_create_pages", { parent: { page_id: f.root.id }, pages: [page(name, markdown)] }, SHAPES.create_pages)).pages[0];
+const REPEATED = "Repeated text";
+const repeatedSections = names => `${names.map(n => `## ${n}\n\n${REPEATED}`).join("\n\n")}\n`;
+const PLAIN = [{ insert: REPEATED }];
+const commented = name => [{ insert: "Repeated", attributes: { [`comment-${name}`]: true } }, { insert: " text" }];
+
+await run.check("W69-duplicate-paragraphs-keep-their-state", "legacy replace_doc_with_markdown strict and replace_content: an identical replace keeps the comment under the second of two identical paragraphs with no warnings, dropping the first section keeps it under the remaining one, and reversing three identical sections leaves each paragraph with its own section's comment or a warning names the block", async r => {
+  r.need(f.root, "root page");
+  // A page of identical paragraphs, each under its own h2; the named ones carry the web app's comment mark.
+  const duplicates = async (name, names, marked) => {
+    const pg = await newPage(r, name, repeatedSections(names));
+    const ids = await withStoredDoc(pg.id, doc => Object.fromEntries(sections(doc).map(([heading, b]) => {
+      if (marked.includes(heading)) b.get("prop:text").format(0, 8, { [`comment-${heading}`]: true });
+      return [heading, b.get("sys:id")];
+    })));
+    r.assert(same(Object.keys(ids), names), `the page does not hold one paragraph per section: ${JSON.stringify(ids)}`);
+    return { id: pg.id, ids };
+  };
+  await eachCase(r, Object.keys(REPLACERS), async writer => {
+    const replace = async (id, markdown, label) => {
+      const out = r.ok(await REPLACERS[writer](r, id, markdown), `${writer} ${label}`);
+      return { lossy: out.lossy, warnings: warningTexts(out) };
+    };
+    const two = await duplicates(`Duplicates ${writer}`, ["First", "Second"], ["Second"]);
+    const identical = await replace(two.id, repeatedSections(["First", "Second"]), "identical replace");
+    const afterIdentical = await sectionState(two.id);
+    r.output(`${writer}_identical`, { ...identical, sections: afterIdentical });
+    r.assert(identical.lossy !== true && !identical.warnings.length, `the identical replace was lossy ${identical.lossy} with warnings ${JSON.stringify(identical.warnings)}`);
+    r.assert(same(afterIdentical, [["First", PLAIN], ["Second", commented("Second")]]), `the identical replace left ${JSON.stringify(afterIdentical)}, expected the comment under Second only`);
+    const dropped = await replace(two.id, repeatedSections(["Second"]), "drop the first section");
+    const afterDrop = await sectionState(two.id);
+    r.output(`${writer}_drop_first`, { ...dropped, sections: afterDrop });
+    r.assert(same(afterDrop, [["Second", commented("Second")]]), `dropping First left ${JSON.stringify(afterDrop)}, expected the comment under Second`);
+
+    const three = await duplicates(`Reversed duplicates ${writer}`, ["A", "B", "C"], ["A", "B", "C"]);
+    const before = await sectionState(three.id);
+    const res = await REPLACERS[writer](r, three.id, repeatedSections(["C", "B", "A"]));
+    const after = await sectionState(three.id), warnings = warningTexts(res.payload);
+    r.output(`${writer}_reverse`, { isError: res.isError, payload: res.payload, sections: after });
+    const warned = id => warnings.some(w => w.includes(id)) || (res.isError && JSON.stringify(res.payload).includes(id));
+    if (res.isError) {
+      r.assert(same(after, before), `the refused reverse changed the page: ${JSON.stringify(after)}`);
+      r.assert(Object.values(three.ids).some(warned), `the refusal names no paragraph: ${JSON.stringify(res.payload).slice(0, 400)}`);
+      return;
+    }
+    r.assert(same(after.map(([heading]) => heading), ["C", "B", "A"]), `the reverse left the sections ${JSON.stringify(after.map(([heading]) => heading))}`);
+    const moved = after.filter(([heading, delta]) => !same(delta, commented(heading)) && !warned(three.ids[heading]));
+    r.assert(!moved.length, `paragraphs hold another section's state with no warning naming them: ${JSON.stringify(moved)}; warnings ${JSON.stringify(warnings)}`);
+  });
+});
+
+await run.check("W70-block-link-keeps-target", "a block link to another block keeps its target ID through an identical strict replace (legacy replace_doc_with_markdown and replace_content); removing the target is lossy and a native_state_dropped warning names the target ID", async r => {
+  r.need(f.root, "root page");
+  await eachCase(r, Object.keys(REPLACERS), async writer => {
+    const pg = await newPage(r, `Block link ${writer}`, "Target paragraph\n\nLink holder\n");
+    const targetId = r.need(await withStoredDoc(pg.id, doc => {
+      const [target, holder] = ["Target paragraph", "Link holder"].map(text => noteBlocks(doc).find(b => textOf(b) === text));
+      if (!target || !holder) return null;
+      // The web app links a block as a page reference whose params name the block.
+      holder.get("prop:text").insert(0, " ", { reference: { type: "LinkedPage", pageId: pg.id, params: { blockIds: [target.get("sys:id")] } } });
+      return target.get("sys:id");
+    }), "target paragraph");
+    const links = () => withStoredDoc(pg.id, doc => ({
+      target: doc.getMap("blocks").has(targetId),
+      linked: noteBlocks(doc).flatMap(b => b.get("prop:text")?.toDelta?.() ?? []).flatMap(d => d.attributes?.reference?.params?.blockIds ?? []),
+    }));
+    const current = writer === "legacy" ? await exported(r, pg.id) : (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch")).markdown;
+    const identical = r.ok(await REPLACERS[writer](r, pg.id, current), `${writer} identical replace`);
+    const kept = await links();
+    r.output(`${writer}_identical`, { markdown: current, lossy: identical.lossy, warnings: identical.warnings, links: kept });
+    r.assert(identical.lossy !== true && !warningTexts(identical).length, `the identical replace was lossy ${identical.lossy} with warnings ${JSON.stringify(identical.warnings)}`);
+    r.assert(kept.target && same(kept.linked, [targetId]), `the identical replace left ${JSON.stringify(kept)}, expected target ${targetId} kept and linked`);
+    const withoutTarget = current.split("\n\n").filter(part => !part.includes("Target paragraph")).join("\n\n");
+    const removed = r.ok(await REPLACERS[writer](r, pg.id, withoutTarget, false), `${writer} remove the target`);
+    const warnings = warningTexts(removed);
+    r.output(`${writer}_removed`, { markdown: withoutTarget, lossy: removed.lossy, warnings });
+    if (writer === "legacy") r.assert(removed.lossy === true, `removing the target: lossy is ${removed.lossy}, expected true`);
+    r.assert(warnings.some(w => /^native_state_dropped: /.test(w) && w.includes(targetId)), `no native_state_dropped warning names target ${targetId}: ${JSON.stringify(warnings)}`);
+  });
+});
+
+await run.check("W71-column-move-keeps-backgrounds", "for red/blue and default/red note pairs, moving the column group before Middle with update_content and with replace_content keeps Middle's and After's note backgrounds and gives the requested order", async r => {
+  r.need(f.root, "root page");
+  const background = name => (name === "default" ? null : `var(--affine-note-background-${name})`);
+  const cases = [["red", "blue"], ["default", "red"]].flatMap(pair => ["update_content", "replace_content"].map(command => [...pair, command]));
+  await eachCase(r, cases, async ([middle, after, command]) => {
+    const pg = await newPage(r, `Column move ${middle} ${after} ${command}`, "Before\n\nMiddle\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n\nAfter\n\nTail\n");
+    const noteOf = (doc, text) => [...doc.getMap("blocks").values()].find(b => b.get("sys:flavour") === "affine:note" && b.get("sys:children").toArray().some(id => textOf(doc.getMap("blocks").get(id)) === text));
+    // The web app leaves a default note's background unset.
+    const shown = () => withStoredDoc(pg.id, doc => Object.fromEntries(["Middle", "After"].map(text => {
+      const value = noteOf(doc, text)?.get("prop:background");
+      return [text, value?.toJSON?.() ?? value ?? NOTE_DEFAULT];
+    })));
+    await withStoredDoc(pg.id, doc => {
+      for (const [text, name] of [["Middle", middle], ["After", after]]) {
+        const note = noteOf(doc, text);
+        if (background(name)) note?.set("prop:background", background(name));
+        else note?.delete("prop:background");
+      }
+    });
+    const before = await shown();
+    r.assert(same(before, { Middle: background(middle) ?? NOTE_DEFAULT, After: background(after) ?? NOTE_DEFAULT }), `the note backgrounds were not stored: ${JSON.stringify(before)}`);
+    const fetched = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch before the move")).markdown;
+    const group = r.need(fetched.match(/<columns>[\s\S]*<\/columns>/)?.[0], `column group in:\n${fetched}`);
+    const [from, to] = [`Middle\n\n${group}`, `${group}\n\nMiddle`];
+    r.assert(fetched.includes(from), `fetch does not hold Middle before the group:\n${fetched}`);
+    const res = command === "update_content"
+      ? await r.call("affine_update_page", { page_id: pg.id, command, content_updates: [{ old_str: from, new_str: to }] })
+      : await REPLACERS.replace_content(r, pg.id, fetched.replace(from, to));
+    const out = r.ok(res, command);
+    const markdown = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch after the move")).markdown, moved = await shown();
+    r.output(`${middle}_${after}_${command}`, { warnings: out.warnings, markdown, backgrounds: moved });
+    r.assert(markdown.trim() === fetched.replace(from, to).trim(), `the page is not in the requested order:\n${markdown}`);
+    r.assert(same(moved, before), `the move changed the backgrounds from ${JSON.stringify(before)} to ${JSON.stringify(moved)}`);
+  });
+});
+
+await run.check("W72-child-list-start-exports", "a paragraph with a child numbered list starting at 42 exports, lossy false, as an ordered list starting at 42", async r => {
+  r.need(f.root, "root page");
+  const pg = await newPage(r, "Child list start", "Parent\n");
+  // The web app nests a list under a paragraph as its child; the numbered list keeps its start in prop:order.
+  const childId = await withStoredDoc(pg.id, (doc, Y) => {
+    const parent = noteBlocks(doc).find(b => textOf(b) === "Parent"), child = new Y.Map(), id = crypto.randomUUID();
+    if (!parent) return null;
+    for (const [key, value] of Object.entries({ "sys:id": id, "sys:flavour": "affine:list", "sys:version": 1, "sys:children": new Y.Array(), "prop:type": "numbered", "prop:text": new Y.Text("Child"), "prop:checked": false, "prop:collapsed": false, "prop:order": 42 }))
+      child.set(key, value);
+    doc.getMap("blocks").set(id, child);
+    parent.get("sys:children").push([id]);
+    return id;
+  });
+  r.need(childId, "Parent paragraph");
+  const out = await r.tool("export_doc_markdown", { docId: pg.id }, undefined, "legacy export");
+  const { default: MarkdownIt } = await repoModule("node_modules/markdown-it/index.mjs");
+  const tokens = new MarkdownIt().parse(out.markdown, {}), list = tokens.findIndex(t => t.type === "ordered_list_open");
+  r.output("export", { markdown: out.markdown, lossy: out.lossy, warnings: out.warnings, start: tokens[list]?.attrGet("start") ?? null });
+  r.assert(out.lossy === false, `the export is lossy: ${JSON.stringify(out.warnings)}`);
+  r.assert(list >= 0, `the export holds no ordered list:\n${out.markdown}`);
+  r.assert(Number(tokens[list].attrGet("start") ?? 1) === 42, `the exported list starts at ${tokens[list].attrGet("start") ?? 1}, expected 42:\n${out.markdown}`);
+  r.assert(tokens.slice(list).some(t => t.type === "inline" && t.content === "Child"), `the exported list does not hold Child:\n${out.markdown}`);
+});
+
+await run.check("W73-legacy-replace-keeps-bookmark-id", "a legacy replace_doc_with_markdown that edits another paragraph and leaves a bookmark unchanged keeps the bookmark's block ID", async r => {
+  r.need(f.root, "root page");
+  const pg = await newPage(r, "Bookmark replace", "Intro\n");
+  await r.tool("append_block", { docId: pg.id, type: "bookmark", url: "https://example.com/" }, undefined, "legacy bookmark");
+  const bookmarks = () => withStoredDoc(pg.id, doc => [...doc.getMap("blocks").values()].filter(b => b.get("sys:flavour") === "affine:bookmark").map(b => b.get("sys:id")));
+  const before = await bookmarks();
+  r.assert(before.length === 1, `expected one bookmark, found ${JSON.stringify(before)}`);
+  const markdown = await exported(r, pg.id);
+  r.assert(/^Intro$/m.test(markdown), `the export has no Intro paragraph:\n${markdown}`);
+  const out = await r.tool("replace_doc_with_markdown", { docId: pg.id, markdown: markdown.replace(/^Intro$/m, "Intro changed") }, undefined, "legacy replace");
+  const after = await bookmarks(), changed = await exported(r, pg.id);
+  r.output("result", { markdown, lossy: out.lossy, warnings: out.warnings, before, after, exported: changed });
+  r.assert(changed.includes("Intro changed"), `the replace did not apply:\n${changed}`);
+  r.assert(same(after, before), `the bookmark's block ID changed from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
 });
 
 // The UI script opens these two databases and compares the DOM with this expected state.
