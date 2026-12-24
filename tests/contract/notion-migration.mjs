@@ -1,0 +1,609 @@
+#!/usr/bin/env node
+// Notion migration fidelity (AEK-415): one black-box check per ticket criterion and spec item, run
+// against a fresh workspace with the real VibeGate feature database from
+// fixtures/notion-vibegate-features.json (schema, Notion colors, one pilot row, pilot legacy shape).
+// Checks assert what a user observes through the affine_* tools. Native state those tools do not
+// expose (the title column, view headers, stored option colors, row text) is read with the legacy
+// read_database_columns / read_database_cells tools of the same server. A second server process
+// stands in for a reload. The database IDs and the expected UI state go to
+// notion-migration-ids.json in RECEIPTS_DIR for notion-migration-ui.mjs.
+//
+//   set -a; . /path/to/affine.env; set +a
+//   AFFINE_MCP_ENTRY=dist/index.js RECEIPTS_DIR=/tmp/receipts node tests/contract/notion-migration.mjs
+import { readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { SHAPES, collectAll, createRun, freshWorkspaceServer, readValue, startServer, writeProperties, writeValue } from "./harness.mjs";
+
+const fixture = JSON.parse(readFileSync(new URL("./fixtures/notion-vibegate-features.json", import.meta.url), "utf8"));
+const run = createRun("notion-migration");
+const f = {}; // fixture ids and results later checks build on
+let workspaceId = null;
+
+// Spec item 1: Notion color name -> AFFiNE 0.27.4 tag color. brown has no AFFiNE color and falls back to gray.
+const AFFINE_TAG = { default: "white", gray: "gray", brown: "gray", orange: "orange", yellow: "yellow", green: "green", blue: "blue", purple: "purple", pink: "pink", red: "red" };
+const tagVar = notion => `var(--affine-tag-${AFFINE_TAG[notion]})`;
+const readBack = notion => (notion === "brown" ? "gray" : notion);
+const LEGACY_TYPE = { title: "rich-text", rich_text: "rich-text", select: "select", multi_select: "multi-select" };
+const ZERO_WIDTH = "\u200b";
+
+const props = fixture.properties;
+const names = props.map(p => p.name);
+const types = Object.fromEntries(props.map(p => [p.name, p.type]));
+const optionProps = props.filter(p => p.options);
+const sourceRow = fixture.rows[0];
+// AC3: the migrated view is renamed, these columns move to the front in this order, and Media is hidden.
+const VIEW_EDIT = { name: "Features by release", first: ["Name", "Release status", "Marketing status", "Media"], hidden: ["Media"] };
+const editedOrder = [...VIEW_EDIT.first, ...names.filter(n => !VIEW_EDIT.first.includes(n))];
+
+const title = text => ({ title: writeValue("title", text) });
+const page = (text, markdown) => ({ properties: title(text), content_markdown: markdown });
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const legacyRef = id => { const [docId, databaseBlockId] = String(id).split(":"); return { docId, databaseBlockId }; };
+const sortedIfList = (type, value) => (type === "multi_select" ? [...value].sort() : value);
+const isZeroWidth = text => typeof text === "string" && text.replace(/[\u200b\u200c\u200d\ufeff\s]/g, "") === "";
+
+async function schemaOf(r, id) {
+  return (await r.tool("affine_fetch", { id }, SHAPES.fetch_data_source, `fetch ${id}`)).properties;
+}
+async function nativeColumns(r, id, server = run.server) {
+  return r.ok(await r.callOn(server, "read_database_columns", legacyRef(id)), "read_database_columns");
+}
+async function nativeRows(r, id) {
+  return r.ok(await r.call("read_database_cells", legacyRef(id)), "read_database_cells").rows;
+}
+const rowsOf = (r, id) => collectAll(r, "affine_query_data_source", { data_source_id: id });
+const viewsOf = (r, id) => collectAll(r, "affine_list_views", { database_id: id });
+const viewNames = (view, schema) => {
+  const byId = Object.fromEntries(Object.entries(schema).map(([name, p]) => [p.id, name]));
+  return view.properties.map(p => byId[p.property_id] ?? p.property_id);
+};
+const linkedPageIds = deltas => (deltas ?? []).filter(d => d.attributes?.reference?.type === "LinkedPage").map(d => d.attributes.reference.pageId);
+// A fresh server process reads only what AFFiNE stored, as a reload does.
+async function afterReload(r, fn) {
+  const server = await startServer({ label: "notion-migration-reload", workspaceId });
+  try {
+    return await fn(async (tool, args) => r.ok(await r.callOn(server, tool, args), `${tool} after reload`), server);
+  } finally {
+    await server.close();
+  }
+}
+// Builds a database with the old tools only, the way the pilot was built.
+async function legacyDatabase(r, docTitle, columns) {
+  const host = r.ok(await r.call("create_doc", { title: docTitle, content: "Built with the old database tools." }), "create_doc host");
+  const docId = r.need(host.docId, "create_doc docId");
+  const block = r.ok(await r.call("append_block", { docId, type: "database", text: docTitle }), "append_block database");
+  const databaseBlockId = r.need(block.blockId, "append_block blockId");
+  for (const c of columns)
+    r.ok(await r.call("add_database_column", { docId, databaseBlockId, name: c.name, type: LEGACY_TYPE[c.type], ...(c.options ? { options: c.options.map(o => o.name) } : {}) }), `add_database_column ${c.name}`);
+  return { docId, databaseBlockId, id: `${docId}:${databaseBlockId}` };
+}
+async function legacyRow(r, db, cells, linkedDocTitle) {
+  const added = r.ok(await r.call("add_database_row", { docId: db.docId, databaseBlockId: db.databaseBlockId, cells }), "add_database_row");
+  const rowBlockId = r.need(added.rowBlockId, "add_database_row rowBlockId");
+  if (linkedDocTitle === undefined) return { rowBlockId, docId: null };
+  const doc = r.ok(await r.call("create_doc", { title: linkedDocTitle }), "create_doc row doc");
+  r.ok(await r.call("update_database_row", { docId: db.docId, databaseBlockId: db.databaseBlockId, rowBlockId, cells: {}, linkedDocId: doc.docId }), "update_database_row linkedDocId");
+  return { rowBlockId, docId: doc.docId };
+}
+const promoteName = id => ({ data_source_id: id, update_properties: { Name: { type: "title" } } });
+async function snapshot(r, id) {
+  const { columns, views } = await nativeColumns(r, id);
+  return { columns, views, rows: await nativeRows(r, id) };
+}
+const optionIds = columns => Object.fromEntries(columns.filter(c => c.options?.length).map(c => [c.name, c.options.map(o => o.id)]));
+
+await run.check("setup", "Fresh workspace with host pages for the migrated, scratch and page-content cases", async r => {
+  ({ server: run.server, workspaceId } = await freshWorkspaceServer(r, "notion-migration"));
+  const tools = await run.server.toolNames();
+  const legacy = ["create_doc", "append_block", "add_database_column", "add_database_row", "update_database_row", "read_database_columns", "read_database_cells"];
+  r.output("missing_legacy_tools", legacy.filter(t => !tools.includes(t)));
+  r.assert(legacy.every(t => tools.includes(t)), "the server does not expose every legacy database tool this suite uses");
+  [f.root] = (await r.tool("affine_create_pages", { parent: { workspace_id: workspaceId }, pages: [page("Notion Migration Root", "AEK-415 fixture root.\n")] }, SHAPES.create_pages)).pages;
+  [f.sourceHost, f.scratchHost] = (await r.tool("affine_create_pages", {
+    parent: { page_id: f.root.id },
+    pages: [page("VibeGate features (migrated)", "Migrated from Notion through the MCP.\n"), page("Scratch databases", "Edge cases.\n")],
+  }, SHAPES.create_pages)).pages;
+});
+
+// ---------- AC1-AC3: the Notion shape created through the MCP ----------
+
+await run.check("S01-create-source", "create_database with the Notion schema, colors and view name, then the pilot row through create_pages", async r => {
+  r.need(f.sourceHost, "source host page");
+  const properties = Object.fromEntries(props.map(p => [p.name, { type: p.type, ...(p.options ? { options: p.options.map(({ name, color }) => ({ name, color })) } : {}) }]));
+  r.input("properties", properties);
+  f.source = await r.tool("affine_create_database", {
+    parent: { page_id: f.sourceHost.id }, title: "VibeGate features", is_inline: true, properties, initial_view: { ...fixture.view },
+  }, SHAPES.create_database);
+  f.sourceWarnings = f.source.warnings ?? [];
+  r.output("create_warnings", f.sourceWarnings);
+  [f.sourceRow] = (await r.tool("affine_create_pages", { parent: { data_source_id: f.source.data_source_id }, pages: [{ properties: writeProperties(types, sourceRow) }] }, SHAPES.create_pages)).pages;
+  r.output("row", f.sourceRow);
+});
+
+await run.check("N01-native-title", "AC1: one title property, Name, and AFFiNE's title column and every view header point at it", async r => {
+  const db = r.need(f.source, "migrated database");
+  const schema = await schemaOf(r, db.data_source_id);
+  const titles = Object.entries(schema).filter(([, p]) => p.type === "title").map(([name]) => name);
+  r.output("title_properties", titles);
+  r.assert(same(titles, ["Name"]), `title properties are ${JSON.stringify(titles)}, expected ["Name"]`);
+  const native = await nativeColumns(r, db.data_source_id);
+  r.output("native", { titleColumnId: native.titleColumnId, headers: native.views.map(v => ({ view: v.name, header: v.header })) });
+  r.assert(native.titleColumnId === schema.Name.id, `native titleColumnId is ${native.titleColumnId}, Name is ${schema.Name.id}`);
+  for (const v of native.views) r.assert(v.header?.titleColumn === schema.Name.id, `view "${v.name}" header.titleColumn is ${v.header?.titleColumn}, expected ${schema.Name.id}`);
+});
+
+await run.check("N02-row-linked-page", "AC1: the row is a linked page whose title is the Name value", async r => {
+  const db = r.need(f.source, "migrated database"), created = r.need(f.sourceRow, "migrated row");
+  const rows = await rowsOf(r, db.data_source_id);
+  r.output("row_ids", rows.map(x => x.id));
+  r.assert(rows.length === 1 && rows[0].id === created.id, `query returned ${JSON.stringify(rows.map(x => x.id))}, expected [${created.id}]`);
+  r.assert(!rows[0].id.includes(":"), `row ${rows[0].id} is a database-only row, not a page`);
+  const fetched = await r.tool("affine_fetch", { id: rows[0].id }, SHAPES.fetch_page, "fetch row page");
+  r.output("row_page_title", fetched.title);
+  r.assert(fetched.title === sourceRow.Name, `row page title is ${JSON.stringify(fetched.title)}, expected ${JSON.stringify(sourceRow.Name)}`);
+  const [native] = await nativeRows(r, db.data_source_id);
+  r.output("native_row", { linkedDocId: native.linkedDocId, titleDeltas: native.titleDeltas });
+  r.assert(native.linkedDocId === created.id, `row block links to ${native.linkedDocId}, expected ${created.id}`);
+});
+
+await run.check("N03-schema-order-types", "AC1/spec 2: all 16 properties keep the Notion type and order in the schema and in AFFiNE's columns", async r => {
+  const db = r.need(f.source, "migrated database");
+  const schema = await schemaOf(r, db.data_source_id);
+  const got = Object.entries(schema).map(([name, p]) => `${name}:${p.type}`);
+  r.output("schema", got);
+  r.assert(same(got, props.map(p => `${p.name}:${p.type}`)), `schema is ${JSON.stringify(got)}`);
+  const native = (await nativeColumns(r, db.data_source_id)).columns.map(c => c.name);
+  r.output("native_columns", native);
+  r.assert(same(native, names), `AFFiNE column order is ${JSON.stringify(native)}`);
+});
+
+await run.check("N04-default-view-order", "AC1/spec 2: the default view lists every property in schema order, all visible", async r => {
+  const db = r.need(f.source, "migrated database");
+  const schema = await schemaOf(r, db.data_source_id);
+  const [view] = await viewsOf(r, db.database_id);
+  r.need(view, "default view");
+  const order = viewNames(view, schema);
+  r.output("view", { name: view.name, order, hidden: view.properties.filter(p => !p.visible).map(p => p.property_id) });
+  r.assert(same(order, names), `default view order is ${JSON.stringify(order)}`);
+  r.assert(view.properties.every(p => p.visible), "the default view hides a property");
+});
+
+await run.check("N05-row-values", "AC1: every one of the row's 16 values reads back as the Notion source", async r => {
+  const db = r.need(f.source, "migrated database");
+  const [row] = await rowsOf(r, db.data_source_id);
+  r.need(row, "migrated row");
+  const wrong = names.filter(name => !same(readValue(types[name], row.properties[name]), sortedIfList(types[name], sourceRow[name])))
+    .map(name => `${name}=${JSON.stringify(readValue(types[name], row.properties[name]))}`);
+  r.output("wrong_values", wrong);
+  r.assert(!wrong.length, `values differ from the source: ${wrong.join("; ")}`);
+});
+
+await run.check("N06-option-colors-read-back", "AC2: each option reads back with its Notion color, brown as gray, in schema and in row values", async r => {
+  const db = r.need(f.source, "migrated database");
+  const schema = await schemaOf(r, db.data_source_id);
+  const wrong = [];
+  for (const p of optionProps) {
+    const got = (schema[p.name].options ?? []).map(o => `${o.name}:${o.color}`);
+    const want = p.options.map(o => `${o.name}:${readBack(o.color)}`);
+    if (!same(got, want)) wrong.push(`${p.name} ${JSON.stringify(got)}`);
+  }
+  const [row] = await rowsOf(r, db.data_source_id);
+  for (const p of optionProps) {
+    const value = row?.properties?.[p.name]?.[p.type];
+    for (const o of [value].flat().filter(Boolean)) {
+      const want = readBack(p.options.find(x => x.name === o.name)?.color);
+      if (o.color !== want) wrong.push(`row ${p.name}.${o.name} color ${o.color}, expected ${want}`);
+    }
+  }
+  r.output("wrong", wrong);
+  r.assert(!wrong.length, `colors differ: ${wrong.join("; ")}`);
+});
+
+await run.check("N07-option-colors-native", "AC2: each option is stored as the matching AFFiNE tag color (default as white, brown as gray)", async r => {
+  const db = r.need(f.source, "migrated database");
+  const columns = (await nativeColumns(r, db.data_source_id)).columns;
+  const wrong = [];
+  for (const p of optionProps) {
+    const column = columns.find(c => c.name === p.name);
+    for (const o of p.options) {
+      const stored = column?.options?.find(x => x.value === o.name)?.color;
+      if (stored !== tagVar(o.color)) wrong.push(`${p.name}.${o.name}: ${o.color} stored ${stored}, expected ${tagVar(o.color)}`);
+    }
+  }
+  r.output("wrong", wrong);
+  r.assert(!wrong.length, `${wrong.length} options stored with the wrong color: ${wrong.slice(0, 6).join("; ")}`);
+});
+
+await run.check("N08-brown-warning", "AC2/spec 1: the brown option returns one color_fallback warning naming the property, option and both colors", async r => {
+  r.need(f.source, "migrated database");
+  const brown = optionProps.flatMap(p => p.options.filter(o => o.color === "brown").map(o => ({ property: p.name, option: o.name })));
+  const warnings = f.sourceWarnings.filter(w => w.code === "color_fallback");
+  r.output("color_fallback", warnings);
+  r.assert(warnings.length === brown.length, `${warnings.length} color_fallback warnings for ${brown.length} brown options; all warnings ${JSON.stringify(f.sourceWarnings)}`);
+  for (const b of brown) {
+    const hit = warnings.find(w => [b.property, b.option, "brown", "gray"].every(part => w.message.includes(part)));
+    r.assert(hit, `no color_fallback warning names ${b.property} / ${b.option} / brown / gray`);
+  }
+});
+
+await run.check("N09-view-created-name", "AC3/spec 3: the initial view is named Default view after a reload", async r => {
+  const db = r.need(f.source, "migrated database");
+  const views = await afterReload(r, async call => (await call("affine_list_views", { database_id: db.database_id })).results);
+  r.output("views", views.map(v => ({ name: v.name, type: v.type })));
+  r.assert(same(views.map(v => v.name), [fixture.view.name]), `views are ${JSON.stringify(views.map(v => v.name))}, expected ["${fixture.view.name}"]`);
+  r.assert(views[0].type === fixture.view.type, `view type is ${views[0].type}`);
+});
+
+await run.check("N10-view-rename-reorder-hide", "AC3/spec 2-3: renaming, reordering and hiding one property in the view shows after a reload", async r => {
+  const db = r.need(f.source, "migrated database");
+  const schema = await schemaOf(r, db.data_source_id);
+  const [view] = await viewsOf(r, db.database_id);
+  r.need(view, "migrated view");
+  const properties = VIEW_EDIT.first.map(name => ({ property_id: schema[name].id, visible: !VIEW_EDIT.hidden.includes(name) }));
+  r.input("update_view", { name: VIEW_EDIT.name, properties });
+  await r.tool("affine_update_view", { view_id: view.view_id, name: VIEW_EDIT.name, properties }, SHAPES.update_view);
+  f.viewEdited = true;
+  const { fetched, native } = await afterReload(r, async (call, server) => ({
+    fetched: await call("affine_fetch_view", { view_id: view.view_id }),
+    native: await nativeColumns(r, db.data_source_id, server),
+  }));
+  const order = viewNames(fetched, schema);
+  const hidden = fetched.properties.filter(p => !p.visible).map(p => viewNames({ properties: [p] }, schema)[0]);
+  const nativeOrder = native.views[0].columns.map(c => c.name);
+  r.output("after_reload", { name: fetched.name, order, hidden, native_order: nativeOrder, header: native.views[0].header });
+  const problems = [
+    fetched.name !== VIEW_EDIT.name && `name is ${JSON.stringify(fetched.name)}`,
+    !same(order, editedOrder) && `order is ${JSON.stringify(order)}`,
+    !same(nativeOrder, editedOrder) && "AFFiNE view column order differs",
+    !same(hidden, VIEW_EDIT.hidden) && `hidden is ${JSON.stringify(hidden)}`,
+    native.views[0].header?.titleColumn !== schema.Name.id && `header.titleColumn is ${native.views[0].header?.titleColumn}`,
+  ].filter(Boolean);
+  r.assert(!problems.length, `after reload: ${problems.join("; ")}; expected order ${JSON.stringify(editedOrder)}`);
+});
+
+// ---------- spec 1-3 edges on a scratch database ----------
+
+await run.check("S02-create-scratch", "a scratch database: Title, Stage (one option without a color, one with an AFFiNE var), Notes, and one row", async r => {
+  r.need(f.scratchHost, "scratch host page");
+  f.scratch = await r.tool("affine_create_database", {
+    parent: { page_id: f.scratchHost.id }, title: "Scratch", is_inline: true,
+    properties: { Title: { type: "title" }, Stage: { type: "select", options: [{ name: "Idea" }, { name: "Live", color: "var(--affine-tag-teal)" }] }, Notes: { type: "rich_text" } },
+  }, SHAPES.create_database);
+  [f.scratchRow] = (await r.tool("affine_create_pages", { parent: { data_source_id: f.scratch.data_source_id }, pages: [{ properties: title("Scratch row") }] }, SHAPES.create_pages)).pages;
+});
+
+await run.check("N11-default-view-name", "spec 3: a database created without initial_view gets a view named Default view", async r => {
+  const db = r.need(f.scratch, "scratch database");
+  const views = await viewsOf(r, db.database_id);
+  r.output("views", views.map(v => v.name));
+  r.assert(same(views.map(v => v.name), ["Default view"]), `views are ${JSON.stringify(views.map(v => v.name))}`);
+});
+
+await run.check("N12-option-color-defaults", "spec 1: an option without a color is stored white and reads default; an AFFiNE var is stored as given", async r => {
+  const db = r.need(f.scratch, "scratch database");
+  const stage = (await nativeColumns(r, db.data_source_id)).columns.find(c => c.name === "Stage");
+  const stored = Object.fromEntries((stage?.options ?? []).map(o => [o.value, o.color]));
+  const read = Object.fromEntries(((await schemaOf(r, db.data_source_id)).Stage.options ?? []).map(o => [o.name, o.color]));
+  r.output("stored", stored); r.output("read_back", read);
+  const problems = [
+    stored.Idea !== "var(--affine-tag-white)" && `Idea (no color) stored ${stored.Idea}, expected var(--affine-tag-white)`,
+    read.Idea !== "default" && `Idea reads back ${read.Idea}, expected default`,
+    stored.Live !== "var(--affine-tag-teal)" && `Live (AFFiNE var) stored ${stored.Live}`,
+  ].filter(Boolean);
+  r.assert(!problems.length, problems.join("; "));
+});
+
+await run.check("N13-unknown-color-rejected", "spec 1: an unknown color name is a validation_error, not a silent blue", async r => {
+  r.need(f.scratchHost, "scratch host page");
+  const res = await r.call("affine_create_database", {
+    parent: { page_id: f.scratchHost.id }, title: "Bad color", is_inline: true,
+    properties: { Title: { type: "title" }, Stage: { type: "select", options: [{ name: "Idea", color: "chartreuse" }] } },
+  });
+  r.output("result", res.payload);
+  r.error(res, "validation_error", "create_database with color chartreuse");
+});
+
+await run.check("N14-color-update-keeps-id", "spec 1: changing an option color by id or by name keeps its option ID", async r => {
+  const db = r.need(f.scratch, "scratch database");
+  const before = (await schemaOf(r, db.data_source_id)).Stage.options;
+  const idea = before.find(o => o.name === "Idea"), live = before.find(o => o.name === "Live");
+  await r.tool("affine_update_data_source", { data_source_id: db.data_source_id, update_properties: { Stage: { options: [{ id: idea.id, name: "Idea", color: "green" }, { name: "Live", color: "red" }] } } }, SHAPES.update_data_source);
+  const after = (await schemaOf(r, db.data_source_id)).Stage.options;
+  const stored = (await nativeColumns(r, db.data_source_id)).columns.find(c => c.name === "Stage").options;
+  r.output("before", before); r.output("after", after); r.output("stored", stored);
+  const problems = [
+    !same(after.map(o => o.id), [idea.id, live.id]) && `option ids changed: ${JSON.stringify(after.map(o => o.id))}`,
+    !same(after.map(o => o.color), ["green", "red"]) && `colors read back ${JSON.stringify(after.map(o => o.color))}`,
+    !same(stored.map(o => o.color), [tagVar("green"), tagVar("red")]) && `stored colors ${JSON.stringify(stored.map(o => o.color))}`,
+  ].filter(Boolean);
+  r.assert(!problems.length, problems.join("; "));
+});
+
+await run.check("N15-create-view-order", "spec 2-3: create_view's property order sets the view's column order and hides a column; its header names the title", async r => {
+  const db = r.need(f.scratch, "scratch database");
+  const schema = await schemaOf(r, db.data_source_id);
+  const created = await r.tool("affine_create_view", {
+    database_id: db.database_id, data_source_id: db.data_source_id, name: "Reordered", type: "table",
+    properties: [{ property_id: schema.Title.id, visible: true }, { property_id: schema.Notes.id, visible: true }, { property_id: schema.Stage.id, visible: false }],
+  }, SHAPES.create_view);
+  f.scratchView = created.view_id;
+  const view = await r.tool("affine_fetch_view", { view_id: created.view_id }, SHAPES.view);
+  const native = (await nativeColumns(r, db.data_source_id)).views.find(v => v.name === "Reordered");
+  r.output("view", { order: viewNames(view, schema), properties: view.properties, header: native?.header });
+  r.assert(same(viewNames(view, schema), ["Title", "Notes", "Stage"]), `view order is ${JSON.stringify(viewNames(view, schema))}`);
+  r.assert(view.properties.find(p => p.property_id === schema.Stage.id)?.visible === false, "Stage is not hidden");
+  r.assert(native?.header?.titleColumn === schema.Title.id, `header.titleColumn is ${native?.header?.titleColumn}`);
+});
+
+await run.check("N16-title-not-hideable", "spec 2: hiding the title column is a validation_error and leaves the view unchanged", async r => {
+  const db = r.need(f.scratch, "scratch database"), viewId = r.need(f.scratchView, "scratch view");
+  const schema = await schemaOf(r, db.data_source_id);
+  const before = await r.tool("affine_fetch_view", { view_id: viewId }, SHAPES.view);
+  const res = await r.call("affine_update_view", { view_id: viewId, properties: [{ property_id: schema.Title.id, visible: false }] });
+  const after = await r.tool("affine_fetch_view", { view_id: viewId }, SHAPES.view);
+  r.output("after", after.properties);
+  r.error(res, "validation_error", "hide the title column");
+  r.assert(same(before.properties, after.properties), "the refused call changed the view");
+});
+
+await run.check("N17-unknown-reorder-rejected", "spec edge: reordering with an unknown property is a validation_error and leaves the view unchanged", async r => {
+  const viewId = r.need(f.scratchView, "scratch view");
+  const before = await r.tool("affine_fetch_view", { view_id: viewId }, SHAPES.view);
+  const res = await r.call("affine_update_view", { view_id: viewId, properties: [{ property_id: "No such property", visible: true }] });
+  const after = await r.tool("affine_fetch_view", { view_id: viewId }, SHAPES.view);
+  r.error(res, "validation_error", "reorder with an unknown property");
+  r.assert(same(before.properties, after.properties), "the refused call changed the view");
+});
+
+await run.check("N18-hide-all-but-title", "spec edge: hiding every column but the title is allowed", async r => {
+  const db = r.need(f.scratch, "scratch database"), viewId = r.need(f.scratchView, "scratch view");
+  const schema = await schemaOf(r, db.data_source_id);
+  const properties = [{ property_id: schema.Title.id, visible: true }, { property_id: schema.Stage.id, visible: false }, { property_id: schema.Notes.id, visible: false }];
+  await r.tool("affine_update_view", { view_id: viewId, properties }, SHAPES.update_view);
+  const view = await r.tool("affine_fetch_view", { view_id: viewId }, SHAPES.view);
+  const visible = view.properties.filter(p => p.visible).map(p => p.property_id);
+  r.output("visible", visible);
+  r.assert(same(visible, [schema.Title.id]), `visible properties are ${JSON.stringify(visible)}`);
+});
+
+// ---------- AC4: repair in place of a database built with the old tools ----------
+
+await run.check("L00-legacy-pilot-shape", "AC4: the old tools build a copy shaped like the pilot (Name rich-text, no title, Table View, rotated colors, row linked to a zero-width-titled doc)", async r => {
+  r.need(workspaceId, "workspace");
+  const shape = fixture.pilot_legacy_shape;
+  f.legacy = await legacyDatabase(r, "VibeGate features (legacy copy)", props);
+  f.legacyRow = await legacyRow(r, f.legacy, sourceRow, ZERO_WIDTH);
+  f.legacyBefore = await snapshot(r, f.legacy.id);
+  const native = await nativeColumns(r, f.legacy.id);
+  const doc = await r.tool("affine_fetch", { id: f.legacyRow.docId }, SHAPES.fetch_page, "fetch legacy row doc");
+  r.output("before", { titleColumnId: native.titleColumnId, views: native.views, row: f.legacyBefore.rows[0], doc_title: doc.title });
+  r.assert(native.titleColumnId === null, `legacy copy has a title column ${native.titleColumnId}`);
+  r.assert(native.columns.find(c => c.name === "Name")?.type === "rich-text", "legacy Name is not rich-text");
+  r.assert(same(native.views.map(v => v.name), [shape.view_name]), `legacy views are ${JSON.stringify(native.views.map(v => v.name))}`);
+  r.assert(native.views.every(v => v.header?.titleColumn == null), "a legacy view header names a title column");
+  for (const c of native.columns.filter(c => c.options?.length))
+    c.options.forEach((o, i) => r.assert(o.color === `var(--affine-tag-${shape.rotation[i % shape.rotation.length]})`, `${c.name}.${o.value} color ${o.color} does not follow the pilot rotation`));
+  r.assert(f.legacyBefore.rows[0]?.linkedDocId === f.legacyRow.docId, `legacy row links to ${f.legacyBefore.rows[0]?.linkedDocId}`);
+  r.assert(isZeroWidth(doc.title), `legacy row doc title is ${JSON.stringify(doc.title)}, not zero-width`);
+});
+
+await run.check("N19-legacy-title-on-linked-row", "AC6/spec 5: update_database_row cells.title on a row linked to a doc succeeds and keeps the LinkedPage (pilot shape)", async r => {
+  const db = await legacyDatabase(r, "Legacy title bug", [{ name: "Name", type: "title" }, { name: "Stage", type: "select", options: [{ name: "Idea" }] }]);
+  const row = await legacyRow(r, db, { Name: "Sales analytics", Stage: "Idea" }, ZERO_WIDTH);
+  const res = await r.call("update_database_row", { docId: db.docId, databaseBlockId: db.databaseBlockId, rowBlockId: row.rowBlockId, cells: { title: "Sales analytics" } });
+  const [after] = await nativeRows(r, db.id);
+  r.output("update_database_row", { isError: res.isError, payload: res.payload });
+  r.output("row_after", { linkedDocId: after?.linkedDocId, titleDeltas: after?.titleDeltas });
+  r.assert(!res.isError, `update_database_row failed: ${JSON.stringify(res.payload).slice(0, 300)}`);
+  r.assert(same(linkedPageIds(after?.titleDeltas), [row.docId]), `row text lost its LinkedPage to ${row.docId}: ${JSON.stringify(after?.titleDeltas)}`);
+});
+
+await run.check("N20-legacy-title-on-native-row", "AC6/spec 5: update_database_row cells.title on a contract row (native title, linked page) keeps the LinkedPage", async r => {
+  const db = r.need(f.scratch, "scratch database"), row = r.need(f.scratchRow, "scratch row");
+  const [before] = (await nativeRows(r, db.data_source_id)).filter(x => x.linkedDocId === row.id);
+  r.need(before, "scratch row block");
+  const { docId, databaseBlockId } = legacyRef(db.data_source_id);
+  const res = await r.call("update_database_row", { docId, databaseBlockId, rowBlockId: before.rowBlockId, cells: { title: "Sales analytics" } });
+  const [after] = (await nativeRows(r, db.data_source_id)).filter(x => x.rowBlockId === before.rowBlockId);
+  r.output("update_database_row", { isError: res.isError, payload: res.payload });
+  r.output("row_after", { linkedDocId: after?.linkedDocId, titleDeltas: after?.titleDeltas });
+  r.assert(!res.isError, `update_database_row failed: ${JSON.stringify(res.payload).slice(0, 300)}`);
+  r.assert(same(linkedPageIds(after?.titleDeltas), [row.id]), `row text lost its LinkedPage to ${row.id}: ${JSON.stringify(after?.titleDeltas)}`);
+});
+
+await run.check("L01-repair-promotes-title", "AC4/spec 4: update_properties Name type title makes Name the native title column and every view header", async r => {
+  const db = r.need(f.legacy, "legacy copy");
+  const res = await r.call("affine_update_data_source", promoteName(db.id));
+  r.output("result", res.payload);
+  f.repair = r.ok(res, "promote Name to title");
+  const schema = await schemaOf(r, db.id);
+  const native = await nativeColumns(r, db.id);
+  const nameId = f.legacyBefore.columns.find(c => c.name === "Name").id;
+  r.output("after", { titles: Object.keys(schema).filter(n => schema[n].type === "title"), titleColumnId: native.titleColumnId, headers: native.views.map(v => v.header) });
+  r.assert(same(Object.keys(schema).filter(n => schema[n].type === "title"), ["Name"]), "Name is not the only title property");
+  r.assert(schema.Name.id === nameId, `Name column id changed from ${nameId} to ${schema.Name.id}`);
+  r.assert(native.titleColumnId === nameId, `native titleColumnId is ${native.titleColumnId}`);
+  for (const v of native.views) r.assert(v.header?.titleColumn === nameId, `view "${v.name}" header.titleColumn is ${v.header?.titleColumn}`);
+});
+
+await run.check("L02-repair-keeps-ids", "AC4/spec 4: the repair keeps the database, column, option, row and linked doc IDs", async r => {
+  const db = r.need(f.legacy, "legacy copy");
+  r.need(f.repair, "repair result");
+  const before = f.legacyBefore, after = await snapshot(r, db.id);
+  r.output("after", after);
+  r.assert(f.repair.data_source_id === db.id, `repair returned data_source_id ${f.repair.data_source_id}, expected ${db.id}`);
+  r.assert(same(after.columns.map(c => `${c.name}:${c.id}`), before.columns.map(c => `${c.name}:${c.id}`)), "column ids or order changed");
+  r.assert(same(optionIds(after.columns), optionIds(before.columns)), "option ids changed or an option was lost");
+  r.assert(same(after.rows.map(x => x.rowBlockId), before.rows.map(x => x.rowBlockId)), "row block ids changed");
+  r.assert(same(after.rows.map(x => x.linkedDocId), before.rows.map(x => x.linkedDocId)), `linked doc ids changed: ${JSON.stringify(after.rows.map(x => x.linkedDocId))}`);
+});
+
+await run.check("L03-repair-row-linked-page", "AC4/spec 4: the repaired row is a linked page titled with the old Name cell", async r => {
+  const db = r.need(f.legacy, "legacy copy");
+  r.need(f.repair, "repair result");
+  const rows = await rowsOf(r, db.id);
+  const doc = await r.tool("affine_fetch", { id: f.legacyRow.docId }, SHAPES.fetch_page, "fetch repaired row doc");
+  const [native] = await nativeRows(r, db.id);
+  r.output("after", { row_ids: rows.map(x => x.id), doc_title: doc.title, titleDeltas: native?.titleDeltas });
+  r.assert(same(rows.map(x => x.id), [f.legacyRow.docId]), `query returned ${JSON.stringify(rows.map(x => x.id))}, expected the linked doc`);
+  r.assert(doc.title === sourceRow.Name, `row doc title is ${JSON.stringify(doc.title)}, expected ${JSON.stringify(sourceRow.Name)}`);
+  r.assert(same(linkedPageIds(native?.titleDeltas), [f.legacyRow.docId]), `row text is not the LinkedPage reference: ${JSON.stringify(native?.titleDeltas)}`);
+});
+
+await run.check("L04-repair-values-intact", "AC4: after the repair every one of the row's 16 values reads back as the source", async r => {
+  const db = r.need(f.legacy, "legacy copy");
+  r.need(f.repair, "repair result");
+  const [row] = await rowsOf(r, db.id);
+  r.need(row, "repaired row");
+  const wrong = names.filter(name => !same(readValue(types[name], row.properties[name]), sortedIfList(types[name], sourceRow[name])))
+    .map(name => `${name}=${JSON.stringify(row.properties[name])}`.slice(0, 200));
+  r.output("wrong_values", wrong);
+  r.assert(!wrong.length, `values differ from the source: ${wrong.join("; ")}`);
+});
+
+await run.check("L05-repair-colors", "AC2/AC4/spec 4: option colors repaired by id keep every option id and store the AFFiNE color", async r => {
+  const db = r.need(f.legacy, "legacy copy");
+  const schema = await schemaOf(r, db.id);
+  const update_properties = Object.fromEntries(optionProps.map(p => [p.name, {
+    options: p.options.map(o => ({ id: schema[p.name].options.find(x => x.name === o.name)?.id, name: o.name, color: o.color })),
+  }]));
+  r.input("update_properties", update_properties);
+  const out = await r.tool("affine_update_data_source", { data_source_id: db.id, update_properties }, SHAPES.update_data_source);
+  r.output("warnings", out.warnings);
+  const columns = (await nativeColumns(r, db.id)).columns;
+  const read = await schemaOf(r, db.id);
+  const wrong = [];
+  for (const p of optionProps)
+    for (const o of p.options) {
+      const stored = columns.find(c => c.name === p.name)?.options.find(x => x.value === o.name);
+      const back = read[p.name].options.find(x => x.name === o.name);
+      if (stored?.color !== tagVar(o.color)) wrong.push(`${p.name}.${o.name} stored ${stored?.color}`);
+      if (back?.color !== readBack(o.color)) wrong.push(`${p.name}.${o.name} reads ${back?.color}`);
+    }
+  r.assert(same(optionIds(columns), optionIds(f.legacyBefore.columns)), "option ids changed or an option was lost");
+  r.output("wrong", wrong);
+  r.assert(!wrong.length, `${wrong.length} colors wrong: ${wrong.slice(0, 6).join("; ")}`);
+  r.assert((out.warnings ?? []).some(w => w.code === "color_fallback" && w.message.includes("Door & offline")), "no color_fallback warning for the brown option");
+});
+
+await run.check("L06-repair-view-rename", "AC3/AC4: the legacy Table View renamed through update_view shows Default view after a reload", async r => {
+  const db = r.need(f.legacy, "legacy copy");
+  const [view] = await viewsOf(r, db.id);
+  r.need(view, "legacy view");
+  await r.tool("affine_update_view", { view_id: view.view_id, name: fixture.view.name }, SHAPES.update_view);
+  const views = await afterReload(r, async call => (await call("affine_list_views", { database_id: db.id })).results);
+  r.output("views", views.map(v => v.name));
+  r.assert(same(views.map(v => v.name), [fixture.view.name]), `views are ${JSON.stringify(views.map(v => v.name))}`);
+});
+
+await run.check("L07-repair-idempotent", "spec 4: running the repair again changes nothing and returns no warnings", async r => {
+  const db = r.need(f.legacy, "legacy copy");
+  r.need(f.repair, "repair result");
+  const before = await snapshot(r, db.id);
+  const out = await r.tool("affine_update_data_source", promoteName(db.id), SHAPES.update_data_source, "repeat the repair");
+  const after = await snapshot(r, db.id);
+  r.output("warnings", out.warnings);
+  r.assert(!(out.warnings ?? []).length, `second run warned: ${JSON.stringify(out.warnings)}`);
+  r.assert(same(before, after), "second run changed the database");
+});
+
+await run.check("L08-repair-edge-rows", "spec 4 edges: an unlinked row gets a new page, an empty Name becomes Untitled with a warning, a differing doc title is kept with a warning", async r => {
+  r.need(workspaceId, "workspace");
+  const db = await legacyDatabase(r, "Legacy edge rows", [{ name: "Name", type: "title" }, { name: "Stage", type: "select", options: [{ name: "Idea" }, { name: "Live" }] }]);
+  const unlinked = await legacyRow(r, db, { Name: "Draft feature", Stage: "Idea" });
+  const empty = await legacyRow(r, db, { Name: "", Stage: "Live" });
+  const differs = await legacyRow(r, db, { Name: "Kept name", Stage: "Idea" }, "Doc title differs");
+  const res = await r.call("affine_update_data_source", promoteName(db.id));
+  r.output("result", res.payload);
+  const out = r.ok(res, "promote Name on the edge database");
+  const warnings = out.warnings ?? [];
+  const rows = await nativeRows(r, db.id);
+  const byBlock = Object.fromEntries(rows.map(x => [x.rowBlockId, x]));
+  const titleOf = async id => (await r.tool("affine_fetch", { id }, SHAPES.fetch_page, `fetch ${id}`)).title;
+  r.assert(rows.length === 3 && [unlinked, empty, differs].every(x => byBlock[x.rowBlockId]), "a row block was lost or replaced");
+  const newDoc = r.need(byBlock[unlinked.rowBlockId].linkedDocId, "unlinked row's new page");
+  r.assert((await titleOf(newDoc)) === "Draft feature", "the unlinked row's new page is not titled Draft feature");
+  const emptyDoc = r.need(byBlock[empty.rowBlockId].linkedDocId, "empty-name row's new page");
+  r.assert((await titleOf(emptyDoc)) === "Untitled", "the empty-name row's page is not titled Untitled");
+  r.assert(warnings.some(w => w.message.includes(empty.rowBlockId) || w.message.includes(emptyDoc)), `no warning names the empty-name row: ${JSON.stringify(warnings)}`);
+  r.assert(byBlock[differs.rowBlockId].linkedDocId === differs.docId, "the linked row lost its doc");
+  r.assert((await titleOf(differs.docId)) === "Doc title differs", "the existing doc title was overwritten");
+  r.assert(warnings.some(w => w.message.includes(differs.rowBlockId) || w.message.includes(differs.docId)), `no warning names the row whose title differs: ${JSON.stringify(warnings)}`);
+  const stages = (await rowsOf(r, db.id)).map(x => readValue("select", x.properties.Stage)).sort();
+  r.assert(same(stages, ["Idea", "Idea", "Live"]), `Stage values changed: ${JSON.stringify(stages)}`);
+  f.edge = db;
+});
+
+await run.check("L09-repair-guards", "spec 4 edges: promotion with a title already present, promotion of a select, and any other type change are validation_error", async r => {
+  const scratch = r.need(f.scratch, "scratch database");
+  const db = await legacyDatabase(r, "Legacy guards", [{ name: "Name", type: "title" }, { name: "Stage", type: "select", options: [{ name: "Idea" }] }]);
+  r.error(await r.call("affine_update_data_source", { data_source_id: scratch.data_source_id, update_properties: { Notes: { type: "title" } } }), "validation_error", "promote with a title present");
+  r.error(await r.call("affine_update_data_source", { data_source_id: db.id, update_properties: { Stage: { type: "title" } } }), "validation_error", "promote a select");
+  r.error(await r.call("affine_update_data_source", { data_source_id: db.id, update_properties: { Name: { type: "number" } } }), "validation_error", "rich_text to number");
+  const native = await nativeColumns(r, db.id);
+  r.assert(native.titleColumnId === null && native.columns.find(c => c.name === "Stage").type === "select", "a refused promotion changed the database");
+});
+
+// ---------- AC5: pages ----------
+
+const NESTED = "- Level one\n  - Level two\n    - Level three\n";
+const HTML_LINE = '<div class="note">Hello <b>world</b></div>';
+const PAGE_MD = `Intro paragraph.\n\n${NESTED}\n${HTML_LINE}\n\nTail paragraph.\n`;
+const indentOf = (markdown, text) => markdown.split("\n").find(line => line.includes(text))?.match(/^\s*/)[0].length ?? null;
+async function pageChecks(r, id, warnings) {
+  const markdown = (await r.tool("affine_fetch", { id }, SHAPES.fetch_page)).markdown;
+  r.output("markdown", markdown);
+  r.output("warnings", warnings);
+  const levels = ["Level one", "Level two", "Level three"].map(text => indentOf(markdown, text));
+  return { markdown, levels };
+}
+
+await run.check("P01-nested-list-levels", "AC5/spec 6: create_pages keeps a three-level nested list as native nesting", async r => {
+  r.need(f.root, "root page");
+  const out = await r.tool("affine_create_pages", { parent: { page_id: f.root.id }, pages: [page("Nested and HTML", PAGE_MD)] }, SHAPES.create_pages);
+  f.mixedPage = out.pages[0]; f.mixedWarnings = out.warnings;
+  const { levels } = await pageChecks(r, f.mixedPage.id, out.warnings);
+  r.assert(levels.every(n => n !== null) && levels[0] < levels[1] && levels[1] < levels[2], `list indents are ${JSON.stringify(levels)}, expected three increasing levels`);
+  const kids = id => collectAll(r, "affine_get_block_children", { block_id: id });
+  const find = (blocks, text) => blocks.find(b => JSON.stringify(b.content ?? b).includes(text));
+  const one = find(await kids(f.mixedPage.id), "Level one");
+  const two = one && find(await kids(one.id), "Level two");
+  const three = two && find(await kids(two.id), "Level three");
+  r.assert(three, `native nesting stops at ${three ? 3 : two ? 2 : one ? 1 : 0} levels`);
+});
+
+await run.check("P02-html-block-warning", "AC5/spec 6: an HTML block is kept as an html code block with one unsupported_markdown warning naming it", async r => {
+  const pg = r.need(f.mixedPage, "nested and HTML page");
+  const { markdown } = await pageChecks(r, pg.id, f.mixedWarnings);
+  const hits = (f.mixedWarnings ?? []).filter(w => w.code === "unsupported_markdown");
+  r.assert(hits.length === 1 && hits[0].message.includes("HTML block") && hits[0].message.includes(HTML_LINE), `unsupported_markdown warnings: ${JSON.stringify(f.mixedWarnings)}`);
+  r.assert(markdown.includes(`\`\`\`html\n${HTML_LINE}\n\`\`\``), "the HTML block is not kept as an html code block");
+  r.assert(markdown.includes("Tail paragraph."), "content after the HTML block was dropped");
+});
+
+await run.check("P03-update-page-same", "AC5/spec 6: update_page replace_content keeps the three levels and warns for the HTML block", async r => {
+  r.need(f.root, "root page");
+  const [pg] = (await r.tool("affine_create_pages", { parent: { page_id: f.root.id }, pages: [page("Replaced page", "Placeholder.\n")] }, SHAPES.create_pages)).pages;
+  const out = await r.tool("affine_update_page", { page_id: pg.id, command: "replace_content", new_str: PAGE_MD }, SHAPES.update_page);
+  const { markdown, levels } = await pageChecks(r, pg.id, out.warnings);
+  r.assert(levels.every(n => n !== null) && levels[0] < levels[1] && levels[1] < levels[2], `list indents are ${JSON.stringify(levels)}`);
+  r.assert((out.warnings ?? []).filter(w => w.code === "unsupported_markdown" && w.message.includes("HTML block")).length === 1, `warnings: ${JSON.stringify(out.warnings)}`);
+  r.assert(markdown.includes(`\`\`\`html\n${HTML_LINE}\n\`\`\``), "the HTML block is not kept as an html code block");
+});
+
+// The UI script opens these two databases and compares the DOM with this expected state.
+if (f.source && f.legacy) {
+  const optionTags = Object.fromEntries(optionProps.map(p => [p.name, p.options.map(o => ({ name: o.name, notion: o.color, tag: AFFINE_TAG[o.color] }))]));
+  const idsFile = path.join(process.env.RECEIPTS_DIR ? path.resolve(process.env.RECEIPTS_DIR) : tmpdir(), "notion-migration-ids.json");
+  writeFileSync(idsFile, `${JSON.stringify({
+    workspace_id: workspaceId,
+    databases: [
+      { label: "migrated", doc_id: f.sourceHost.id, block_id: f.source.data_source_id.split(":")[1], view_name: VIEW_EDIT.name, columns: editedOrder, hidden: VIEW_EDIT.hidden, title_column: "Name", row_title: sourceRow.Name, row_values: sourceRow, options: optionTags },
+      { label: "repaired", doc_id: f.legacy.docId, block_id: f.legacy.databaseBlockId, view_name: fixture.view.name, columns: names, hidden: [], title_column: "Name", row_title: sourceRow.Name, row_values: sourceRow, options: optionTags },
+    ],
+  }, null, 2)}\n`);
+  console.log(`ids ${idsFile}`);
+}
+
+process.exit(await run.finish({ workspaceId }));
