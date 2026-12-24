@@ -72,7 +72,7 @@ Prompt example:
 
 > Show me documents related to onboarding, rename the outdated title, and make sure the page has the `Onboarding` tag.
 
-## 4. Append content or replace the main note
+## 4. Append content or replace the page body
 
 Use when:
 
@@ -83,7 +83,7 @@ Typical tool sequence:
 
 1. `read_doc`
 2. `append_block` or `append_markdown`
-3. `replace_doc_with_markdown` only when you intend to overwrite the main note
+3. `replace_doc_with_markdown` only when you intend to replace the page body
 
 Prompt example:
 

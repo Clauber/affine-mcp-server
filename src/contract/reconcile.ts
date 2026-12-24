@@ -8,7 +8,7 @@ import {
   newBlock,
   pageFor,
   pageNote,
-  type ContractSession,
+  type MarkdownSession,
 } from "../affine/contractSession.js";
 import { invalid, type Warning } from "./errors.js";
 import { parentLinkMarker, preserveToken, preserveTokenPattern } from "./keys.js";
@@ -50,7 +50,7 @@ const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
     ? rows.includes(p.row) && columns.includes(p.column)
     : (p.axis === "rows" ? rows : columns).includes(p.id);
 
-function parsedDocument(session: ContractSession, markdown: string, preservedTokens?: ReadonlySet<string>) {
+function parsedDocument(session: MarkdownSession, markdown: string, preservedTokens?: ReadonlySet<string>) {
   const doc = new Y.Doc({ guid: crypto.randomUUID() }),
     blocks = doc.getMap<Y.Map<any>>("blocks");
   try {
@@ -250,7 +250,7 @@ function maskProtected(markdown: string, protectedNodes: ProtectedSpan[]) {
   return pieces.join("");
 }
 
-function ownDocument(session: ContractSession, node: MarkdownSpan) {
+function ownDocument(session: MarkdownSession, node: MarkdownSpan) {
   const indent = node.ownMarkdown.match(/^ */)?.[0].length ?? 0;
   let own = node.ownMarkdown
     .split("\n")
@@ -338,16 +338,18 @@ function pageReferences(block: Y.Map<any>) {
 }
 
 function operationPlan(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   rendered: RenderedMarkdown,
   markdown: string,
   protectedNodes: ProtectedSpan[],
   replacing: boolean,
+  built?: Y.Doc,
 ) {
   const blocks = doc.getMap<Y.Map<any>>("blocks");
-  const parsed = parsedDocument(session, maskProtected(markdown, protectedNodes), new Set(protectedNodes.map((p) => p.token)));
+  const parsed =
+    built ?? parsedDocument(session, maskProtected(markdown, protectedNodes), new Set(protectedNodes.map((p) => p.token)));
   try {
     const source = parsed.getMap<Y.Map<any>>("blocks"),
       next = markdownOf(session, parsed, docId);
@@ -363,6 +365,13 @@ function operationPlan(
       });
     // Each mask token survives parsing as the block text, so it restores exactly one native block.
     const nextRoots = restore(next.roots);
+    // Blocks another writer built carry no protected tokens, so an opaque block matches one with the same Markdown.
+    const keyOpaque = (nodes: MarkdownSpan[]): void =>
+      nodes.forEach((node) => {
+        if (node.opaque) node.key = node.markdown;
+        keyOpaque(node.children);
+      });
+    if (built) [rendered.roots, nextRoots].forEach(keyOpaque);
     const operations: Operation[] = [];
     const existingNote = findNote(blocks),
       rootNoteId = existingNote?.get("sys:id") ?? crypto.randomUUID();
@@ -719,12 +728,12 @@ function operationPlan(
     references(nextRoots);
     return { operations, losses, removed, referencedPages, rewritten };
   } finally {
-    parsed.destroy();
+    if (!built) parsed.destroy();
   }
 }
 
 function guardChildContent(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   rendered: RenderedMarkdown,
@@ -765,7 +774,7 @@ function guardChildContent(
 }
 
 function reconcileMarkdown(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   transform: (
@@ -776,6 +785,8 @@ function reconcileMarkdown(
     warnings: Warning[];
     protectedNodes?: ProtectedSpan[];
     replacing?: boolean;
+    /** The new blocks, already built by another writer; markdown is then their rendering. */
+    built?: Y.Doc;
   },
   allowDeleting = false,
 ) {
@@ -785,7 +796,7 @@ function reconcileMarkdown(
   const { markdown, warnings } = transformed;
   if (markdown === rendered.markdown) return warnings;
   // Rendered Markdown escapes raw HTML, so an HTML block in the new Markdown came from this edit.
-  warnings.push(...unsupportedMarkdownWarnings(markdown));
+  if (!transformed.built) warnings.push(...unsupportedMarkdownWarnings(markdown));
   const { operations, losses, removed, referencedPages, rewritten } = operationPlan(
     session,
     docId,
@@ -794,6 +805,7 @@ function reconcileMarkdown(
     markdown,
     transformed.protectedNodes ?? protectedNodes,
     transformed.replacing ?? false,
+    transformed.built,
   );
   guardChildContent(
     session,
@@ -818,12 +830,23 @@ function reconcileMarkdown(
           : " Edit around the annotated text or use replace_content with allow_deleting_content and user_confirmed."),
     );
   warnings.push(...[...losses].map(describe).map((message) => ({ code: "native_state_dropped", message })));
+  const blocks = doc.getMap<Y.Map<any>>("blocks"),
+    existed = new Set(blocks.keys());
   doc.transact(() => {
     for (const operation of operations) operation();
-    warnings.push(...layoutColumns(doc.getMap("blocks")));
+    warnings.push(...layoutColumns(blocks));
   });
+  // A link to a block of this page that the edit removed no longer reaches its target.
+  const broken = new Set<string>();
+  for (const [id, block] of blocks)
+    for (const value of block.values())
+      if (value instanceof Y.Text)
+        for (const { attributes } of value.toDelta() as { attributes?: Record<string, any> }[])
+          for (const target of attributes?.reference?.pageId === docId ? (attributes.reference.params?.blockIds ?? []) : [])
+            if (existed.has(target) && !blocks.has(target))
+              broken.add(`Block "${id}" links to block "${target}", which this edit removed.`);
+  for (const message of broken) warnings.push({ code: "native_state_dropped", message });
   // The native-state guard: a rewritten block that lost state the plan did not report still warns.
-  const blocks = doc.getMap<Y.Map<any>>("blocks");
   for (const [id, before] of rewritten) {
     const block = blocks.get(id),
       reported = losses.get(id)?.state ?? new Set<string>(),
@@ -835,14 +858,14 @@ function reconcileMarkdown(
   return warnings;
 }
 
-export function editContent(session: ContractSession, docId: string, doc: Y.Doc, updates: ContentUpdate[]) {
+export function editContent(session: MarkdownSession, docId: string, doc: Y.Doc, updates: ContentUpdate[]) {
   return reconcileMarkdown(session, docId, doc, (rendered, protectedNodes) =>
     applyStringEdits(rendered.markdown, protectedNodes, updates),
   );
 }
 
 export function insertAfterSelection(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   selection: string,
@@ -862,7 +885,7 @@ export function insertAfterSelection(
 }
 
 export function replaceMarkdown(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   markdown: string,
@@ -902,5 +925,19 @@ export function replaceMarkdown(
       return { markdown, warnings: [], protectedNodes: kept, replacing: true };
     },
     allowDeleting,
+  );
+}
+
+/**
+ * The page body becomes the blocks another writer, the legacy Markdown importer, built in `built`. Unchanged
+ * blocks keep their IDs and native state. The legacy tool is destructive, so every loss is a warning.
+ */
+export function replaceWithBlocks(session: MarkdownSession, docId: string, doc: Y.Doc, built: Y.Doc) {
+  return reconcileMarkdown(
+    session,
+    docId,
+    doc,
+    () => ({ markdown: markdownOf(session, built, docId).markdown, warnings: [], protectedNodes: [], replacing: true, built }),
+    true,
   );
 }

@@ -44,8 +44,11 @@ function listStarts(rootBlockIds: string[], blocksById: Map<string, MarkdownRend
       if (!block) continue;
       const continues = previous?.flavour === "affine:list" && previous.type === "numbered";
       if (block.flavour === "affine:list" && block.type === "numbered" && !continues && typeof block.order === "number" && block.order !== 1) {
-        // Top-level blocks are already joined with blank lines.
-        const blankBefore = previous ? previous.flavour !== "affine:list" && parent !== undefined : parent?.flavour === "affine:list";
+        // Top-level blocks are already joined with blank lines. A list starting above 1 cannot interrupt a
+        // paragraph, so a list item's or plain paragraph's first child list needs one too.
+        const blankBefore = previous
+          ? previous.flavour !== "affine:list" && parent !== undefined
+          : parent?.flavour === "affine:list" || (parent?.flavour === "affine:paragraph" && !/^(h[1-6]|quote)$/.test(parent.type ?? ""));
         starts.set(id, { number: block.order, blankBefore });
       }
       previous = block;
@@ -492,14 +495,13 @@ function renderBlock(
       }
 
       const childContainer = container === "callout" || type !== "quote" ? container : "quote";
+      lines = lines.filter(line => line.length > 0);
       for (const childId of children) {
-        const child = renderBlock(childId, listIndent, state, childContainer);
-        if (child.lines.length > 0) {
-          lines.push(...child.lines);
-        }
+        const blankBefore = state.listStarts.get(childId)?.blankBefore;
+        lines.push(...renderBlock(childId, listIndent, state, childContainer).lines.filter((line, i) => line.length > 0 || (blankBefore && i === 0)));
       }
 
-      return { lines: lines.filter(line => line.length > 0), isList: false };
+      return { lines, isList: false };
     }
 
     case "affine:list": {

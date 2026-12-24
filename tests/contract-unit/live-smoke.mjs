@@ -482,10 +482,78 @@ try {
   assert.match(JSON.stringify(refused.content), /strict=true refused a replacement that would drop native state.*native_state_dropped/);
   assert.equal(await exported(stateRef), beforeRefusal, "a refused strict replacement changes nothing");
   assert.equal((await withParagraph(paragraphState))[0], "center");
+  // The edited paragraph keeps its block, alignment and background; the comment on deleted characters is reported.
   const dropped = await call("replace_doc_with_markdown", { ...stateRef, markdown: "Changed text" });
   assert.equal(dropped.lossy, true);
-  assert.ok(dropped.warnings.some((w) => /^native_state_dropped: Block ".+" lost .*prop:textAlign/.test(w)), JSON.stringify(dropped.warnings));
+  assert.ok(dropped.warnings.some((w) => /^native_state_dropped: Block ".+" would lose .*comment-smoke/.test(w)), JSON.stringify(dropped.warnings));
+  assert.deepEqual((await withParagraph(paragraphState)).slice(0, 2), ["center", "red"]);
   console.log(JSON.stringify({ ok: true, check: "aek415-round6-legacy-replace-state-and-list-start" }));
+  // AEK-415 round 7: legacy replacement goes through the reconciler, so state stays with its own block.
+  const withDoc = async (docId, fn, write = false) => {
+    const s = await ContractSession.open(gql, workspace_id);
+    try {
+      const { blocks } = await s.load(docId);
+      const value = fn(blocks);
+      if (write) await s.save(docId);
+      return value;
+    } finally {
+      s.close();
+    }
+  };
+  const paragraphsIn = (blocks) => [...blocks.values()].filter((b) => b.get("sys:flavour") === "affine:paragraph");
+  const sectionsOf = (blocks) => {
+    const note = [...blocks.values()].find((b) => b.get("sys:flavour") === "affine:note");
+    let heading = null;
+    return note.get("sys:children").toArray().map((id) => blocks.get(id)).flatMap((b) => {
+      if (b.get("prop:type") === "h2") return (heading = b.get("prop:text").toString()), [];
+      // Markdown cannot hold an empty paragraph, so the identical replacement keeps one where it was.
+      return b.get("prop:text").length ? [[heading, b.get("prop:text").toDelta()]] : [];
+    });
+  };
+  // N1: an identical replacement and a dropped section keep a comment on the duplicate paragraph it marks.
+  const duplicates = "## First\n\nRepeated text\n\n## Second\n\nRepeated text";
+  const dupRef = { workspaceId: workspace_id, docId: (await call("create_doc_from_markdown", { workspaceId: workspace_id, title: "Duplicates", markdown: duplicates })).docId };
+  await withDoc(dupRef.docId, (blocks) => paragraphsIn(blocks).filter((b) => b.get("prop:text").toString() === "Repeated text")[1].get("prop:text").format(0, 8, { "comment-second": true }), true);
+  const marked = [{ insert: "Repeated", attributes: { "comment-second": true } }, { insert: " text" }];
+  const sameDup = await call("replace_doc_with_markdown", { ...dupRef, markdown: duplicates, strict: true });
+  assert.deepEqual(await withDoc(dupRef.docId, sectionsOf), [["First", [{ insert: "Repeated text" }]], ["Second", marked]]);
+  assert.equal(sameDup.lossy, false, JSON.stringify(sameDup));
+  assert.deepEqual(sameDup.warnings, []);
+  const dropFirst = await call("replace_doc_with_markdown", { ...dupRef, markdown: "## Second\n\nRepeated text", strict: true });
+  assert.equal(dropFirst.lossy, false, JSON.stringify(dropFirst));
+  assert.deepEqual(await withDoc(dupRef.docId, sectionsOf), [["Second", marked]]);
+  // N3: a block link into the page keeps its target through an identical replacement; removing the target warns.
+  const linkRef = { workspaceId: workspace_id, docId: (await call("create_doc_from_markdown", { workspaceId: workspace_id, title: "Block link", markdown: "Target paragraph\n\nLink holder" })).docId };
+  const targetId = await withDoc(linkRef.docId, (blocks) => {
+    const [target, holder] = ["Target paragraph", "Link holder"].map((text) => paragraphsIn(blocks).find((b) => b.get("prop:text").toString() === text));
+    holder.get("prop:text").insert(0, " ", { reference: { type: "LinkedPage", pageId: linkRef.docId, params: { blockIds: [target.get("sys:id")] } } });
+    return target.get("sys:id");
+  }, true);
+  const linkMarkdown = await exported(linkRef);
+  const sameLink = await call("replace_doc_with_markdown", { ...linkRef, markdown: linkMarkdown, strict: true });
+  assert.ok(await withDoc(linkRef.docId, (blocks) => blocks.has(targetId)), "the identical replacement kept the link target");
+  assert.equal(sameLink.lossy, false, JSON.stringify(sameLink));
+  assert.deepEqual(sameLink.warnings, []);
+  const withoutTarget = await call("replace_doc_with_markdown", { ...linkRef, markdown: linkMarkdown.split("\n\n").slice(1).join("\n\n") });
+  assert.equal(withoutTarget.lossy, true);
+  assert.ok(withoutTarget.warnings.some((w) => w.startsWith("native_state_dropped:") && w.includes(targetId)), JSON.stringify(withoutTarget.warnings));
+  // N2: moving a column group keeps the background of the text it passes.
+  const {
+    pages: [moved],
+  } = await call("affine_create_pages", {
+    parent: { page_id: hub.id },
+    pages: [{ properties: { title: { title: [{ text: { content: "Column move" } }] } }, content_markdown: "Before\n\nMiddle\n\n<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>\n\nAfter\n\nTail\n" }],
+  });
+  const noteOf = (blocks, text) => [...blocks.values()].find((b) => b.get("sys:flavour") === "affine:note" && b.get("sys:children").toArray().some((id) => blocks.get(id)?.get("prop:text")?.toString() === text));
+  await withDoc(moved.id, (blocks) => {
+    noteOf(blocks, "Middle").set("prop:background", "red");
+    noteOf(blocks, "After").set("prop:background", "blue");
+  }, true);
+  const movedMarkdown = (await call("affine_fetch", { id: moved.id })).markdown;
+  const columns = movedMarkdown.slice(movedMarkdown.indexOf("<columns>"), movedMarkdown.indexOf("</columns>") + 10);
+  await call("affine_update_page", { page_id: moved.id, command: "update_content", content_updates: [{ old_str: `Middle\n\n${columns}`, new_str: `${columns}\n\nMiddle` }] });
+  assert.deepEqual(await withDoc(moved.id, (blocks) => ["Middle", "After"].map((text) => noteOf(blocks, text).get("prop:background"))), ["red", "blue"]);
+  console.log(JSON.stringify({ ok: true, check: "aek415-round7-reconciled-legacy-replace-and-column-moves" }));
   console.log(JSON.stringify({ ok: true, contractTools: 30, workspace_id }));
 } finally {
   await client.close();

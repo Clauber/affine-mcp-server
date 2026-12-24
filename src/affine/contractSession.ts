@@ -283,3 +283,6 @@ export class ContractSession {
     this.socket.disconnect();
   }
 }
+
+/** What page Markdown rendering and reconciliation use from a session; page titles are optional. */
+export type MarkdownSession = Pick<ContractSession, "ref" | "format" | "resolveFile"> & Partial<Pick<ContractSession, "pages">>;
