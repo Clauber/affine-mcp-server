@@ -169,9 +169,14 @@ of its label reports.
 through the same reconciliation as `affine_update_page`. The legacy importer
 builds the new blocks, and each block whose content is unchanged keeps its ID
 and native state, such as comments, alignment, backgrounds and block links that
-point at it. A repeated block is matched within its own section. An identical
-replacement changes nothing. Every native state the replacement drops, including
-a block link whose target it removes, gets a `native_state_dropped:` warning
+point at it. A repeated block is matched within its own section. An annotated
+block whose text and neighbours repeat keeps its state only where its place is
+certain; otherwise the warning says its place is ambiguous. Text that moves into
+a note with another background warns that it loses its note background. An
+identical replacement changes nothing, and `allowEmpty: true` with empty
+Markdown clears a body of empty paragraphs. Every native state the replacement
+drops, including a block link whose target it removes, gets a
+`native_state_dropped:` warning
 naming the block, the result reports `lossy: true`, and `strict: true` refuses
 the replacement before writing.
 

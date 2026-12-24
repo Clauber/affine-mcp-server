@@ -121,19 +121,27 @@ function orderedMatches<T>(
   return matches;
 }
 
-export function siblingMatches(old: MarkdownSpan[], nodes: MarkdownSpan[]) {
+const count = (values: string[]) => values.reduce((n, v) => n.set(v, (n.get(v) ?? 0) + 1), new Map<string, number>());
+
+/**
+ * Pairs new sibling blocks with old ones. With `stateful`, a block that carries native state and whose text
+ * and neighbour repeat keeps a partner only where its place is certain; `ambiguous` lists those left without
+ * one, whose state the caller reports.
+ */
+export function siblingMatches(old: MarkdownSpan[], nodes: MarkdownSpan[], stateful?: (node: MarkdownSpan) => boolean) {
   const matches = new Map<number, MarkdownSpan>();
   const oldValues = old.map(normalized),
     newValues = nodes.map(normalized);
-  const count = (values: string[]) => values.reduce((n, v) => n.set(v, (n.get(v) ?? 0) + 1), new Map<string, number>());
   const oldCount = count(oldValues),
     newCount = count(newValues);
   const repeated = (value: string) => (oldCount.get(value) ?? 0) > 1 || (newCount.get(value) ?? 0) > 1;
   // A repeated block is told apart by its section: a heading by the block it leads, others by the block before.
   const keyed = (values: string[]) =>
     values.map((v, i) => (repeated(v) ? v + "\0" + (values[/^affine:paragraph\n#{1,6} /.test(v) ? i + 1 : i - 1] ?? "") : v));
+  const oldKeys = keyed(oldValues),
+    newKeys = keyed(newValues);
   // Myers gives an LCS within the shared distance bound; over-bound middles have no exact anchors.
-  const anchors = orderedMatches(keyed(oldValues), keyed(newValues), (a, b) => a === b);
+  const anchors = orderedMatches(oldKeys, newKeys, (a, b) => a === b);
   const anchoredOld = new Set(anchors.map(([i]) => i)),
     anchoredNew = new Set(anchors.map(([, j]) => j));
   const freeOld = count(oldValues.filter((_, i) => !anchoredOld.has(i))),
@@ -279,7 +287,160 @@ export function siblingMatches(old: MarkdownSpan[], nodes: MarkdownSpan[]) {
     oldStart = oldAnchor + 1;
     nextStart = nextAnchor + 1;
   }
-  return matches;
+  const ambiguous = stateful
+    ? placeAmbiguousState(old, nodes, { oldValues, newValues, oldKeys, newKeys, oldCount, newCount }, matches, stateful)
+    : [];
+  return { matches, ambiguous };
+}
+
+/**
+ * Any finite context can repeat, so a block with native state whose key (text plus neighbour) repeats keeps
+ * a partner only where its place is certain. A landmark is a block whose text is unique on both sides, or the
+ * list start. The certain place is the same offset after the block's nearest preceding landmark across an
+ * identical run, or the one copy of its text between that landmark and the next on both sides. Sections run
+ * forward from a heading, so a place is never measured from the end, where an inserted heading can sit
+ * between. A block that
+ * another copy took its place from moves there. One without a certain place gets no partner and is returned.
+ * Unannotated copies stay matched freely, and a copy displaced here takes a free copy of the same text.
+ */
+function placeAmbiguousState(
+  old: MarkdownSpan[],
+  nodes: MarkdownSpan[],
+  values: {
+    oldValues: string[];
+    newValues: string[];
+    oldKeys: string[];
+    newKeys: string[];
+    oldCount: Map<string, number>;
+    newCount: Map<string, number>;
+  },
+  matches: Map<number, MarkdownSpan>,
+  stateful: (node: MarkdownSpan) => boolean,
+): MarkdownSpan[] {
+  const { oldValues, newValues, oldKeys, newKeys, oldCount, newCount } = values;
+  const oldKeyCount = count(oldKeys),
+    newKeyCount = count(newKeys);
+  const repeatedKey = (key: string) => (oldKeyCount.get(key) ?? 0) > 1 || (newKeyCount.get(key) ?? 0) > 1;
+  const index = new Map(old.map((node, i) => [node, i]));
+  const partner = new Map<number, number>();
+  for (const [j, node] of matches) partner.set(index.get(node)!, j);
+  const risky = old
+    .map((_, i) => i)
+    .filter((i) => {
+      const j = partner.get(i);
+      return (repeatedKey(oldKeys[i]) || (j !== undefined && repeatedKey(newKeys[j]))) && stateful(old[i]);
+    });
+  if (!risky.length) return [];
+
+  const unique = (value: string) => oldCount.get(value) === 1 && newCount.get(value) === 1;
+  const landmarks = (list: string[]) => {
+    const result = new Int32Array(list.length);
+    let last = -1;
+    list.forEach((value, i) => {
+      result[i] = last;
+      if (unique(value)) last = i;
+    });
+    return result;
+  };
+  const oldLandmark = landmarks(oldValues),
+    newLandmark = landmarks(newValues);
+  const newAt = new Map<string, number>();
+  newValues.forEach((value, j) => unique(value) && newAt.set(value, j));
+  const image = (landmark: number) => (landmark < 0 ? -1 : newAt.get(oldValues[landmark])!);
+  // The identical run after each landmark, up to the next one. Every region is scanned once.
+  const runs = new Map<number, number>();
+  const runAfter = (landmark: number) => {
+    let length = runs.get(landmark);
+    if (length === undefined) {
+      const at = image(landmark);
+      length = 0;
+      for (let i = landmark + 1, j = at + 1; i < oldValues.length && j < newValues.length; i++, j++) {
+        if (oldValues[i] !== newValues[j] || unique(oldValues[i])) break;
+        length++;
+      }
+      runs.set(landmark, length);
+    }
+    return length;
+  };
+  const place = (o: number) => {
+    const landmark = oldLandmark[o],
+      t = image(landmark) + o - landmark;
+    return runAfter(landmark) >= o - landmark - 1 && t < newValues.length ? t : -1;
+  };
+  const sections = (list: string[], marks: Int32Array) => {
+    const counts = new Map<string, number>(),
+      at = new Map<string, number>();
+    list.forEach((value, i) => {
+      const key = marks[i] + "\0" + value;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      at.set(key, i);
+    });
+    return { counts, at };
+  };
+  const oldSections = sections(oldValues, oldLandmark),
+    newSections = sections(newValues, newLandmark);
+  // Copies of the block's text in its section on each side, and where the last new one is.
+  const copies = (o: number) => {
+    const landmark = oldLandmark[o],
+      key = image(landmark) + "\0" + oldValues[o];
+    return {
+      before: oldSections.counts.get(landmark + "\0" + oldValues[o])!,
+      after: newSections.counts.get(key) ?? 0,
+      at: newSections.at.get(key)!,
+    };
+  };
+  // The one copy of the block's text in its section on the new side: -1 for none, -2 for several or a repeat on the old side.
+  const sectionCopy = (o: number) => {
+    const { before, after, at } = copies(o);
+    return before !== 1 ? -2 : after === 0 ? -1 : after === 1 ? at : -2;
+  };
+  // j holds o's text or, where a copy of that text left o's section, text of the same kind the old side lacks.
+  const editOf = (o: number, j: number) => {
+    if (newValues[j] === oldValues[o]) return true;
+    const { before, after } = copies(o);
+    return after < before && !oldCount.has(newValues[j]) && nodes[j].flavour === old[o].flavour && !nodes[j].opaque && !old[o].opaque;
+  };
+  const certain = (o: number, j: number) =>
+    editOf(o, j) && (j === place(o) || (newLandmark[j] === image(oldLandmark[o]) && [-1, j].includes(sectionCopy(o))));
+  const target = (o: number) => {
+    const t = place(o);
+    return t >= 0 && editOf(o, t) ? t : sectionCopy(o);
+  };
+
+  const claimed = new Set<number>(),
+    unsettled: number[] = [];
+  for (const o of risky) {
+    const j = partner.get(o);
+    if (j !== undefined && certain(o, j)) claimed.add(j);
+    else unsettled.push(o);
+  }
+  for (const o of unsettled) if (partner.has(o)) matches.delete(partner.get(o)!);
+  const ambiguous: MarkdownSpan[] = [];
+  for (const o of unsettled) {
+    const t = target(o),
+      holder = t >= 0 ? matches.get(t) : undefined;
+    if (t < 0 || claimed.has(t) || (holder && stateful(holder))) ambiguous.push(old[o]);
+    else {
+      matches.set(t, old[o]);
+      claimed.add(t);
+    }
+  }
+  // Unannotated blocks of the moved texts that lost or never had a partner take a free copy of their text.
+  const touched = new Set(unsettled.map((o) => oldValues[o])),
+    matched = new Set(matches.values()),
+    skipped = new Set(ambiguous);
+  const spare = new Map<string, number[]>();
+  for (let i = old.length - 1; i >= 0; i--)
+    if (touched.has(oldValues[i]) && !matched.has(old[i]) && !skipped.has(old[i]) && !stateful(old[i])) {
+      const free = spare.get(oldValues[i]) ?? [];
+      free.push(i);
+      spare.set(oldValues[i], free);
+    }
+  newValues.forEach((value, j) => {
+    const free = matches.has(j) ? undefined : spare.get(value);
+    if (free?.length) matches.set(j, old[free.pop()!]);
+  });
+  return ambiguous;
 }
 
 export function trimmableText(delta: { insert?: any; attributes?: Record<string, any> }) {
