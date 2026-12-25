@@ -11,6 +11,15 @@ import { registerDocTools } from "../../dist/tools/docs.js";
 import { page, session, ws } from "./fixture.mjs";
 
 export const other = "0f3b2a1c-1111-4222-8333-944455556666";
+// The stored blobs a file or image block can name, as [type, size], served to the writers' blob HEAD requests.
+export const blobs = new Map([["blob-1", ["application/pdf", 5]], ["blob-2", ["image/png", 68]], ["blob-key", ["application/pdf", 9]]]);
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const blob = String(url).match(/^https:\/\/affine\.example\.com\/api\/workspaces\/[^/]+\/blobs\/([^/?]+)$/);
+  if (!blob) return realFetch(url, init);
+  const found = blobs.get(decodeURIComponent(blob[1]));
+  return new Response(null, found ? { status: 200, headers: { "content-type": found[0], "content-length": String(found[1]) } } : { status: 404 });
+};
 
 /** A workspace on a loopback socket with the legacy doc tools registered against it. Close it when done. */
 export async function loopback() {
@@ -91,6 +100,8 @@ export async function loopback() {
     root,
     call,
     saved,
+    reading,
+    doc: (docId) => docs.get(docId),
     markdown: (doc, docId) => markdownOf(reading, doc, docId).markdown,
     close: () => wss.close(),
   };

@@ -149,7 +149,8 @@ export function layoutColumns(blocks: Y.Map<any>): Warning[] {
             xywh: "[0,0,800,100]",
             index: "a0",
             hidden: false,
-            background: prop(note, "background") ?? defaultBackground,
+            // A copy, since the legacy writers store a note's background as a Y.Map that has a parent already.
+            background: noteBackground(note),
             [continuationKey]: group,
           },
           id,

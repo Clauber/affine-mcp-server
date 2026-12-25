@@ -1952,7 +1952,7 @@ await run.check("W91-append-after-highlighted-copy", "two Repeated text copies u
 });
 
 // Round 12: the old importer reads each contract block tag, page mention and native-block token as text.
-await run.check("W92-legacy-replace-keeps-contract-blocks", "a page with a callout, a toggle, a column group, an uploaded file, an image, a labelled page mention, a web-app mention, an inline database and a linked-doc card, exported by affine_fetch: legacy replace_doc_with_markdown strict with that Markdown returns lossy false and no warnings with a full native readback unchanged, and changing any one construct is refused naming unsupported_markdown with the page unchanged", async r => {
+await run.check("W92-legacy-replace-keeps-contract-blocks", "a page with a callout, a toggle, a column group, an uploaded file, an image, a labelled page mention, a web-app mention, an inline database and a linked-doc card, exported by affine_fetch: legacy replace_doc_with_markdown strict with that Markdown returns lossy false and no warnings with a full native readback unchanged; changing any one of the first seven constructs is written natively with lossy false, no warning and the changed export, and renaming the inline database or the card is refused with the page unchanged", async r => {
   r.need(f.root, "root page");
   const file = await uploaded(r, "w92.pdf", "application/pdf", Buffer.from("%PDF-1.4\n%%EOF\n"));
   const image = await uploaded(r, "w92.png", "image/png", pngBytes());
@@ -1981,7 +1981,9 @@ await run.check("W92-legacy-replace-keeps-contract-blocks", "a page with a callo
   // A contract write measures the note the database and card grew, as every page write does, before the snapshot.
   await r.tool("affine_update_page", { page_id: pg.id, command: "update_content", content_updates: [{ old_str: "After draft", new_str: "After" }] }, undefined, "settle layout");
   const source = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch")).markdown;
-  // Each construct and the change that makes its Markdown match no block on the page.
+  // Each construct and a change to it. The contract writers write the change; an inline database and a card have
+  // no Markdown form to rename.
+  const fixed = new Set(["database", "linked-doc card"]);
   const changes = {
     callout: ['color="blue"', 'color="red"'],
     toggle: ["Toggle title", "Toggle renamed"],
@@ -2001,17 +2003,19 @@ await run.check("W92-legacy-replace-keeps-contract-blocks", "a page with a callo
   r.assert(same(await pageState(pg.id), before), "the identical replace changed the stored page");
   const failed = [];
   for (const [name, [from, to]] of Object.entries(changes)) {
-    const res = await REPLACERS.legacy(r, pg.id, source.replace(from, to));
-    r.output(`changed_${name.replaceAll(" ", "_")}`, { isError: res.isError, payload: res.payload });
-    if (!res.isError || !/unsupported_markdown: /.test(JSON.stringify(res.payload))) failed.push(`${name}: ${JSON.stringify(res.payload).slice(0, 400)}`);
+    const changed = source.replace(from, to), state = await pageState(pg.id);
+    const res = await REPLACERS.legacy(r, pg.id, changed);
+    const shown = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch")).markdown;
+    r.output(`changed_${name.replaceAll(" ", "_")}`, { isError: res.isError, payload: res.payload, markdown: shown });
+    if (fixed.has(name) ? !res.isError || !same(await pageState(pg.id), state) : res.isError || res.payload?.lossy !== false || warningTexts(res.payload).length || shown !== changed)
+      failed.push(`${name}: ${JSON.stringify(res.payload).slice(0, 400)}\n${shown}`);
   }
-  r.assert(!failed.length, `a changed construct was not refused naming unsupported_markdown:\n${failed.join("\n")}`);
-  r.assert(same(await pageState(pg.id), before), "a refused replace changed the stored page");
+  r.assert(!failed.length, `a changed construct was not written natively, or a renamed database or card was not refused:\n${failed.join("\n")}`);
 });
 
 // Round 13: the old importer wrote each contract construct in new blocks as text with lossy false, and bolded table
 // header cells, so an identical replace of a migrated table changed its formatting.
-await run.check("W93-legacy-import-reports-constructs-keeps-table-marks", "a migrated table page: legacy replace_doc_with_markdown strict with its affine_fetch export returns lossy false and no warnings with every cell delta and the export unchanged, and a legacy-created table exports as written; a migrated page's export holding a callout, a toggle, a column group, an uploaded file, an image, a page mention, an inline database and a linked-doc card: legacy append_markdown and create_doc_from_markdown strict refuse naming unsupported_markdown with nothing written, and without strict report lossy with a warning quoting each construct", async r => {
+await run.check("W93-legacy-import-reports-constructs-keeps-table-marks", "a migrated table page: legacy replace_doc_with_markdown strict with its affine_fetch export returns lossy false and no warnings with every cell delta and the export unchanged, and a legacy-created table exports as written; a migrated page's export holding a callout, a toggle, a column group, an uploaded file, an image, a page mention, an inline database and a linked-doc card: legacy append_markdown and create_doc_from_markdown refuse it under either strict setting with nothing written, since only a page block can stand for the database and the card, and without those two each writes the rest natively with lossy false and the page showing the Markdown written", async r => {
   r.need(f.root, "root page");
   const fetched = async id => (await r.tool("affine_fetch", { id }, SHAPES.fetch_page, "fetch")).markdown;
   const tableMarkdown = "| Name | **Owner** |\n| --- | --- |\n| Plan | *Ana* |";
@@ -2051,31 +2055,99 @@ await run.check("W93-legacy-import-reports-constructs-keeps-table-marks", "a mig
     attach(blocks, note, newBlock("affine:embed-linked-doc", { pageId: mentioned.id, style: "horizontal" }));
   });
   const source = await fetched(pg.id);
-  // The first line of each construct, which its warning quotes.
-  const quoted = ["<callout", "<details><summary>Toggle title", "<columns><column>", "<file src=", "![Pic]", "<mention-page", "<database", "unsupported: flavour=affine:embed-linked-doc"];
-  for (const q of quoted) r.assert(source.includes(q), `the export holds no ${q}:\n${source}`);
+  for (const q of ["<callout", "<details><summary>Toggle title", "<columns><column>", "<file src=", "![Pic]", "<mention-page", "<database", "unsupported: flavour=affine:embed-linked-doc"])
+    r.assert(source.includes(q), `the export holds no ${q}:\n${source}`);
   const target = await newPage(r, "W93 append target", "Start\n");
   const targetBefore = await pageState(target.id);
   const title = `W93 refused create ${Date.now()}`;
   const titled = () => withStoredDoc(workspaceId, doc => doc.getMap("meta").get("pages").toArray().filter(p => p.get("title") === title).length);
-  const appended = await r.call("append_markdown", { docId: target.id, markdown: source, strict: true });
-  const created = await r.call("create_doc_from_markdown", { title, markdown: source, strict: true });
-  r.output("strict", { append: appended.payload, create: created.payload });
-  for (const [tool, res] of [["append_markdown", appended], ["create_doc_from_markdown", created]])
-    r.assert(res.isError && /unsupported_markdown: /.test(JSON.stringify(res.payload)), `strict ${tool} was not refused naming unsupported_markdown: ${JSON.stringify(res.payload).slice(0, 600)}`);
-  r.assert(same(await pageState(target.id), targetBefore), "the refused append changed the page");
-  r.assert((await titled()) === 0, "the refused create made a page");
-  const loose = {
-    append_markdown: await r.call("append_markdown", { docId: target.id, markdown: source }),
-    create_doc_from_markdown: await r.call("create_doc_from_markdown", { title: `${title} loose`, markdown: source }),
-  };
-  r.output("loose", Object.fromEntries(Object.entries(loose).map(([tool, res]) => [tool, warningTexts(res.payload)])));
-  for (const [tool, res] of Object.entries(loose)) {
-    const warned = warningTexts(res.payload).filter(w => w.startsWith("unsupported_markdown: "));
-    r.assert(!res.isError && res.payload?.lossy === true, `${tool} without strict was refused or not lossy: ${JSON.stringify(res.payload).slice(0, 400)}`);
-    const missing = quoted.filter(q => !warned.some(w => w.includes(q)));
-    r.assert(!missing.length, `${tool} warned for no ${missing.join(", ")}: ${JSON.stringify(warned)}`);
+  for (const strict of [true, false]) {
+    const appended = await r.call("append_markdown", { docId: target.id, markdown: source, ...(strict && { strict }) });
+    const created = await r.call("create_doc_from_markdown", { title, markdown: source, ...(strict && { strict }) });
+    r.output(`refused_${strict}`, { append: appended.payload, create: created.payload });
+    for (const [tool, res] of [["append_markdown", appended], ["create_doc_from_markdown", created]])
+      r.assert(res.isError, `${tool} strict ${strict} wrote a database or card token into new blocks: ${JSON.stringify(res.payload).slice(0, 600)}`);
+    r.assert(same(await pageState(target.id), targetBefore), "the refused append changed the page");
+    r.assert((await titled()) === 0, "the refused create made a page");
   }
+  // Without the database and the card, the contract writers build every construct anew.
+  const writable = source.split("\n\n").filter(part => !/^(<database|<!-- unsupported)/.test(part)).join("\n\n");
+  const shownBefore = await fetched(target.id);
+  const appended = await r.call("append_markdown", { docId: target.id, markdown: writable, strict: true });
+  const created = await r.call("create_doc_from_markdown", { title: `${title} written`, markdown: writable, strict: true });
+  const shown = { append_markdown: await fetched(target.id), create_doc_from_markdown: created.isError ? "" : await fetched(created.payload.docId) };
+  r.output("written", { markdown: writable, append: appended.payload, create: created.payload, shown });
+  for (const [tool, res, expected] of [["append_markdown", appended, `${shownBefore}\n\n${writable}`], ["create_doc_from_markdown", created, writable]]) {
+    const lost = warningTexts(res.payload).filter(w => !w.startsWith("Column group"));
+    r.assert(!res.isError && res.payload?.lossy === false && !lost.length, `strict ${tool} was refused, lossy or warned: ${JSON.stringify(res.payload).slice(0, 600)}`);
+    r.assert(shown[tool].trimEnd() === expected.trimEnd(), `${tool} shows:\n${shown[tool]}\nnot:\n${expected}`);
+  }
+});
+
+// Round 14: a toggle, file or image inside a list item exported as if it followed the list, so a replace moved it out
+// and recreated it; run matching merged one callout's paragraphs into another's; and prose starting with a tag-like
+// word was refused as an unclosed block tag.
+await run.check("W94-nested-blocks-paragraph-boundaries-tag-prose", "a native list item holding a toggle with a body, an uploaded file and an image: its export indents them under the item, and legacy replace_doc_with_markdown with and without strict, replace_content and update_content of that export, unchanged or with the paragraph before edited, return no warnings and keep every block ID, flavour and parent; two callouts and two toggles, one with First Second in one paragraph and one with First and Second in two: an identical strict legacy replace keeps the full native readback and export; five prose lines starting with <file>, <details>, <columns>, <database> or <callout>: strict legacy replace_doc_with_markdown, append_markdown and create_doc_from_markdown write them with lossy false and no warnings, and replace_content writes the same paragraph", async r => {
+  r.need(f.root, "root page");
+  const fetched = async id => (await r.tool("affine_fetch", { id }, SHAPES.fetch_page, "fetch")).markdown;
+  // Every block's ID, flavour and children: a moved or recreated block changes it.
+  const tree = id => withStoredDoc(id, doc => [...doc.getMap("blocks").entries()].map(([key, b]) => [key, b.get("sys:flavour"), b.get("sys:children")?.toArray() ?? []]).sort(([a], [b]) => a.localeCompare(b)));
+  const file = await uploaded(r, "w94.pdf", "application/pdf", Buffer.from("%PDF-1.4\n%%EOF\n"));
+  const image = await uploaded(r, "w94.png", "image/png", pngBytes());
+  const writers = {
+    legacy_strict: (id, source, md) => REPLACERS.legacy(r, id, md),
+    legacy: (id, source, md) => REPLACERS.legacy(r, id, md, false),
+    replace_content: (id, source, md) => REPLACERS.replace_content(r, id, md),
+    update_content: (id, source, md) => r.call("affine_update_page", { page_id: id, command: "update_content", content_updates: [{ old_str: source, new_str: md }] }),
+  };
+  const failed = [];
+  for (const [writer, write] of Object.entries(writers))
+    for (const edit of [false, true]) {
+      const pg = await newPage(r, `W94 nested ${writer} ${edit}`, `Before\n\n- Parent\n\n<details><summary>Toggle title</summary>\n\nToggle body.\n\n</details>\n\n<file src="${file}">w94.pdf</file>\n\n![Pic](${image})\n\nAfter\n`);
+      // The web app keeps a block inside a list item as one of the item's children.
+      await withStoredDoc(pg.id, doc => {
+        const blocks = doc.getMap("blocks"), parent = noteBlocks(doc).find(b => textOf(b) === "Parent");
+        const note = [...blocks.values()].find(b => b.get("sys:flavour") === "affine:note" && b.get("sys:children").toArray().includes(parent.get("sys:id")));
+        const kids = note.get("sys:children"), at = kids.toArray().indexOf(parent.get("sys:id")) + 1, moved = kids.toArray().slice(at, at + 3);
+        kids.delete(at, 3);
+        parent.get("sys:children").push(moved);
+      });
+      const source = await fetched(pg.id), target = edit ? source.replace("Before", "Before edited") : source, before = await tree(pg.id);
+      const res = await write(pg.id, source, target);
+      const after = await tree(pg.id), shown = await fetched(pg.id);
+      r.output(`nested_${writer}_${edit}`, { source, isError: res.isError, payload: res.payload, shown });
+      if (!/- Parent\n\n  <details><summary>Toggle title<\/summary>\n\n  Toggle body\.\n\n  <\/details>\n\n  <file src=/.test(source)) failed.push(`${writer}: the export does not indent the nested blocks:\n${source}`);
+      if (res.isError || res.payload?.lossy === true || warningTexts(res.payload).length) failed.push(`${writer} ${edit}: ${JSON.stringify(res.payload).slice(0, 400)}`);
+      if (!same(after, before)) failed.push(`${writer} ${edit}: a block moved or was recreated`);
+      if (shown !== target) failed.push(`${writer} ${edit}: the export is\n${shown}`);
+    }
+  for (const tag of ["callout", "toggle"]) {
+    const wrap = body => (tag === "callout" ? `<callout icon="💡" color="grey">${body}</callout>` : `<details><summary>Title</summary>${body}</details>`);
+    const pg = await newPage(r, `W94 paragraphs ${tag}`, `Before\n\n${wrap("\n\nFirst Second\n\n")}\n\n${wrap("\n\nFirst\n\nSecond\n\n")}\n\nAfter\n`);
+    const source = await fetched(pg.id), before = await pageState(pg.id);
+    const res = await REPLACERS.legacy(r, pg.id, source);
+    r.output(`paragraphs_${tag}`, { source, isError: res.isError, payload: res.payload });
+    if (res.isError || res.payload?.lossy !== false || warningTexts(res.payload).length) failed.push(`${tag} paragraphs: ${JSON.stringify(res.payload).slice(0, 400)}`);
+    if (!same(await pageState(pg.id), before) || (await fetched(pg.id)) !== source) failed.push(`${tag} paragraphs: the replace merged or recreated a paragraph`);
+  }
+  for (const line of ["<file> is the placeholder for a filename.", "<details> describes the response field in our API.", "<columns> is the placeholder for the CSV headings.", "<database> is the placeholder for the database name.", "<callout> is an example token in this document."]) {
+    const markdown = `Before\n\n${line}\n\nAfter\n`;
+    const legacyPage = await newPage(r, "W94 prose legacy", "Initial text.\n"), contractPage = await newPage(r, "W94 prose contract", "Initial text.\n");
+    const results = {
+      replace_doc_with_markdown: await REPLACERS.legacy(r, legacyPage.id, markdown),
+      append_markdown: await r.call("append_markdown", { docId: legacyPage.id, markdown, strict: true }),
+      create_doc_from_markdown: await r.call("create_doc_from_markdown", { title: "W94 prose", markdown, strict: true }),
+      replace_content: await REPLACERS.replace_content(r, contractPage.id, markdown),
+    };
+    r.output(`prose_${line.slice(1, line.indexOf(">"))}`, Object.fromEntries(Object.entries(results).map(([tool, res]) => [tool, res.payload])));
+    for (const [tool, res] of Object.entries(results))
+      if (res.isError || res.payload?.lossy === true || warningTexts(res.payload).length) failed.push(`${line} ${tool}: ${JSON.stringify(res.payload).slice(0, 400)}`);
+    const texts = id => withStoredDoc(id, doc => noteBlocks(doc).map(b => [b.get("sys:flavour"), textOf(b)]));
+    const contractTexts = await texts(contractPage.id);
+    if (!same(contractTexts, [["affine:paragraph", "Before"], ["affine:paragraph", line], ["affine:paragraph", "After"]])) failed.push(`${line}: replace_content wrote ${JSON.stringify(contractTexts)}`);
+    if (!same((await texts(legacyPage.id)).slice(0, 3), contractTexts)) failed.push(`${line}: the legacy replace differs from replace_content`);
+  }
+  r.assert(!failed.length, failed.join("\n"));
 });
 
 // The UI script opens these two databases and compares the DOM with this expected state.

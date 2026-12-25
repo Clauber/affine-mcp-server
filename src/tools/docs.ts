@@ -48,8 +48,10 @@ import { makeWorkspacePageEntry, pageIsTrashed } from "../affine/metadata.js";
 import { attach, isTextNote, newBlock, type MarkdownSession } from "../affine/contractSession.js";
 import { layoutColumns } from "../contract/columns.js";
 import { formatContractRef, parseContractRef, type ContractRef } from "../contract/ids.js";
-import { replaceWithBlocks } from "../contract/reconcile.js";
-import { constructWarnings } from "../contract/legacyConstructs.js";
+import { replaceMarkdown, replaceWithBlocks } from "../contract/reconcile.js";
+import { contractRoute } from "../contract/legacyConstructs.js";
+import { insertContractBlocks, unsupportedMarkdownWarnings, type ContractBlock } from "../contract/markdown.js";
+import { fileKey } from "../contract/keys.js";
 import { blobLookup, completePendingFiles } from "../contract/attachments.js";
 import { readIncomingLinks, withIncomingLinks } from "../contract/backlinks.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
@@ -517,23 +519,27 @@ const MARKDOWN_IMPORT_KNOWN_LOSSES = [
 ] as const;
 const MARKDOWN_IMPORT_IS_LOSSY = MARKDOWN_IMPORT_KNOWN_LOSSES.length > 0;
 
-// A replacement warning for state it drops, or for a contract block the legacy importer keeps as text.
+/** Markdown the contract writers write, and the contract reader's blocks or refusal. */
+type ContractMarkdown = { markdown: string; blocks: ContractBlock[] | Error };
+
+// A warning for state a write drops, or for Markdown it keeps in another form.
 const losesContent = (warning: string) => /^(native_state_dropped|unsupported_markdown):/.test(warning);
 
 // An explicit strict=true never applies a lossy parse. Omitted strict keeps applying it with warnings.
-// New blocks for a page in `workspaceId` have no page block to keep, so a contract construct the legacy
-// importer writes as text is a loss. replace_doc_with_markdown omits it and warns for what it cannot keep.
-function parseMarkdownForImport(parsed: { markdown: string; strict?: boolean }, workspaceId?: string) {
+// Markdown with contract syntax goes to the contract writers instead, which keep an HTML block as an html code
+// block. A new page or appended block has no page block to keep a native-block token, so their refusal stands.
+function parseMarkdownForImport(parsed: { markdown: string; strict?: boolean }, workspaceId: string, replacing = false) {
   const result = parseMarkdownToOperations(parsed.markdown);
-  if (workspaceId !== undefined) {
-    const text = constructWarnings(result.operations, { ref: (input: string) => parseContractRef(input, workspaceId) });
-    result.warnings.push(...text.map(warning => `${warning.code}: ${warning.message}`));
-    result.lossy ||= text.length > 0;
+  const blocks = contractRoute(parsed.markdown, { ref: (input: string) => parseContractRef(input, workspaceId) });
+  if (blocks instanceof Error && !replacing) throw blocks;
+  if (blocks) {
+    result.warnings = unsupportedMarkdownWarnings(parsed.markdown).map(warning => `${warning.code}: ${warning.message}`);
+    result.lossy = result.warnings.length > 0;
   }
   if (parsed.strict === true && result.lossy) {
     throw new Error(`strict=true refused Markdown that would lose content; nothing was written. ${result.warnings.join(" ")}`);
   }
-  return result;
+  return { ...result, contract: blocks ? { markdown: parsed.markdown, blocks } : undefined };
 }
 
 const MARKDOWN_EXPORT_SUPPORTED_FLAVOURS = new Set<string>([
@@ -4417,7 +4423,6 @@ export function registerDocTools(
     const blocks = doc.getMap("blocks") as Y.Map<any>;
     let skippedCount = 0;
     const blockIds: string[] = [];
-    const sources = new Map<string, string>();
 
     let operationIndex = 0;
     const subtreeSize = (operation: MarkdownOperation): number => 1 + (
@@ -4447,7 +4452,6 @@ export function registerDocTools(
             block.set("prop:order", operation.order);
           }
           blocks.set(blockId, block);
-          if (operation.markdown !== undefined) sources.set(blockId, operation.markdown);
           for (const extra of extraBlocks ?? []) {
             blocks.set(extra.blockId, extra.block);
           }
@@ -4486,56 +4490,58 @@ export function registerDocTools(
       removedCount: 0,
       removedEmptyParagraphCount: 0,
       blockIds,
-      sources,
       stateWarnings: [] as string[],
     };
   }
 
   /**
-   * Replaces the page body. The legacy writer builds the new blocks on an empty page, and the contract
-   * reconciler keeps each unchanged block with its ID and native state and reports every state it drops.
+   * Replaces the page body. The legacy writer builds the new blocks on an empty page, or the contract reconciler
+   * reads Markdown with contract syntax itself. It keeps each unchanged block with its ID and native state and
+   * reports every state it drops.
    */
   async function replaceDocBody(doc: Y.Doc, socket: WorkspaceSocket, parsed: {
     workspaceId: string;
     docId: string;
     operations: MarkdownOperation[];
     strict?: boolean;
+    contract?: ContractMarkdown;
   }) {
     const built = new Y.Doc(), workspace = new Y.Doc();
     try {
-      // The contract read tools name a mentioned or linked page by its title, so the page renders the same here.
-      const meta = await loadDoc(socket, parsed.workspaceId, parsed.workspaceId);
-      if (meta.missing) Y.applyUpdate(workspace, Buffer.from(meta.missing, "base64"));
-      const builtBlocks = built.getMap("blocks") as Y.Map<any>;
-      const pageId = crypto.randomUUID();
-      builtBlocks.set(pageId, newBlock("affine:page", {}, pageId));
-      const noteId = attach(builtBlocks, builtBlocks.get(pageId), newBlock("affine:note"));
-      const result = applyMarkdownOperationsToDoc(built, { ...parsed, placement: { parentId: noteId }, replaceExisting: true }, []);
+      const session = await markdownSession(socket, parsed.workspaceId, workspace);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
       const emptyBefore = new Map([...blocks].map(([id, block]) => [
         id,
         block.get("sys:flavour") === "affine:paragraph" && asText(block.get("prop:text")).length === 0,
       ]));
-      const session: MarkdownSession = {
-        ref: (input: string) => parseContractRef(input, parsed.workspaceId),
-        format: (ref: ContractRef) => formatContractRef(ref, parsed.workspaceId, gql.baseUrl),
-        resolveFile: (reference: string) => reference.replace(/^file:\/\//, ""),
-        pages: () => (workspace.getMap("meta").get("pages") as Y.Array<any> | undefined)?.toArray().filter(page => page instanceof Y.Map) ?? [],
-      };
+      let result = { appendedCount: 0, skippedCount: 0, blockIds: [] as string[] };
+      if (!parsed.contract) {
+        const builtBlocks = built.getMap("blocks") as Y.Map<any>;
+        const pageId = crypto.randomUUID();
+        builtBlocks.set(pageId, newBlock("affine:page", {}, pageId));
+        const noteId = attach(builtBlocks, builtBlocks.get(pageId), newBlock("affine:note"));
+        result = applyMarkdownOperationsToDoc(built, { ...parsed, placement: { parentId: noteId }, replaceExisting: true }, []);
+      }
       const warnings = (await withIncomingLinks(
         session,
         parsed.docId,
         () => readIncomingLinks(socket, parsed.workspaceId, parsed.docId),
-        () => replaceWithBlocks(session, parsed.docId, doc, built, result.sources),
+        () => parsed.contract
+          ? replaceMarkdown(session, parsed.docId, doc, parsed.contract.markdown, true)
+          : replaceWithBlocks(session, parsed.docId, doc, built),
       )).map(warning => `${warning.code}: ${warning.message}`);
       const dropped = warnings.filter(losesContent);
       if (parsed.strict === true && dropped.length) {
-        throw new Error(`strict=true refused a replacement that would drop native state or keep a block as text; nothing was written. ${dropped.join(" ")}`);
+        throw new Error(`strict=true refused a replacement that would drop native state or keep Markdown in another form; nothing was written. ${dropped.join(" ")}`);
       }
       // A new copy of a file gets its blob's type and size, as the contract writers give it.
       for (const warning of await completePendingFiles(blocks, blobLookup(gql, parsed.workspaceId)))
         warnings.push(`${warning.code}: ${warning.message}`);
       const removed = [...emptyBefore].filter(([id]) => !blocks.has(id));
+      if (parsed.contract) {
+        const created = [...blocks.keys()].filter(id => !emptyBefore.has(id));
+        result = { appendedCount: created.length, skippedCount: 0, blockIds: created };
+      }
       return {
         ...result,
         removedCount: removed.length,
@@ -4548,6 +4554,43 @@ export function registerDocTools(
     }
   }
 
+  /** The contract writers' references, finished upload blobs and page titles for one workspace. */
+  function sessionFor(workspaceId: string, meta?: Y.Map<any>): MarkdownSession {
+    return {
+      ref: (input: string) => parseContractRef(input, workspaceId),
+      format: (ref: ContractRef) => formatContractRef(ref, workspaceId, gql.baseUrl),
+      resolveFile: (reference: string) => meta?.get(fileKey(reference.replace(/^file:\/\//, ""))) ?? reference.replace(/^file:\/\//, ""),
+      pages: () => (meta?.get("pages") as Y.Array<any> | undefined)?.toArray().filter(page => page instanceof Y.Map) ?? [],
+    };
+  }
+  async function markdownSession(socket: WorkspaceSocket, workspaceId: string, workspace: Y.Doc): Promise<MarkdownSession> {
+    // The contract read tools name a mentioned or linked page by its title, so the page renders the same here.
+    const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+    if (snapshot.missing) Y.applyUpdate(workspace, Buffer.from(snapshot.missing, "base64"));
+    return sessionFor(workspaceId, workspace.getMap("meta"));
+  }
+
+  /** Appends Markdown with contract syntax as the contract writers build it, at the legacy placement. */
+  async function appendContractBlocks(doc: Y.Doc, socket: WorkspaceSocket, parsed: {
+    workspaceId: string;
+    placement?: AppendPlacement;
+    contract: ContractMarkdown;
+  }) {
+    const workspace = new Y.Doc();
+    try {
+      const session = await markdownSession(socket, parsed.workspaceId, workspace);
+      const blocks = doc.getMap("blocks") as Y.Map<any>;
+      const context = resolveInsertContext(blocks, {
+        placement: parsed.placement, strict: true, type: "paragraph", xProvided: false, yProvided: false, widthProvided: false, heightProvided: false,
+      });
+      const blockIds = insertContractBlocks(session, blocks, context.parentBlock, parsed.contract.blocks as ContractBlock[], context.insertIndex);
+      const warnings = (await completePendingFiles(blocks, blobLookup(gql, parsed.workspaceId))).map(warning => `${warning.code}: ${warning.message}`);
+      return { appendedCount: blockIds.length, skippedCount: 0, removedCount: 0, removedEmptyParagraphCount: 0, blockIds, stateWarnings: warnings };
+    } finally {
+      workspace.destroy();
+    }
+  }
+
   async function applyMarkdownOperationsInternal(parsed: {
     workspaceId: string;
     docId: string;
@@ -4555,6 +4598,7 @@ export function registerDocTools(
     strict?: boolean;
     placement?: AppendPlacement;
     replaceExisting?: boolean;
+    contract?: ContractMarkdown;
   }): Promise<{
     appendedCount: number;
     skippedCount: number;
@@ -4579,7 +4623,11 @@ export function registerDocTools(
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
       const pendingUpdate = captureDocUpdate(doc);
       const databaseRows: Y.Map<any>[] = [];
-      const result = parsed.replaceExisting ? await replaceDocBody(doc, socket, parsed) : applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
+      const result = parsed.replaceExisting
+        ? await replaceDocBody(doc, socket, parsed)
+        : parsed.contract
+          ? await appendContractBlocks(doc, socket, { ...parsed, contract: parsed.contract })
+          : applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
       // Text after a column group's anchor belongs after the group, as the contract tools keep it.
       const layoutWarnings = layoutColumns(doc.getMap("blocks") as Y.Map<any>).map(warning => warning.message);
       await setNewDatabaseRowCreators(databaseRows);
@@ -4607,6 +4655,16 @@ export function registerDocTools(
         strict,
         placement: { parentId: skeleton.noteId },
       }, []);
+    } finally {
+      skeleton.doc.destroy();
+    }
+  }
+
+  // Contract blocks build on an empty page first, so a refusal creates no page.
+  function preflightContractBlocksBeforeCreate(blocks: ContractBlock[], workspaceId: string): void {
+    const skeleton = createDocSkeleton("Markdown preflight");
+    try {
+      insertContractBlocks(sessionFor(workspaceId), skeleton.blocks, skeleton.blocks.get(skeleton.noteId), blocks);
     } finally {
       skeleton.doc.destroy();
     }
@@ -7313,20 +7371,23 @@ export function registerDocTools(
     }
     const parsedMarkdown = parseMarkdownForImport(parsed, workspaceId);
     let operations = [...parsedMarkdown.operations];
+    let blocks = parsedMarkdown.contract && [...(parsedMarkdown.contract.blocks as ContractBlock[])];
     let title = (parsed.title ?? "").trim();
-    if (!title && operations.length > 0) {
-      const first = operations[0];
-      if (first.type === "heading" && first.level === 1) {
-        title = first.text.trim() || "Untitled";
-        // A title is plain text, so a heading with marks, links or embeds also stays in the body.
-        if ((first.deltas ?? []).every(delta => !delta.attributes)) operations = operations.slice(1);
+    const first = (blocks ?? operations)[0];
+    if (!title && first?.type === "heading" && first.level === 1) {
+      title = first.text!.trim() || "Untitled";
+      // A title is plain text, so a heading with marks, links or embeds also stays in the body.
+      if (((first.deltas ?? []) as TextDelta[]).every(delta => !delta.attributes)) {
+        operations = operations.slice(1);
+        blocks &&= blocks.slice(1);
       }
     }
     if (!title) {
       title = "Untitled";
     }
 
-    preflightMarkdownOperationsBeforeCreate(
+    if (blocks) preflightContractBlocksBeforeCreate(blocks, workspaceId);
+    else preflightMarkdownOperationsBeforeCreate(
       operations,
       workspaceId,
       parsed.strict !== false,
@@ -7344,15 +7405,18 @@ export function registerDocTools(
       removedCount: 0,
       removedEmptyParagraphCount: 0,
       blockIds: [] as string[],
+      stateWarnings: [] as string[],
+      layoutWarnings: [] as string[],
     };
 
-    if (operations.length > 0) {
+    if ((blocks ?? operations).length > 0) {
       try {
         applied = await applyMarkdownOperationsInternal({
           workspaceId: created.workspaceId,
           docId: created.docId,
           operations,
           strict: parsed.strict,
+          contract: blocks ? { markdown: parsed.markdown, blocks } : undefined,
         });
       } catch (error) {
         throw documentCreationMaterializationError(
@@ -7386,6 +7450,8 @@ export function registerDocTools(
     const warnings = mergeWarnings(
       parsedMarkdown.warnings,
       applyWarnings,
+      applied.stateWarnings,
+      applied.layoutWarnings,
       placement.warnings,
       folderPlacement.warnings,
     );
@@ -7401,7 +7467,7 @@ export function registerDocTools(
       folderLinked: folderPlacement.folderLinked,
       folderNodeId: folderPlacement.folderNodeId,
       warnings,
-      lossy: parsedMarkdown.lossy || applied.skippedCount > 0,
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.some(losesContent),
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7524,6 +7590,7 @@ export function registerDocTools(
       operations: parsedMarkdown.operations,
       strict: parsed.strict,
       placement: parsed.placement,
+      contract: parsedMarkdown.contract,
     });
 
     const applyWarnings =
@@ -7537,8 +7604,8 @@ export function registerDocTools(
       appended: applied.appendedCount > 0,
       appendedCount: applied.appendedCount,
       blockIds: applied.blockIds,
-      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings, applied.layoutWarnings),
-      lossy: parsedMarkdown.lossy || applied.skippedCount > 0,
+      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings, applied.stateWarnings, applied.layoutWarnings),
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.some(losesContent),
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7584,7 +7651,7 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const parsedMarkdown = parseMarkdownForImport(parsed);
+    const parsedMarkdown = parseMarkdownForImport(parsed, workspaceId, true);
     if (parsedMarkdown.operations.length === 0 && parsed.allowEmpty !== true) {
       throw new Error(
         "Refusing to replace the document with empty Markdown. Pass allowEmpty=true to confirm clearing the page body.",
@@ -7596,6 +7663,7 @@ export function registerDocTools(
       operations: parsedMarkdown.operations,
       strict: parsed.strict,
       replaceExisting: true,
+      contract: parsedMarkdown.contract,
     });
 
     const applyWarnings = [
