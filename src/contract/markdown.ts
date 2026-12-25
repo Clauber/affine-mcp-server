@@ -330,14 +330,18 @@ export function parseContractMarkdown(
     else if (tag === "columns") {
       const columnBodies: string[] = [],
         literals = codeRanges(body);
-      let cursor = 0;
+      let cursor = 0,
+        outside = "";
       for (const column of body.matchAll(/<column>([\s\S]*?)<\/column>/g)) {
         if (escapedAt(body, column.index!) || literals.some(([a, b]) => a <= column.index! && column.index! < b))
           continue;
         if (!blockTagAt(body, column.index!, literals) && body.slice(cursor, column.index).trim()) continue;
+        outside += body.slice(cursor, column.index);
         columnBodies.push(column[1].replace(/^\t+/gm, "").replace(/[ \t]+$/gm, ""));
         cursor = column.index! + column[0].length;
       }
+      // A column group stores only its columns, so text beside them would vanish.
+      if ((outside + body.slice(cursor)).trim()) invalid("Text inside <columns> must sit inside a <column>.");
       const columns = columnBodies.map((column) => parseContractMarkdown(column, session, preservedTokens));
       const columnPadding = columnBodies.map(padding);
       block = { type: "columns", columns, columnPadding };
