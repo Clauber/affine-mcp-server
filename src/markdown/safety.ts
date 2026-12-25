@@ -125,6 +125,8 @@ export function countDollarSigns(value: string): number {
 
 /** Escape untrusted text while leaving generated Markdown structure untouched. */
 export function escapeMarkdownPlainText(value: string, options: MarkdownTextEscapeOptions = {}): string {
+  // Letters, digits and spaces are never escaped and cannot start Markdown syntax.
+  if (/^[\p{L}\p{N} ]*$/u.test(value)) return value;
   const escapeDollars = options.escapeDollars ?? countDollarSigns(value) >= 2;
   let offset = 0;
   return Array.from(value, character => {

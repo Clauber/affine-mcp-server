@@ -1,4 +1,4 @@
-import { trashKey, parentLinkMarker } from "../contract/keys.js";
+import { columnGroupKey, continuationKey, trashKey, parentLinkMarker } from "../contract/keys.js";
 import { randomUUID } from "node:crypto";
 import * as Y from "yjs";
 import type { GraphQLClient } from "../graphqlClient.js";
@@ -14,9 +14,11 @@ import { wsUrlFromGraphQLEndpoint } from "../ws.js";
 import { captureDocUpdate } from "../util/docUpdate.js";
 import { ensureDocumentCreator, fetchCurrentUserId } from "../util/docCreator.js";
 import { makeWorkspacePageEntry, pageIsTrashed } from "./metadata.js";
-import { invalid, missing } from "../contract/errors.js";
+import { invalid, missing, type Warning } from "../contract/errors.js";
 import { parseContractRef, formatContractRef, type ContractRef } from "../contract/ids.js";
 import { yValue } from "../contract/schema.js";
+import { blobLookup, completePendingFiles, type BlobLookup } from "../contract/attachments.js";
+import type { IncomingLinks } from "../contract/backlinks.js";
 export type LoadedDoc = {
   doc: Y.Doc;
   blocks: Y.Map<any>;
@@ -64,17 +66,32 @@ export function parentChain(session: ContractSession, docId: string): Y.Map<any>
   }
   return chain;
 }
+/** A note that holds page text: shown in page mode and not one of the column layout's column notes. */
+export function isTextNote(block: Y.Map<any> | null | undefined): block is Y.Map<any> {
+  return (
+    block?.get("sys:flavour") === "affine:note" &&
+    !block.get("prop:" + columnGroupKey) &&
+    block.get("prop:displayMode") !== "edgeless"
+  );
+}
+
+/** A column or continuation note the contract's column layout made (see contract/columns.ts). */
+export function isLayoutNote(block: Y.Map<any> | null | undefined): block is Y.Map<any> {
+  return (
+    block?.get("sys:flavour") === "affine:note" &&
+    Boolean(block.get("prop:" + columnGroupKey) || block.get("prop:" + continuationKey))
+  );
+}
+
+/** The page's text notes in page child order, never Y.Map iteration order. */
+export function textNotes(blocks: Y.Map<any>): Y.Map<any>[] {
+  return children(pageFor(blocks))
+    .map((id) => blocks.get(id))
+    .filter(isTextNote);
+}
+
 export function findNote(blocks: Y.Map<any>): Y.Map<any> | undefined {
-  const page = pageFor(blocks);
-  for (const id of children(page)) {
-    const block = blocks.get(id);
-    if (
-      block?.get("sys:flavour") === "affine:note" &&
-      !block.get("prop:contractColumnGroup") &&
-      block.get("prop:displayMode") !== "edgeless"
-    )
-      return block;
-  }
+  return textNotes(blocks)[0];
 }
 
 export function pageNote(id?: ReturnType<typeof randomUUID>) {
@@ -97,6 +114,12 @@ export function ensureNote(blocks: Y.Map<any>, prepared?: Y.Map<any>) {
   const note = prepared ?? pageNote();
   attach(blocks, pageFor(blocks), note);
   return note;
+}
+
+/** The note that ends the page text: column layout splits the page into several text notes. */
+export function pageEndNote(blocks: Y.Map<any>) {
+  const first = ensureNote(blocks);
+  return textNotes(blocks).at(-1) ?? first;
 }
 
 export function pageFor(blocks: Y.Map<any>) {
@@ -123,6 +146,11 @@ export class ContractSession {
   writeAttempts = 0;
   readonly loaded = new Map<string, LoadedDoc>();
   resolveFile: (reference: string) => string = (reference) => reference.replace(/^file:\/\//, "");
+  blobs?: BlobLookup;
+  /** Per page, the blocks other pages link to, read once per call when a write needs them. */
+  linkedFrom?: Map<string, IncomingLinks>;
+  /** Warnings from saves, such as a file whose blob could not be read; ContractTools adds them to the result. */
+  readonly warnings: Warning[] = [];
   private constructor(
     readonly gql: GraphQLClient,
     readonly workspaceId: string,
@@ -228,6 +256,7 @@ export class ContractSession {
   async save(docId: string) {
     const loaded = this.loaded.get(docId);
     if (!loaded) return;
+    this.warnings.push(...(await completePendingFiles(loaded.blocks, (this.blobs ??= blobLookup(this.gql, this.workspaceId)))));
     const update = loaded.fresh ? Y.encodeStateAsUpdate(loaded.doc) : loaded.capture.finish();
     this.writeAttempts++;
     await (loaded.fresh ? pushDocUpdate : pushPageDocUpdate)(
@@ -257,3 +286,7 @@ export class ContractSession {
     this.socket.disconnect();
   }
 }
+
+/** What page Markdown rendering and reconciliation use from a session; page titles and incoming links are optional. */
+export type MarkdownSession = Pick<ContractSession, "ref" | "format" | "resolveFile"> &
+  Partial<Pick<ContractSession, "pages" | "linkedFrom">>;

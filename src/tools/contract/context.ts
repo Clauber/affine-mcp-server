@@ -87,7 +87,10 @@ export class ContractTools {
         const session = await ContractSession.open(c.gql, workspaceId);
         session.resolveFile = (reference: string) => c.uploads.resolve(reference, session.workspaceId, session.meta);
         try {
-          return await handler(session, args);
+          const result = await handler(session, args);
+          // Test stand-ins for ContractSession may carry no save warnings.
+          if (session.warnings?.length) result.warnings = [...(result.warnings ?? []), ...session.warnings];
+          return result;
         } catch (error) {
           if (session.writeAttempts === 0) throw error;
           const cause = contractError(error);

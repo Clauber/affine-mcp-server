@@ -197,15 +197,16 @@ try {
   assert.deepEqual(appendedTree.note.childIds, ["anchor", appendedTree.first.id, appendedTree.second.id, appendedTree.after.id, "tail"],
     "only root operations advance the placement anchor; descendants cannot capture later root siblings");
 
-  const previousContentIds = appendedTree.read.blocks.filter(block => !["page", "note"].includes(block.id)).map(block => block.id);
+  const previousContentIds = appendedTree.read.blocks.filter(block => !["page", "note", "anchor", "tail"].includes(block.id)).map(block => block.id);
   const replaced = await call("replace_doc_with_markdown", { docId: appendId, markdown });
   assert.equal(replaced.stats.appliedBlocks, 7);
   assert.equal(replaced.stats.parsedBlocks, 7);
-  assert.equal(replaced.stats.removedBlocks, previousContentIds.length);
+  assert.equal(replaced.stats.removedBlocks, 2, "only the blocks the Markdown no longer holds are removed");
   const replacementTree = await assertImportedHierarchy(appendId);
   const replacementBlocks = docs.get(appendId).getMap("blocks");
-  for (const id of previousContentIds) assert.equal(replacementBlocks.has(id), false, "replacement removes old nested descendants");
-  assert.deepEqual(replacementTree.note.childIds, [replacementTree.first.id, replacementTree.second.id, replacementTree.after.id]);
+  for (const id of ["anchor", "tail"]) assert.equal(replacementBlocks.has(id), false, "replacement removes blocks outside the Markdown");
+  for (const id of previousContentIds) assert.equal(replacementBlocks.has(id), true, "replacement keeps unchanged nested blocks and their IDs");
+  assert.deepEqual(replacementTree.note.childIds, [appendedTree.first.id, appendedTree.second.id, appendedTree.after.id]);
 
   // A late invalid operation follows valid nested content: preflight and local
   // materialization must fail before any part of the hierarchy reaches AFFiNE.

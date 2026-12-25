@@ -229,9 +229,9 @@ async function main() {
     console.log('  PASS: update_database_row set linkedDocId\n');
 
     // ====================================================================
-    // TEST 5: Overwriting title with plain text clears linkedDocId
+    // TEST 5: A title write on a linked row renames the linked doc and keeps the link (AEK-415 spec 5)
     // ====================================================================
-    console.log('[Test 5] Clearing linkedDocId by setting plain title...');
+    console.log('[Test 5] Title write on a linked row...');
     await call('update_database_row', {
       workspaceId, docId: hostDocId, databaseBlockId: dbBlockId,
       rowBlockId: row3.rowBlockId,
@@ -242,10 +242,38 @@ async function main() {
     const cells5 = await call('read_database_cells', {
       workspaceId, docId: hostDocId, databaseBlockId: dbBlockId,
     });
-    const clearedRow = cells5.rows.find(r => r.rowBlockId === row3.rowBlockId);
-    expectEqual(clearedRow.linkedDocId, null, 'linkedDocId should be null after plain title update');
-    expectEqual(clearedRow.title, 'Now Plain', 'Title should be the new plain text');
-    console.log('  PASS: plain title update cleared linkedDocId\n');
+    const renamedRow = cells5.rows.find(r => r.rowBlockId === row3.rowBlockId);
+    expectEqual(renamedRow.linkedDocId, targetDocId, 'A title write keeps the LinkedPage reference');
+    const renamedDoc = await call('read_doc', { workspaceId, docId: targetDocId });
+    expectEqual(renamedDoc.title, 'Now Plain', 'The linked doc takes the new title');
+    console.log('  PASS: title write renamed the linked doc and kept the link\n');
+
+    // ====================================================================
+    // TEST 6: A title write on a row linked to a missing doc fails before any write
+    // ====================================================================
+    console.log('[Test 6] Title write on a row linked to a missing doc...');
+    const missingDocId = 'missing-doc-aek415';
+    const row4 = await call('add_database_row', {
+      workspaceId, docId: hostDocId, databaseBlockId: dbBlockId,
+      cells: { title: 'Orphan', Status: 'Archived' },
+    });
+    await settle();
+    await call('update_database_row', {
+      workspaceId, docId: hostDocId, databaseBlockId: dbBlockId,
+      rowBlockId: row4.rowBlockId, cells: {}, linkedDocId: missingDocId,
+    });
+    await settle();
+    const refused = await client.callTool({
+      name: 'update_database_row',
+      arguments: { workspaceId, docId: hostDocId, databaseBlockId: dbBlockId, rowBlockId: row4.rowBlockId, cells: { title: 'Renamed', Status: 'Active' } },
+    }, undefined, { timeout: 60000 });
+    if (!refused.isError) throw new Error('Title write on a row linked to a missing doc should fail');
+    await settle();
+    const cells6 = await call('read_database_cells', { workspaceId, docId: hostDocId, databaseBlockId: dbBlockId });
+    const orphan = cells6.rows.find(r => r.rowBlockId === row4.rowBlockId);
+    expectEqual(orphan.cells.Status?.value ?? orphan.cells.Status, 'Archived', 'Status must be unchanged after the refused write');
+    expectEqual(orphan.linkedDocId, missingDocId, 'The row keeps its link after the refused write');
+    console.log('  PASS: refused before any write\n');
 
     // ====================================================================
     console.log('=== ALL TESTS PASSED ===');

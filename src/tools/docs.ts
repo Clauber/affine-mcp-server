@@ -45,6 +45,15 @@ import {
 } from "../ws.js";
 import * as Y from "yjs";
 import { makeWorkspacePageEntry, pageIsTrashed } from "../affine/metadata.js";
+import { attach, isTextNote, newBlock, type MarkdownSession } from "../affine/contractSession.js";
+import { layoutColumns } from "../contract/columns.js";
+import { formatContractRef, parseContractRef, type ContractRef } from "../contract/ids.js";
+import { replaceMarkdown, replaceWithBlocks } from "../contract/reconcile.js";
+import { contractRoute } from "../contract/legacyConstructs.js";
+import { insertContractBlocks, unsupportedMarkdownWarnings, type ContractBlock } from "../contract/markdown.js";
+import { fileKey } from "../contract/keys.js";
+import { blobLookup, completePendingFiles } from "../contract/attachments.js";
+import { readIncomingLinks, withIncomingLinks } from "../contract/backlinks.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
@@ -509,6 +518,29 @@ const MARKDOWN_IMPORT_KNOWN_LOSSES = [
   "CommonMark parsing normalizes Markdown syntax and surrounding whitespace, including leading whitespace in list-item content.",
 ] as const;
 const MARKDOWN_IMPORT_IS_LOSSY = MARKDOWN_IMPORT_KNOWN_LOSSES.length > 0;
+
+/** Markdown the contract writers write, and the contract reader's blocks or refusal. */
+type ContractMarkdown = { markdown: string; blocks: ContractBlock[] | Error };
+
+// A warning for state a write drops, or for Markdown it keeps in another form.
+const losesContent = (warning: string) => /^(native_state_dropped|unsupported_markdown):/.test(warning);
+
+// An explicit strict=true never applies a lossy parse. Omitted strict keeps applying it with warnings.
+// Markdown with contract syntax goes to the contract writers instead, which keep an HTML block as an html code
+// block. A new page or appended block has no page block to keep a native-block token, so their refusal stands.
+function parseMarkdownForImport(parsed: { markdown: string; strict?: boolean }, workspaceId: string, replacing = false) {
+  const result = parseMarkdownToOperations(parsed.markdown);
+  const blocks = contractRoute(parsed.markdown, { ref: (input: string) => parseContractRef(input, workspaceId) });
+  if (blocks instanceof Error && !replacing) throw blocks;
+  if (blocks) {
+    result.warnings = unsupportedMarkdownWarnings(parsed.markdown).map(warning => `${warning.code}: ${warning.message}`);
+    result.lossy = result.warnings.length > 0;
+  }
+  if (parsed.strict === true && result.lossy) {
+    throw new Error(`strict=true refused Markdown that would lose content; nothing was written. ${result.warnings.join(" ")}`);
+  }
+  return { ...result, contract: blocks ? { markdown: parsed.markdown, blocks } : undefined };
+}
 
 const MARKDOWN_EXPORT_SUPPORTED_FLAVOURS = new Set<string>([
   "affine:paragraph",
@@ -1899,6 +1931,14 @@ export function registerDocTools(
     return noteId;
   }
 
+  /** Default append target: the page's last text note in page order, as in the contract tools. */
+  function appendNoteBlock(blocks: Y.Map<any>): string {
+    // The contract's column layout splits page text into several notes (see contract/columns.ts).
+    const pageId = findBlockIdByFlavour(blocks, "affine:page");
+    const ids = pageId ? childIdsFrom(findBlockById(blocks, pageId)?.get("sys:children")) : [];
+    return ids.filter(id => isTextNote(findBlockById(blocks, id))).at(-1) ?? ensureNoteBlock(blocks);
+  }
+
   function buildDefaultNoteBackground(): Y.Map<any> {
     const map = new Y.Map<any>();
     map.set("light", "#ffffff");
@@ -2452,7 +2492,7 @@ export function registerDocTools(
         // children of the surface block, not inside a note.
         parentId = ensureSurfaceBlock(blocks);
       } else {
-        parentId = ensureNoteBlock(blocks);
+        parentId = appendNoteBlock(blocks);
       }
     }
     const parentBlock = findBlockById(blocks, parentId);
@@ -2936,10 +2976,8 @@ export function registerDocTools(
             const columnId = columnIds[columnIndex];
             const cellText = tableData[rowIndex]?.[columnIndex] ?? "";
             const cellDeltas = normalized.tableCellDeltas?.[rowIndex]?.[columnIndex];
-            const cellYText = makeTableCellText(
-              cellDeltas ?? cellText,
-              isHeader,
-            );
+            // Given deltas carry their own marks, as a Markdown header cell does. Only plain header text is made bold.
+            const cellYText = cellDeltas ? makeText(cellDeltas) : makeTableCellText(cellText, isHeader);
             block.set(`prop:cells.${rowId}:${columnId}.text`, cellYText);
           }
         }
@@ -3480,6 +3518,8 @@ export function registerDocTools(
         strict: parsed.strict,
         placement: { parentId: blockId },
       }, databaseRows) : undefined;
+      // Text after a column group's anchor belongs after the group, as the contract tools keep it.
+      const warnings = layoutColumns(blocks).map(warning => warning.message);
 
       await setNewDatabaseRowCreators(databaseRows);
 
@@ -3489,7 +3529,6 @@ export function registerDocTools(
       // Creating an empty table is supported, but nothing on the result said the
       // cells were empty, so a caller that meant to pass cell content had no
       // signal. Name the three ways to fill it rather than rejecting the call.
-      const warnings: string[] = [];
       if (normalized.type === "table" && !normalized.tableData && !normalized.tableCellDeltas) {
         warnings.push(
           `Table ${blockId} was created with no cell content. Pass tableData or tableCellDeltas on append_block to fill it, or use update_table_cell to set cells afterwards.`,
@@ -3859,6 +3898,7 @@ export function registerDocTools(
     doc: Y.Doc,
     tagOptionsById: Map<string, WorkspaceTagOption> = new Map(),
     workspaceTags?: readonly string[],
+    pageTitles: ReadonlyMap<string, string | null> = new Map(),
   ): {
     title: string;
     tags: string[];
@@ -3913,6 +3953,7 @@ export function registerDocTools(
         text: richTextValueToString(textValue) || null,
         textDeltas: richTextValueToDeltas(textValue),
         checked: typeof block.get("prop:checked") === "boolean" ? Boolean(block.get("prop:checked")) : null,
+        order: typeof block.get("prop:order") === "number" ? block.get("prop:order") : null,
         language: asStringOrNull(block.get("prop:language")),
         childIds,
         url: asStringOrNull(block.get("prop:url")),
@@ -3921,6 +3962,8 @@ export function registerDocTools(
         tableData: table?.tableData ?? null,
         tableCellDeltas: table?.tableCellDeltas ?? null,
         latex: asStringOrNull(block.get("prop:latex")),
+        pageId: asStringOrNull(block.get("prop:pageId")),
+        pageTitle: pageTitles.get(asStringOrNull(block.get("prop:pageId")) ?? "") ?? null,
       };
       blocksById.set(blockId, entry);
 
@@ -4378,38 +4421,8 @@ export function registerDocTools(
     const strict = parsed.strict !== false;
     const replaceExisting = parsed.replaceExisting === true;
     const blocks = doc.getMap("blocks") as Y.Map<any>;
-    let replaceParentId: string | undefined;
     let skippedCount = 0;
-    let removedCount = 0;
-    let removedEmptyParagraphCount = 0;
     const blockIds: string[] = [];
-
-    if (replaceExisting) {
-      replaceParentId = ensureNoteBlock(blocks);
-      const noteBlock = findBlockById(blocks, replaceParentId);
-      if (!noteBlock) {
-        throw new Error("Unable to resolve note block for markdown replacement.");
-      }
-      const noteChildren = ensureChildrenArray(noteBlock);
-      const existingChildren = childIdsFrom(noteChildren);
-      const descendantBlockIds = collectDescendantBlockIds(blocks, existingChildren);
-      for (const descendantId of descendantBlockIds) {
-        const descendant = findBlockById(blocks, descendantId);
-        if (descendant) {
-          removedCount += 1;
-          if (
-            descendant.get("sys:flavour") === "affine:paragraph" &&
-            asText(descendant.get("prop:text")).length === 0
-          ) {
-            removedEmptyParagraphCount += 1;
-          }
-        }
-        blocks.delete(descendantId);
-      }
-      if (noteChildren.length > 0) {
-        noteChildren.delete(0, noteChildren.length);
-      }
-    }
 
     let operationIndex = 0;
     const subtreeSize = (operation: MarkdownOperation): number => 1 + (
@@ -4434,6 +4447,10 @@ export function registerDocTools(
           ));
           const context = resolveInsertContext(blocks, normalized);
           const { blockId, block, flavour, extraBlocks } = createBlock(normalized, blocks, context.parentBlock.get("sys:flavour"));
+          // A list start other than 1 lives on its first item, as the contract writer stores it.
+          if (operation.type === "list" && operation.order !== undefined && operation.order !== 1) {
+            block.set("prop:order", operation.order);
+          }
           blocks.set(blockId, block);
           for (const extra of extraBlocks ?? []) {
             blocks.set(extra.blockId, extra.block);
@@ -4466,14 +4483,112 @@ export function registerDocTools(
         }
       }
     };
-    appendOperations(parsed.operations, replaceParentId ? { parentId: replaceParentId } : parsed.placement);
+    appendOperations(parsed.operations, parsed.placement);
     return {
       appendedCount: blockIds.length,
       skippedCount,
-      removedCount,
-      removedEmptyParagraphCount,
+      removedCount: 0,
+      removedEmptyParagraphCount: 0,
       blockIds,
+      stateWarnings: [] as string[],
     };
+  }
+
+  /**
+   * Replaces the page body. The legacy writer builds the new blocks on an empty page, or the contract reconciler
+   * reads Markdown with contract syntax itself. It keeps each unchanged block with its ID and native state and
+   * reports every state it drops.
+   */
+  async function replaceDocBody(doc: Y.Doc, socket: WorkspaceSocket, parsed: {
+    workspaceId: string;
+    docId: string;
+    operations: MarkdownOperation[];
+    strict?: boolean;
+    contract?: ContractMarkdown;
+  }) {
+    const built = new Y.Doc(), workspace = new Y.Doc();
+    try {
+      const session = await markdownSession(socket, parsed.workspaceId, workspace);
+      const blocks = doc.getMap("blocks") as Y.Map<any>;
+      const emptyBefore = new Map([...blocks].map(([id, block]) => [
+        id,
+        block.get("sys:flavour") === "affine:paragraph" && asText(block.get("prop:text")).length === 0,
+      ]));
+      let result = { appendedCount: 0, skippedCount: 0, blockIds: [] as string[] };
+      if (!parsed.contract) {
+        const builtBlocks = built.getMap("blocks") as Y.Map<any>;
+        const pageId = crypto.randomUUID();
+        builtBlocks.set(pageId, newBlock("affine:page", {}, pageId));
+        const noteId = attach(builtBlocks, builtBlocks.get(pageId), newBlock("affine:note"));
+        result = applyMarkdownOperationsToDoc(built, { ...parsed, placement: { parentId: noteId }, replaceExisting: true }, []);
+      }
+      const warnings = (await withIncomingLinks(
+        session,
+        parsed.docId,
+        () => readIncomingLinks(socket, parsed.workspaceId, parsed.docId),
+        () => parsed.contract
+          ? replaceMarkdown(session, parsed.docId, doc, parsed.contract.markdown, true)
+          : replaceWithBlocks(session, parsed.docId, doc, built),
+      )).map(warning => `${warning.code}: ${warning.message}`);
+      const dropped = warnings.filter(losesContent);
+      if (parsed.strict === true && dropped.length) {
+        throw new Error(`strict=true refused a replacement that would drop native state or keep Markdown in another form; nothing was written. ${dropped.join(" ")}`);
+      }
+      // A new copy of a file gets its blob's type and size, as the contract writers give it.
+      for (const warning of await completePendingFiles(blocks, blobLookup(gql, parsed.workspaceId)))
+        warnings.push(`${warning.code}: ${warning.message}`);
+      const removed = [...emptyBefore].filter(([id]) => !blocks.has(id));
+      if (parsed.contract) {
+        const created = [...blocks.keys()].filter(id => !emptyBefore.has(id));
+        result = { appendedCount: created.length, skippedCount: 0, blockIds: created };
+      }
+      return {
+        ...result,
+        removedCount: removed.length,
+        removedEmptyParagraphCount: removed.filter(([, empty]) => empty).length,
+        stateWarnings: warnings,
+      };
+    } finally {
+      built.destroy();
+      workspace.destroy();
+    }
+  }
+
+  /** The contract writers' references, finished upload blobs and page titles for one workspace. */
+  function sessionFor(workspaceId: string, meta?: Y.Map<any>): MarkdownSession {
+    return {
+      ref: (input: string) => parseContractRef(input, workspaceId),
+      format: (ref: ContractRef) => formatContractRef(ref, workspaceId, gql.baseUrl),
+      resolveFile: (reference: string) => meta?.get(fileKey(reference.replace(/^file:\/\//, ""))) ?? reference.replace(/^file:\/\//, ""),
+      pages: () => (meta?.get("pages") as Y.Array<any> | undefined)?.toArray().filter(page => page instanceof Y.Map) ?? [],
+    };
+  }
+  async function markdownSession(socket: WorkspaceSocket, workspaceId: string, workspace: Y.Doc): Promise<MarkdownSession> {
+    // The contract read tools name a mentioned or linked page by its title, so the page renders the same here.
+    const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+    if (snapshot.missing) Y.applyUpdate(workspace, Buffer.from(snapshot.missing, "base64"));
+    return sessionFor(workspaceId, workspace.getMap("meta"));
+  }
+
+  /** Appends Markdown with contract syntax as the contract writers build it, at the legacy placement. */
+  async function appendContractBlocks(doc: Y.Doc, socket: WorkspaceSocket, parsed: {
+    workspaceId: string;
+    placement?: AppendPlacement;
+    contract: ContractMarkdown;
+  }) {
+    const workspace = new Y.Doc();
+    try {
+      const session = await markdownSession(socket, parsed.workspaceId, workspace);
+      const blocks = doc.getMap("blocks") as Y.Map<any>;
+      const context = resolveInsertContext(blocks, {
+        placement: parsed.placement, strict: true, type: "paragraph", xProvided: false, yProvided: false, widthProvided: false, heightProvided: false,
+      });
+      const blockIds = insertContractBlocks(session, blocks, context.parentBlock, parsed.contract.blocks as ContractBlock[], context.insertIndex);
+      const warnings = (await completePendingFiles(blocks, blobLookup(gql, parsed.workspaceId))).map(warning => `${warning.code}: ${warning.message}`);
+      return { appendedCount: blockIds.length, skippedCount: 0, removedCount: 0, removedEmptyParagraphCount: 0, blockIds, stateWarnings: warnings };
+    } finally {
+      workspace.destroy();
+    }
   }
 
   async function applyMarkdownOperationsInternal(parsed: {
@@ -4483,12 +4598,15 @@ export function registerDocTools(
     strict?: boolean;
     placement?: AppendPlacement;
     replaceExisting?: boolean;
+    contract?: ContractMarkdown;
   }): Promise<{
     appendedCount: number;
     skippedCount: number;
     removedCount: number;
     removedEmptyParagraphCount: number;
     blockIds: string[];
+    stateWarnings: string[];
+    layoutWarnings: string[];
   }> {
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
@@ -4505,13 +4623,19 @@ export function registerDocTools(
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
       const pendingUpdate = captureDocUpdate(doc);
       const databaseRows: Y.Map<any>[] = [];
-      const result = applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
+      const result = parsed.replaceExisting
+        ? await replaceDocBody(doc, socket, parsed)
+        : parsed.contract
+          ? await appendContractBlocks(doc, socket, { ...parsed, contract: parsed.contract })
+          : applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
+      // Text after a column group's anchor belongs after the group, as the contract tools keep it.
+      const layoutWarnings = layoutColumns(doc.getMap("blocks") as Y.Map<any>).map(warning => warning.message);
       await setNewDatabaseRowCreators(databaseRows);
 
       const delta = pendingUpdate.finish();
       await pushPageDocUpdate(socket, parsed.workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
 
-      return result;
+      return { ...result, layoutWarnings };
     } finally {
       socket.disconnect();
     }
@@ -4531,6 +4655,16 @@ export function registerDocTools(
         strict,
         placement: { parentId: skeleton.noteId },
       }, []);
+    } finally {
+      skeleton.doc.destroy();
+    }
+  }
+
+  // Contract blocks build on an empty page first, so a refusal creates no page.
+  function preflightContractBlocksBeforeCreate(blocks: ContractBlock[], workspaceId: string): void {
+    const skeleton = createDocSkeleton("Markdown preflight");
+    try {
+      insertContractBlocks(sessionFor(workspaceId), skeleton.blocks, skeleton.blocks.get(skeleton.noteId), blocks);
     } finally {
       skeleton.doc.destroy();
     }
@@ -6186,12 +6320,14 @@ export function registerDocTools(
       let tagOptionsById = new Map<string, WorkspaceTagOption>();
       let workspaceTags: string[] | undefined;
       let registered = false;
+      let pageTitles = new Map<string, string | null>();
       const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
       if (workspaceSnapshot.missing) {
         const workspaceDoc = new Y.Doc();
         Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
         const workspaceMeta = workspaceDoc.getMap("meta");
         tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
+        pageTitles = new Map(getWorkspacePageEntries(workspaceMeta).map(page => [page.id, page.title]));
         const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
         if (workspacePage) {
           workspaceTags = getStringArray(workspacePage.tagsArray);
@@ -6235,6 +6371,7 @@ export function registerDocTools(
         tableCellDeltas?: TextDelta[][][];
         tableColumnWidths?: Array<number | null>;
         linkedDocIds: string[];
+        linkedDocs: Array<{ docId: string; title: string | null }>;
         checked: boolean | null;
         language: string | null;
         preview: boolean | null;
@@ -6257,7 +6394,11 @@ export function registerDocTools(
         const textValue = asText(propText);
         const deltas = richTextValueToDeltas(propText) ?? [];
         const table = flavour === "affine:table" ? extractTableData(raw) : null;
-        const linkedDocIds = extractLinkedPageRefs(propText);
+        // A linked-doc or synced-doc card names its target in prop:pageId, not in text.
+        const cardTarget = flavour === "affine:embed-linked-doc" || flavour === "affine:embed-synced-doc"
+          ? asStringOrNull(raw.get("prop:pageId"))
+          : null;
+        const linkedDocIds = cardTarget ? [cardTarget] : extractLinkedPageRefs(propText);
         const language = raw.get("prop:language");
         const preview = raw.get("prop:preview");
         const checked = raw.get("prop:checked");
@@ -6283,6 +6424,7 @@ export function registerDocTools(
             tableColumnWidths: table.columnWidths,
           } : {}),
           linkedDocIds,
+          linkedDocs: linkedDocIds.map(docId => ({ docId, title: pageTitles.get(docId) ?? null })),
           checked: typeof checked === "boolean" ? checked : null,
           language: typeof language === "string" ? language : null,
           preview: typeof preview === "boolean" ? preview : null,
@@ -6316,7 +6458,7 @@ export function registerDocTools(
       // If includeMarkdown is requested, reuse the same render path as export_doc_markdown
       let markdown: string | undefined;
       if (parsed.includeMarkdown) {
-        const collected = collectDocForMarkdown(doc, new Map(), workspaceTags);
+        const collected = collectDocForMarkdown(doc, new Map(), workspaceTags, pageTitles);
         const rendered = renderBlocksToMarkdown({
           rootBlockIds: collected.rootBlockIds,
           blocksById: collected.blocksById,
@@ -6995,7 +7137,7 @@ export function registerDocTools(
         rows: z.number().int().min(1).max(20).optional().describe("Table row count"),
         columns: z.number().int().min(1).max(20).optional().describe("Table column count"),
         tableData: z.array(z.array(z.string())).optional().describe("Plain-text cell contents for type='table', as rows of columns. Row count must equal `rows` and every row length must equal `columns`. Omit to create an empty table."),
-        tableCellDeltas: z.array(z.array(z.array(TextDeltaInput))).optional().describe('Rich-text deltas per cell for type="table", parallel to `tableData` as [row][column][delta]. A cell with deltas here overrides plain text at the same position. LinkedPage references require insert: " " and a pageId in reference attributes.'),
+        tableCellDeltas: z.array(z.array(z.array(TextDeltaInput))).optional().describe('Rich-text deltas per cell for type="table", parallel to `tableData` as [row][column][delta]. A cell with deltas here overrides plain text at the same position and keeps exactly these marks; only plain-text header cells are made bold. LinkedPage references require insert: " " and a pageId in reference attributes.'),
         latex: z.string().optional().describe("Latex expression"),
         level: z.number().int().min(1).max(6).optional().describe("Heading level for type=heading"),
         style: AppendBlockListStyle.optional().describe("List style for type=list"),
@@ -7038,12 +7180,14 @@ export function registerDocTools(
       await joinWorkspace(socket, workspaceId);
       let tagOptionsById = new Map<string, WorkspaceTagOption>();
       let workspaceTags: string[] | undefined;
+      let pageTitles = new Map<string, string | null>();
       const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
       if (workspaceSnapshot.missing) {
         const wsDoc = new Y.Doc();
         Y.applyUpdate(wsDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
         const workspaceMeta = wsDoc.getMap("meta");
         tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
+        pageTitles = new Map(getWorkspacePageEntries(workspaceMeta).map(page => [page.id, page.title]));
         const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
         if (workspacePage) {
           workspaceTags = getStringArray(workspacePage.tagsArray);
@@ -7070,7 +7214,7 @@ export function registerDocTools(
 
       const doc = new Y.Doc();
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-      const collected = collectDocForMarkdown(doc, tagOptionsById, workspaceTags);
+      const collected = collectDocForMarkdown(doc, tagOptionsById, workspaceTags, pageTitles);
       const rendered = renderBlocksToMarkdown({
         rootBlockIds: collected.rootBlockIds,
         blocksById: collected.blocksById,
@@ -7221,25 +7365,29 @@ export function registerDocTools(
     parentDocId?: string;
     folderId?: string;
   }) => {
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
+    const workspaceId = parsed.workspaceId || defaults.workspaceId;
+    if (!workspaceId) {
+      throw new Error("workspaceId is required. Provide it or set AFFINE_WORKSPACE_ID.");
+    }
+    const parsedMarkdown = parseMarkdownForImport(parsed, workspaceId);
     let operations = [...parsedMarkdown.operations];
+    let blocks = parsedMarkdown.contract && [...(parsedMarkdown.contract.blocks as ContractBlock[])];
     let title = (parsed.title ?? "").trim();
-    if (!title && operations.length > 0) {
-      const first = operations[0];
-      if (first.type === "heading" && first.level === 1) {
-        title = first.text.trim() || "Untitled";
+    const first = (blocks ?? operations)[0];
+    if (!title && first?.type === "heading" && first.level === 1) {
+      title = first.text!.trim() || "Untitled";
+      // A title is plain text, so a heading with marks, links or embeds also stays in the body.
+      if (((first.deltas ?? []) as TextDelta[]).every(delta => !delta.attributes)) {
         operations = operations.slice(1);
+        blocks &&= blocks.slice(1);
       }
     }
     if (!title) {
       title = "Untitled";
     }
 
-    const workspaceId = parsed.workspaceId || defaults.workspaceId;
-    if (!workspaceId) {
-      throw new Error("workspaceId is required. Provide it or set AFFINE_WORKSPACE_ID.");
-    }
-    preflightMarkdownOperationsBeforeCreate(
+    if (blocks) preflightContractBlocksBeforeCreate(blocks, workspaceId);
+    else preflightMarkdownOperationsBeforeCreate(
       operations,
       workspaceId,
       parsed.strict !== false,
@@ -7257,15 +7405,18 @@ export function registerDocTools(
       removedCount: 0,
       removedEmptyParagraphCount: 0,
       blockIds: [] as string[],
+      stateWarnings: [] as string[],
+      layoutWarnings: [] as string[],
     };
 
-    if (operations.length > 0) {
+    if ((blocks ?? operations).length > 0) {
       try {
         applied = await applyMarkdownOperationsInternal({
           workspaceId: created.workspaceId,
           docId: created.docId,
           operations,
           strict: parsed.strict,
+          contract: blocks ? { markdown: parsed.markdown, blocks } : undefined,
         });
       } catch (error) {
         throw documentCreationMaterializationError(
@@ -7299,6 +7450,8 @@ export function registerDocTools(
     const warnings = mergeWarnings(
       parsedMarkdown.warnings,
       applyWarnings,
+      applied.stateWarnings,
+      applied.layoutWarnings,
       placement.warnings,
       folderPlacement.warnings,
     );
@@ -7314,7 +7467,7 @@ export function registerDocTools(
       folderLinked: folderPlacement.folderLinked,
       folderNodeId: folderPlacement.folderNodeId,
       warnings,
-      lossy: MARKDOWN_IMPORT_IS_LOSSY || parsedMarkdown.lossy || applied.skippedCount > 0,
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.some(losesContent),
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7351,7 +7504,7 @@ export function registerDocTools(
         workspaceId: WorkspaceId.optional(),
         title: z.string().optional(),
         markdown: MarkdownContent.describe("Markdown content to import"),
-        strict: z.boolean().optional(),
+        strict: z.boolean().optional().describe("true refuses Markdown that would lose content and writes nothing; omitted applies it and reports lossy with warnings"),
         parentDocId: z.string().optional().describe("If provided, the new doc is automatically embedded into this parent doc as a linked child (visible in sidebar)."),
         folderId: z.string().optional().describe("Optional folder ID to place the doc in. Use list_organize_nodes to find folder IDs."),
       },
@@ -7430,13 +7583,14 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
+    const parsedMarkdown = parseMarkdownForImport(parsed, workspaceId);
     const applied = await applyMarkdownOperationsInternal({
       workspaceId,
       docId: parsed.docId,
       operations: parsedMarkdown.operations,
       strict: parsed.strict,
       placement: parsed.placement,
+      contract: parsedMarkdown.contract,
     });
 
     const applyWarnings =
@@ -7450,8 +7604,8 @@ export function registerDocTools(
       appended: applied.appendedCount > 0,
       appendedCount: applied.appendedCount,
       blockIds: applied.blockIds,
-      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings),
-      lossy: MARKDOWN_IMPORT_IS_LOSSY || parsedMarkdown.lossy || applied.skippedCount > 0,
+      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings, applied.stateWarnings, applied.layoutWarnings),
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.some(losesContent),
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7470,7 +7624,7 @@ export function registerDocTools(
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         markdown: MarkdownContent.describe("Markdown content to append"),
-        strict: z.boolean().optional(),
+        strict: z.boolean().optional().describe("true refuses Markdown that would lose content and writes nothing; omitted applies it and reports lossy with warnings"),
         placement: z
           .object({
             parentId: z.string().optional(),
@@ -7497,10 +7651,10 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
+    const parsedMarkdown = parseMarkdownForImport(parsed, workspaceId, true);
     if (parsedMarkdown.operations.length === 0 && parsed.allowEmpty !== true) {
       throw new Error(
-        "Refusing to replace the document with empty Markdown. Pass allowEmpty=true to confirm clearing the main note.",
+        "Refusing to replace the document with empty Markdown. Pass allowEmpty=true to confirm clearing the page body.",
       );
     }
     const applied = await applyMarkdownOperationsInternal({
@@ -7509,6 +7663,7 @@ export function registerDocTools(
       operations: parsedMarkdown.operations,
       strict: parsed.strict,
       replaceExisting: true,
+      contract: parsedMarkdown.contract,
     });
 
     const applyWarnings = [
@@ -7524,8 +7679,8 @@ export function registerDocTools(
       workspaceId,
       docId: parsed.docId,
       replaced: true,
-      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings),
-      lossy: MARKDOWN_IMPORT_IS_LOSSY || parsedMarkdown.lossy || applied.skippedCount > 0,
+      warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings, applied.stateWarnings),
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.some(losesContent),
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,
@@ -7539,13 +7694,13 @@ export function registerDocTools(
     "replace_doc_with_markdown",
     {
       title: "Replace Document With Markdown",
-      description: "Replace the main note content of a document with markdown content.",
+      description: "Replace the page body of a document with markdown content. Unchanged blocks keep their IDs and native state.",
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         markdown: MarkdownContent.describe("Markdown content to replace with"),
-        strict: z.boolean().optional(),
-        allowEmpty: z.boolean().optional().describe("Set true to explicitly allow clearing the main note when Markdown produces no blocks."),
+        strict: z.boolean().optional().describe("true refuses Markdown that would lose content and writes nothing; omitted applies it and reports lossy with warnings"),
+        allowEmpty: z.boolean().optional().describe("Set true to explicitly allow clearing the page body when Markdown produces no blocks."),
       },
     },
     replaceDocWithMarkdownHandler as any
@@ -7785,6 +7940,34 @@ export function registerDocTools(
   }, listChildrenHandler as any);
 
   // ─── update_doc_title ───────────────────────────────────────────────────────
+  // Sets the sidebar title (workspace metadata) and the doc's page block title on a joined socket.
+  async function writeDocTitle(socket: any, workspaceId: string, docId: string, newTitle: string): Promise<void> {
+    const wsDoc = await loadWorkspaceMetadataDoc(socket, workspaceId);
+    const page = workspacePageById(wsDoc, docId);
+    if (!page) {
+      throw new Error(`Document ${docId} is not present in workspace ${workspaceId}.`);
+    }
+    const pendingUpdate = captureDocUpdate(wsDoc);
+    page.set("title", newTitle);
+    const delta = pendingUpdate.finish();
+    await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(delta).toString("base64"));
+    const snap = await loadDoc(socket, workspaceId, docId);
+    if (snap.missing) {
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
+      const pendingUpdate = captureDocUpdate(doc);
+      const blocks = doc.getMap("blocks") as Y.Map<any>;
+      for (const [, raw] of blocks) {
+        if (!(raw instanceof Y.Map)) continue;
+        if (raw.get("sys:flavour") === "affine:page") {
+          const titleText = new Y.Text(); titleText.insert(0, newTitle);
+          raw.set("prop:title", titleText); break;
+        }
+      }
+      const delta = pendingUpdate.finish();
+      await pushPageDocUpdate(socket, workspaceId, docId, Buffer.from(delta).toString("base64"));
+    }
+  }
   const updateDocTitleHandler = async (parsed: { workspaceId?: string; docId: string; title: string }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required.");
@@ -7795,31 +7978,7 @@ export function registerDocTools(
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
     try {
       await joinWorkspace(socket, workspaceId);
-      const wsDoc = await loadWorkspaceMetadataDoc(socket, workspaceId);
-      const page = workspacePageById(wsDoc, parsed.docId);
-      if (!page) {
-        throw new Error(`Document ${parsed.docId} is not present in workspace ${workspaceId}.`);
-      }
-      const pendingUpdate = captureDocUpdate(wsDoc);
-      page.set("title", newTitle);
-      const delta = pendingUpdate.finish();
-      await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(delta).toString("base64"));
-      const snap = await loadDoc(socket, workspaceId, parsed.docId);
-      if (snap.missing) {
-        const doc = new Y.Doc();
-        Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
-        const pendingUpdate = captureDocUpdate(doc);
-        const blocks = doc.getMap("blocks") as Y.Map<any>;
-        for (const [, raw] of blocks) {
-          if (!(raw instanceof Y.Map)) continue;
-          if (raw.get("sys:flavour") === "affine:page") {
-            const titleText = new Y.Text(); titleText.insert(0, newTitle);
-            raw.set("prop:title", titleText); break;
-          }
-        }
-        const delta = pendingUpdate.finish();
-        await pushPageDocUpdate(socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-      }
+      await writeDocTitle(socket, workspaceId, parsed.docId, newTitle);
       return receipt("doc.update_title", {
         workspaceId,
         updated: true,
@@ -9114,14 +9273,29 @@ export function registerDocTools(
         }
       }
 
+      // A linked row's text is its LinkedPage reference, and AFFiNE shows the linked doc's title there,
+      // so a title write renames that doc instead of replacing the reference with plain text.
+      const linkedDocId = parsed.linkedDocId || readLinkedDocId(rowBlock);
+      const linkedTitle = titleValue === null
+        ? ""
+        : (typeof titleValue === "string" ? titleValue : titleValue.map(delta => delta.insert).join("")).trim();
+      // A linked row shows its page's title, and a page cannot be renamed to nothing, so the call is refused.
+      if (linkedDocId && titleValue !== null && !linkedTitle) {
+        throw new Error(`Row '${parsed.rowBlockId}' shows the title of document ${linkedDocId}, which cannot be empty; nothing was written. Pass a non-empty title.`);
+      }
+      // The rename would fail after the cells were pushed, so a missing linked doc fails before any write.
+      if (linkedDocId && linkedTitle && !workspacePageById(await loadWorkspaceMetadataDoc(ctx.socket, workspaceId), linkedDocId)) {
+        throw new Error(`Row '${parsed.rowBlockId}' links to document ${linkedDocId}, which is not in workspace ${workspaceId}; nothing was written.`);
+      }
       if (parsed.linkedDocId) {
         rowBlock.set("prop:text", makeLinkedDocText(parsed.linkedDocId));
-      } else if (titleValue !== null) {
+      } else if (titleValue !== null && !linkedDocId) {
         rowBlock.set("prop:text", makeText(titleValue));
       }
 
       const delta = ctx.pendingUpdate.finish();
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
+      if (linkedDocId && linkedTitle) await writeDocTitle(ctx.socket, workspaceId, linkedDocId, linkedTitle);
 
       return text({
         updated: true,

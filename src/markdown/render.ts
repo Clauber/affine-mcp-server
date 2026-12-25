@@ -26,7 +26,38 @@ type RenderState = {
   unsupportedInlineAttributeCount: number;
   inlineLossSet: Set<string>;
   visited: Set<string>;
+  /** Numbered items that start a list at a number other than 1, from listStarts. */
+  listStarts: Map<string, { number: number; blankBefore: boolean }>;
 };
+
+/**
+ * Finds each numbered item that starts a list at a number other than 1. CommonMark lets only a list
+ * that starts at 1 interrupt a paragraph, so one that follows its parent item's text or a sibling
+ * that is not a list needs a blank line before it.
+ */
+function listStarts(rootBlockIds: string[], blocksById: Map<string, MarkdownRenderableBlock>) {
+  const starts: RenderState["listStarts"] = new Map();
+  const visit = (ids: string[], parent?: MarkdownRenderableBlock) => {
+    let previous: MarkdownRenderableBlock | undefined;
+    for (const id of ids) {
+      const block = blocksById.get(id);
+      if (!block) continue;
+      const continues = previous?.flavour === "affine:list" && previous.type === "numbered";
+      if (block.flavour === "affine:list" && block.type === "numbered" && !continues && typeof block.order === "number" && block.order !== 1) {
+        // Top-level blocks are already joined with blank lines. A list starting above 1 cannot interrupt a
+        // paragraph, so a list item's or plain paragraph's first child list needs one too.
+        const blankBefore = previous
+          ? previous.flavour !== "affine:list" && parent !== undefined
+          : parent?.flavour === "affine:list" || (parent?.flavour === "affine:paragraph" && !/^(h[1-6]|quote)$/.test(parent.type ?? ""));
+        starts.set(id, { number: block.order, blankBefore });
+      }
+      previous = block;
+    }
+  };
+  visit(rootBlockIds);
+  for (const block of blocksById.values()) visit(childList(block), block);
+  return starts;
+}
 
 type RenderChunk = {
   lines: string[];
@@ -244,7 +275,10 @@ function renderTextDelta(
     const markerCount = /^[ \u200B]+$/.test(insert)
       ? insert.length
       : 1;
-    return link.repeat(markerCount);
+    if (attributes.code) {
+      recordInlineLoss(state, context, "code", "a page link cannot be inline code");
+    }
+    return applyInlineFormatting(link.repeat(markerCount), { ...attributes, link: null }, context, state);
   }
 
   let text = insert;
@@ -461,14 +495,13 @@ function renderBlock(
       }
 
       const childContainer = container === "callout" || type !== "quote" ? container : "quote";
+      lines = lines.filter(line => line.length > 0);
       for (const childId of children) {
-        const child = renderBlock(childId, listIndent, state, childContainer);
-        if (child.lines.length > 0) {
-          lines.push(...child.lines);
-        }
+        const blankBefore = state.listStarts.get(childId)?.blankBefore;
+        lines.push(...renderBlock(childId, listIndent, state, childContainer).lines.filter((line, i) => line.length > 0 || (blankBefore && i === 0)));
       }
 
-      return { lines: lines.filter(line => line.length > 0), isList: false };
+      return { lines, isList: false };
     }
 
     case "affine:list": {
@@ -476,7 +509,7 @@ function renderBlock(
       const style = type === "numbered" ? "numbered" : type === "todo" ? "todo" : "bulleted";
       const marker =
         style === "numbered"
-          ? "1."
+          ? `${state.listStarts.get(blockId)?.number ?? 1}.`
           : style === "todo"
             ? block.checked
               ? "- [x]"
@@ -484,19 +517,24 @@ function renderBlock(
             : "-";
       // CommonMark content starts after "1. " for ordered lists and "- "
       // for bullet/task lists. Accumulate columns, not a fixed two per level.
-      const contentIndent = listIndent + (style === "numbered" ? 3 : 2);
+      const contentIndent = listIndent + (style === "numbered" ? marker.length + 1 : 2);
       const [firstLine, ...continuationLines] = text.split(/\r\n|\r|\n/);
       const lines: string[] = [
+        ...(state.listStarts.get(blockId)?.blankBefore ? [""] : []),
         `${indent}${marker}${firstLine ? ` ${firstLine}` : ""}`,
         ...continuationLines.map(line => `${" ".repeat(contentIndent)}${line}`),
       ];
 
       for (const childId of children) {
-        const child = state.blocksById.get(childId);
-        const nextIndent = child?.flavour === "affine:list" ? contentIndent : listIndent;
-        const rendered = renderBlock(childId, nextIndent, state, container === "callout" ? container : "list");
-        if (rendered.lines.length > 0) {
+        const isList = state.blocksById.get(childId)?.flavour === "affine:list";
+        const rendered = renderBlock(childId, isList ? contentIndent : 0, state, container === "callout" ? container : "list");
+        if (rendered.lines.length === 0) continue;
+        if (isList) {
           lines.push(...rendered.lines);
+        } else {
+          // Other child blocks sit at the item's content column after a blank line, so
+          // re-import keeps them inside the item instead of ending the list.
+          lines.push("", ...rendered.lines.map(line => line ? " ".repeat(contentIndent) + line : line));
         }
       }
 
@@ -561,6 +599,23 @@ function renderBlock(
         return { lines: [escapeMarkdownPlainText(label)], isList: false };
       }
       return { lines: [markdownLink], isList: false };
+    }
+
+    case "affine:embed-linked-doc":
+    case "affine:embed-synced-doc": {
+      const pageId = (block.pageId ?? "").trim();
+      const link = pageId
+        ? renderMarkdownLink((block.pageTitle ?? "").trim() || pageId, `LinkedPage:${pageId}`)
+        : null;
+      const kind = flavour === "affine:embed-linked-doc" ? "Linked-doc" : "Synced-doc";
+      state.unsupportedCount += 1;
+      if (link === null) {
+        addWarning(state, `${kind} card '${blockId}' had no target page and was skipped.`);
+        return { lines: [], isList: false };
+      }
+      // The target stays readable in place; Markdown has no card, so re-import makes an inline page link.
+      addWarning(state, `${kind} card '${blockId}' to page '${pageId}' was exported as a page link; Markdown re-import creates an inline page link, not a card.`);
+      return { lines: [link], isList: false };
     }
 
     case "affine:image": {
@@ -661,6 +716,7 @@ export function renderBlocksToMarkdown(input: {
     unsupportedInlineAttributeCount: 0,
     inlineLossSet: new Set<string>(),
     visited: new Set<string>(),
+    listStarts: listStarts(input.rootBlockIds, input.blocksById),
   };
 
   const chunks: RenderChunk[] = [];

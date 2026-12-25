@@ -121,6 +121,9 @@ function testContentDecoding() {
   assert.equal(decodeBlobContent("test").length, 4, "plain text must not be guessed as Base64");
   assert.equal(decodeBlobContent("  test\n", "utf8").toString("utf8"), "  test\n");
   assert.equal(decodeBlobContent("dGVz\ndA==", "base64").toString("utf8"), "test");
+  // A 3.9 MB file used to overflow the regex engine's stack while checking its Base64.
+  const large = Buffer.alloc(3_900_001, 7);
+  assert.ok(decodeBlobContent(large.toString("base64"), "base64").equals(large));
 
   assert.throws(
     () => decodeBlobContent("dGVzdA=", "base64"),

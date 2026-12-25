@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as Y from "yjs";
-import { invalid } from "./errors.js";
+import { invalid, type Warning } from "./errors.js";
+import { affineOptionColor, defaultOptionColor } from "./colors.js";
 import {
   propertyCodecs,
   columnType,
@@ -29,7 +30,7 @@ export function schemaOf(block: Y.Map<any>): ContractSchema {
     }),
   );
 }
-export function columnFromInput(name: string, spec: any, existing?: Column): Column {
+export function columnFromInput(name: string, spec: any, existing?: Column, warnings: Warning[] = []): Column {
   const type = (spec.type ?? (existing && columnType(existing))) as ContractPropertyType;
   if (!Object.hasOwn(propertyCodecs, type)) invalid(`Unsupported property type "${type}".`);
   if (type === "formula" || type === "rollup") invalid(`AFFiNE has no ${type} engine.`);
@@ -43,17 +44,25 @@ export function columnFromInput(name: string, spec: any, existing?: Column): Col
   if (spec.options !== undefined) {
     if (!codec.acceptsOptions || !Array.isArray(spec.options))
       invalid(`Property "${name}" does not accept these options.`);
-    const old = existing ? optionsFor(existing) : [];
+    const old = existing ? optionsFor(existing) : [],
+      stored = existing ? (plain(existing.data.options) ?? []) : [],
+      property = spec.name ?? name;
     data.options = spec.options.map((o: any) => {
-      const name = typeof o === "string" ? o : (o.name ?? o.value);
-      if (typeof name !== "string" || !name) invalid("An option name is required.");
-      const kept = old.find((x) => x.id === o.id) ?? old.find((x) => x.name === name);
+      const label = typeof o === "string" ? o : (o.name ?? o.value);
+      if (typeof label !== "string" || !label) invalid("An option name is required.");
+      const kept = old.find((x) => x.id === o.id) ?? old.find((x) => x.name === label);
       if (o.id && existing && !old.some((x) => x.id === o.id)) invalid(`Unknown option ID "${o.id}".`);
-      return {
-        id: kept?.id ?? o.id ?? randomUUID(),
-        value: name,
-        color: o.color ?? kept?.color ?? "var(--affine-tag-blue)",
-      };
+      let color = stored.find((x: any) => x.id === kept?.id)?.color ?? defaultOptionColor;
+      if (o.color !== undefined) {
+        const mapped = affineOptionColor(o.color);
+        color = mapped.color;
+        if (mapped.fallback)
+          warnings.push({
+            code: "color_fallback",
+            message: `Option "${label}" of property "${property}" has Notion color ${o.color}, which AFFiNE cannot show. It is stored as ${mapped.fallback}.`,
+          });
+      }
+      return { id: kept?.id ?? o.id ?? randomUUID(), value: label, color };
     });
     if (new Set(data.options.map((o: any) => o.value)).size !== data.options.length) invalid("Duplicate option names.");
   }
@@ -63,8 +72,9 @@ export function columnFromInput(name: string, spec: any, existing?: Column): Col
   if (type === "relation" && !data.relationTarget) invalid(`Property "${name}" requires a relation target.`);
   return { ...existing, id: existing?.id ?? randomUUID(), name: spec.name ?? name, type: codec.affineType, data };
 }
-export function validateColumns(columns: Column[]) {
-  if (columns.filter((c) => columnType(c) === "title").length !== 1)
-    invalid("A database must have exactly one title property.");
+// requireTitle is false only for a database the old tools left without a title column.
+export function validateColumns(columns: Column[], requireTitle = true) {
+  const titles = columns.filter((c) => columnType(c) === "title").length;
+  if (titles > 1 || (requireTitle && titles !== 1)) invalid("A database must have exactly one title property.");
   if (new Set(columns.map((c) => c.name)).size !== columns.length) invalid("Duplicate property names.");
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify the affine_* Notion contract tools at the checked-out commit.
 #
-#   AFFINE_ENV_FILE=/path/to/affine.env EXPECT_SHA=<full sha> .agents/skills/verify-affine-mcp/verify.sh [doctor|acceptance|conformance|regressions|all]
+#   AFFINE_ENV_FILE=/path/to/affine.env EXPECT_SHA=<full sha> .agents/skills/verify-affine-mcp/verify.sh [doctor|acceptance|conformance|regressions|notion|all]
 #
 # Env:
 #   AFFINE_ENV_FILE   private env file of a running disposable stack (required)
@@ -13,7 +13,7 @@
 set -euo pipefail
 
 mode="${1:-all}"
-case "$mode" in doctor|acceptance|conformance|regressions|all) ;; *) echo "usage: $0 [doctor|acceptance|conformance|regressions|all]" >&2; exit 2 ;; esac
+case "$mode" in doctor|acceptance|conformance|regressions|notion|all) ;; *) echo "usage: $0 [doctor|acceptance|conformance|regressions|notion|all]" >&2; exit 2 ;; esac
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(git -C "$here" rev-parse --show-toplevel)"
@@ -55,15 +55,21 @@ mkdir -p "$RECEIPTS_DIR"
 chmod 700 "$RECEIPTS_DIR"
 
 status=0
-for suite in acceptance conformance regressions; do
+for suite in acceptance conformance regressions notion; do
   [[ "$mode" == "all" || "$mode" == "$suite" ]] || continue
   case "$suite" in
     acceptance) script="client-brain-acceptance.mjs" ;;
     conformance) script="contract-conformance.mjs" ;;
     regressions) script="contract-regressions.mjs" ;;
+    notion) script="notion-migration.mjs" ;;
   esac
   echo "== $suite"
   node --max-old-space-size=2048 "$repo/tests/contract/$script" || status=1
+  if [[ "$suite" == "notion" ]]; then
+    # The browser half reads the IDs the API half wrote to RECEIPTS_DIR and checks them in the AFFiNE web app.
+    echo "== notion-ui"
+    OUT="$RECEIPTS_DIR/ui" node --max-old-space-size=2048 "$repo/tests/contract/notion-migration-ui.mjs" || status=1
+  fi
 done
 
 echo "== receipts in $RECEIPTS_DIR (HEAD $head)"
