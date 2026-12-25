@@ -46,7 +46,6 @@ import { columnAnchorKey, columnGroupKey, columnIndexKey, pendingFile } from "./
 import { layoutColumns, noteBackground, shownBackgrounds } from "./columns.js";
 import { classifyRemovals, committedStateWarnings } from "./stateGuard.js";
 import { IncomingLinksNeeded, linkedBlockIds } from "./backlinks.js";
-import { legacyConstructs } from "./legacyConstructs.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
   p.kind === "cell"
@@ -136,7 +135,7 @@ function ownShape(block: Y.Map<any>, flavour: string) {
 
 const same = isDeepStrictEqual;
 
-export type ProtectedSpan = { node: MarkdownSpan; start: number; end: number; token: string; listChild: boolean };
+type ProtectedSpan = { node: MarkdownSpan; start: number; end: number; token: string; listChild: boolean };
 
 // Phase 1. The renderer supplies both the fetched string and exact native block spans.
 function protectedSpans(rendered: RenderedMarkdown): ProtectedSpan[] {
@@ -972,24 +971,12 @@ export function replaceMarkdown(
  * The page body becomes the blocks another writer, the legacy Markdown importer, built in `built`. Unchanged
  * blocks keep their IDs and native state. The legacy tool is destructive, so every loss is a warning.
  */
-export function replaceWithBlocks(
-  session: MarkdownSession,
-  docId: string,
-  doc: Y.Doc,
-  built: Y.Doc,
-  /** The Markdown each built block came from, by block ID. */
-  sources = new Map<string, string>(),
-) {
+export function replaceWithBlocks(session: MarkdownSession, docId: string, doc: Y.Doc, built: Y.Doc) {
   return reconcileMarkdown(
     session,
     docId,
     doc,
-    (rendered) => {
-      const { warnings, retained } = legacyConstructs(session, doc, rendered, built, sources);
-      // A retained block shows as its token in the built page, and as itself in the Markdown.
-      const markdown = retained.reduce((md, p) => md.replace(p.token, () => p.node.markdown), markdownOf(session, built, docId).markdown);
-      return { markdown, warnings, protectedNodes: retained, replacing: true, built };
-    },
+    () => ({ markdown: markdownOf(session, built, docId).markdown, warnings: [], protectedNodes: [], replacing: true, built }),
     true,
   );
 }

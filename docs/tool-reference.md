@@ -166,11 +166,15 @@ other than 1. A page reference holds one set of marks, so a mark on only part
 of its label reports. Each table cell keeps the marks its Markdown gives it,
 so a header cell is bold only when the Markdown makes it bold. The legacy
 importer has no form for the `affine_fetch` block tags, page mentions, images
-and native-block tokens. `create_doc_from_markdown` and `append_markdown` write
-new blocks, so no page block can keep one: each stays text with an
-`unsupported_markdown:` warning, the result reports `lossy: true`, and
-`strict: true` refuses before writing. Escaped tags and raw HTML stay text with
-no warning.
+and native-block tokens, so all three tools hand Markdown that holds one to the
+contract writers. `create_doc_from_markdown` and `append_markdown` then build
+it as `affine_create_pages` does, at the same placement. New blocks have no
+page block for an inline database, a card or an unknown block's token to stand
+for, so Markdown holding one is refused under either strict setting and nothing
+is written. In such Markdown an HTML block becomes an html code block with an
+`unsupported_markdown:` warning, as in the contract tools. Escaped tags, raw
+HTML and prose that starts with a bare tag word, such as `<file> is the
+placeholder`, hold no contract syntax and import as before, with no warning.
 
 `replace_doc_with_markdown` replaces the page body, every page-visible note,
 through the same reconciliation as `affine_update_page`. The legacy importer
@@ -186,11 +190,12 @@ drops, including a block link whose target it removes, gets a
 `native_state_dropped:` warning
 naming the block, the result reports `lossy: true`, and `strict: true` refuses
 the replacement before writing. An identical table keeps every cell's marks.
-Where Markdown with a block tag, page mention, image or native-block token is a
-block of the page, unchanged, the block stays, with its ID and
-native state, as `affine_update_page` keeps it. Anything else of that kind stays
-text with an `unsupported_markdown:` warning, which reports `lossy: true` and
-makes `strict: true` refuse the replacement.
+Markdown with a block tag, page mention, image or native-block token goes to
+the reconciler as `affine_update_page` `replace_content` reads it, so each
+unchanged block stays with its ID and native state, and a changed callout,
+toggle, column group, file, image or mention is written natively. A change the
+reconciler refuses, such as renaming an inline database or a card, is refused
+under either strict setting.
 
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline

@@ -254,6 +254,23 @@ export function parseContractMarkdown(
     if (!inline) result.push(...operations);
     return operations;
   };
+  // An indented construct belongs to the block that holds its indentation, such as a list item. It stands in that
+  // block's Markdown as a token paragraph until the block is parsed, and then takes the token's place.
+  const nested = new Map<string, ContractBlock>();
+  let pending = "";
+  const add = (block: ContractBlock, at: number, end: number, inline = false) => {
+    const lineStart = source.lastIndexOf("\n", at - 1) + 1;
+    if (!inline && lineStart < at) {
+      const token = "contractnested" + crypto.randomUUID().replaceAll("-", "");
+      pending += source.slice(start, lineStart) + "\n\n" + source.slice(lineStart, at) + token + "\n\n";
+      nested.set(token, block);
+    } else {
+      ordinary(pending + source.slice(start, at));
+      pending = "";
+      result.push(block);
+    }
+    start = special.lastIndex = end;
+  };
   let fenceIndex = 0;
   while ((m = special.exec(source))) {
     while (fenceIndex < fences.length && fences[fenceIndex][1] <= m.index) fenceIndex++;
@@ -262,13 +279,14 @@ export function parseContractMarkdown(
     if (m[0] === "![") {
       const image = imageAt(source, m.index);
       if (!image) continue;
-      ordinary(source.slice(start, m.index));
-      result.push({ type: "image", caption: image.caption, source: image.source });
-      start = special.lastIndex = image.end;
+      const own = blockTagAt(source, m.index, fences) && /^[ \t]*(\n|$)/.test(source.slice(image.end));
+      // An image inside top-level text becomes a block of its own after that text. In a list item's text, an indented
+      // block or a table row it stays in the text, which reports it as lossy, since lifting it would move it out.
+      if (!own && /^([ \t]|[-*+][ \t]|\d+[.)][ \t]|\|)/.test(source.slice(source.lastIndexOf("\n", m.index - 1) + 1, m.index))) continue;
+      add({ type: "image", caption: image.caption, source: image.source }, m.index, image.end, !own);
       continue;
     }
     if (!blockTagAt(source, m.index, fences)) continue;
-    ordinary(source.slice(start, m.index));
     const tag = m[1],
       at = attrs(m[0]);
     const closing = new RegExp(`<\/?${tag}\\b[^>]*>`, "g");
@@ -281,26 +299,34 @@ export function parseContractMarkdown(
       depth += end[0].startsWith("</") ? -1 : 1;
       if (depth === 0) break;
     }
-    if (!end) invalid(`Unclosed <${tag}> block.`);
-    const body = source.slice(special.lastIndex, end.index);
+    if (!end) {
+      // A bare tag that nothing closes, as in "<file> is the placeholder", is prose. Contract blocks carry
+      // attributes, a summary or columns.
+      if (m[0] === `<${tag}>` && !/^<(summary|column)>/.test(source.slice(special.lastIndex))) continue;
+      invalid(`Unclosed <${tag}> block.`);
+    }
+    // The body's lines carry the construct's own indentation.
+    const indent = m.index - source.lastIndexOf("\n", m.index - 1) - 1;
+    const body = source.slice(special.lastIndex, end.index).replace(new RegExp(`\\n[ \\t]{0,${indent}}`, "g"), "\n");
+    let block: ContractBlock;
     if (tag === "details") {
       const summary = body.match(/^\s*<summary>([\s\S]*?)<\/summary>/);
       if (!summary) invalid("A details block requires a summary.");
-      result.push({
+      block = {
         type: "toggle",
         text: summary[1],
         deltas: ordinary(summary[1], true)[0]?.deltas,
         children: parseContractMarkdown(body.slice(summary[0].length), session, preservedTokens),
         padding: padding(body.slice(summary[0].length)),
-      });
+      };
     } else if (tag === "callout")
-      result.push({
+      block = {
         type: "callout",
         icon: calloutIcon(at),
         color: at.color ?? "grey",
         children: parseContractMarkdown(body, session, preservedTokens),
         padding: padding(body),
-      });
+      };
     else if (tag === "columns") {
       const columnBodies: string[] = [],
         literals = codeRanges(body);
@@ -314,15 +340,24 @@ export function parseContractMarkdown(
       }
       const columns = columnBodies.map((column) => parseContractMarkdown(column, session, preservedTokens));
       const columnPadding = columnBodies.map(padding);
-      result.push({ type: "columns", columns, columnPadding });
+      block = { type: "columns", columns, columnPadding };
     } else if (tag === "file")
-      result.push({ type: "file", source: at.src, name: body, caption: at.caption && unescapeAttribute(at.caption) });
-    else result.push({ type: "database", url: at.url, text: body });
-    start = closing.lastIndex;
-    special.lastIndex = start;
+      block = { type: "file", source: at.src, name: body, caption: at.caption && unescapeAttribute(at.caption) };
+    else block = { type: "database", url: at.url, text: body };
+    add(block, m.index, closing.lastIndex);
   }
-  ordinary(source.slice(start));
-  return result;
+  ordinary(pending + source.slice(start));
+  const place = (blocks: ContractBlock[], inList: boolean): ContractBlock[] =>
+    blocks.map((block) => {
+      const construct = block.type === "paragraph" ? nested.get(block.text!) : undefined;
+      if (!construct) return block.children ? { ...block, children: place(block.children, inList || block.type === "list") } : block;
+      nested.delete(block.text!);
+      if (inList && construct.type === "columns") invalid("A column group cannot sit inside a list item.");
+      return construct;
+    });
+  const placed = place(result, false);
+  if (nested.size) invalid("A block tag cannot sit inside this block. Write it on a line of its own, or inside a list item.");
+  return placed;
 }
 export function insertContractBlocks(
   session: MarkdownSession,
@@ -625,7 +660,9 @@ export function markdownOf(session: MarkdownSession, doc: Y.Doc, docId: string):
     const block = blocks.get(id);
     return block?.get("sys:flavour") === "affine:list" && !isToggle(block) ? block.get("prop:type") : null;
   };
-  const renderChildren = (ids: string[], parentId: string, indent = 0): MarkdownSpan[] => {
+  // `hang`: the first child starts on its parent's line, as a callout's text does after its tag, so only its later
+  // lines take the indentation.
+  const renderChildren = (ids: string[], parentId: string, indent = 0, hang = false): MarkdownSpan[] => {
     const nodes: MarkdownSpan[] = [];
     let previousStyle: string | null = null,
       number = 0,
@@ -646,7 +683,7 @@ export function markdownOf(session: MarkdownSession, doc: Y.Doc, docId: string):
       const before = offset,
         partCount = parts.length;
       if (hasOutput) write(style && style === previousStyle ? "\n" : "\n\n");
-      const node = render(id, parentId, ordinal, indent);
+      const node = render(id, parentId, ordinal, indent, hang && !nodes.length);
       nodes.push(node);
       if (node.end > node.start) {
         hasOutput = true;
@@ -660,7 +697,8 @@ export function markdownOf(session: MarkdownSession, doc: Y.Doc, docId: string):
     }
     return nodes;
   };
-  const render = (id: string, parentId: string, number = 1, indent = 0): MarkdownSpan => {
+  const render = (id: string, parentId: string, number = 1, indent = 0, hang = false): MarkdownSpan => {
+    const lead = hang ? "" : " ".repeat(indent);
     const block = blocks.get(id);
     const type = block?.get("sys:flavour") ?? "unknown";
     const node: MarkdownSpan = {
@@ -719,7 +757,7 @@ export function markdownOf(session: MarkdownSession, doc: Y.Doc, docId: string):
     } else if (type === "affine:database") {
       node.opaque = true;
       write(
-        `<database url="${session.format({ kind: "block", docId, blockId: id }).url}" inline="true">${block.get("prop:title")?.toString() ?? ""}</database>`,
+        `${lead}<database url="${session.format({ kind: "block", docId, blockId: id }).url}" inline="true">${block.get("prop:title")?.toString() ?? ""}</database>`,
       );
     } else if (type === "affine:callout" || (type === "affine:list" && isToggle(block))) {
       const toggle = type === "affine:list";
@@ -729,11 +767,11 @@ export function markdownOf(session: MarkdownSession, doc: Y.Doc, docId: string):
       const open = toggle
         ? `<details><summary>${inlineText(text)}</summary>`
         : `<callout ${iconAttribute} color="${block.get("prop:backgroundColorName") ?? "grey"}">`;
-      node.ownMarkdown = open;
-      write(open + pad[0]);
-      node.children = renderChildren(kids, id);
+      node.ownMarkdown = lead + open;
+      write(lead + open + pad[0]);
+      node.children = renderChildren(kids, id, indent, !pad[0].includes("\n"));
       if (!toggle && !kids.length) write(text?.toString() ?? "");
-      write(pad[1] + (toggle ? "</details>" : "</callout>"));
+      write(pad[1] + (pad[1].includes("\n") ? " ".repeat(indent) : "") + (toggle ? "</details>" : "</callout>"));
     } else {
       const sourceId = block.get("prop:sourceId");
       const original = plain(block.get("prop:contractFileReference"));
@@ -809,19 +847,19 @@ export function markdownOf(session: MarkdownSession, doc: Y.Doc, docId: string):
               : "-";
         const nestedIndent = indent + (style === "numbered" ? marker.length + 1 : 2);
         const [first, ...rest] = content.replaceAll("&#10;", "\n").split(/\r\n|\r|\n/);
-        content = " ".repeat(indent) + marker + (first ? " " + first : "");
+        content = lead + marker + (first ? " " + first : "");
         if (rest.length) content += "\n" + rest.map((line) => " ".repeat(nestedIndent) + line).join("\n");
         node.ownMarkdown = content;
         write(content);
         if (kids.length) {
-          const firstChild = blocks.get(kids[0]);
-          const tight = firstChild?.get("sys:flavour") === "affine:list" &&
-            (firstChild.get("prop:type") !== "numbered" || (firstChild.get("prop:order") ?? 1) === 1);
+          // A toggle is a list block too, but its tag must start a block of its own.
+          const firstStyle = styleOf(kids[0]);
+          const tight = !!firstStyle && (firstStyle !== "numbered" || (blocks.get(kids[0])!.get("prop:order") ?? 1) === 1);
           write(tight ? "\n" : "\n\n");
           node.children = renderChildren(kids, id, nestedIndent);
         }
       } else {
-        if (indent) content = content.replace(/^/gm, " ".repeat(indent));
+        if (indent) content = content.replace(hang ? /(?<=\n)/g : /^/gm, " ".repeat(indent));
         node.ownMarkdown = content;
         write(content);
         if (kids.length) {
