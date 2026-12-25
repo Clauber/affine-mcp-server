@@ -2009,6 +2009,75 @@ await run.check("W92-legacy-replace-keeps-contract-blocks", "a page with a callo
   r.assert(same(await pageState(pg.id), before), "a refused replace changed the stored page");
 });
 
+// Round 13: the old importer wrote each contract construct in new blocks as text with lossy false, and bolded table
+// header cells, so an identical replace of a migrated table changed its formatting.
+await run.check("W93-legacy-import-reports-constructs-keeps-table-marks", "a migrated table page: legacy replace_doc_with_markdown strict with its affine_fetch export returns lossy false and no warnings with every cell delta and the export unchanged, and a legacy-created table exports as written; a migrated page's export holding a callout, a toggle, a column group, an uploaded file, an image, a page mention, an inline database and a linked-doc card: legacy append_markdown and create_doc_from_markdown strict refuse naming unsupported_markdown with nothing written, and without strict report lossy with a warning quoting each construct", async r => {
+  r.need(f.root, "root page");
+  const fetched = async id => (await r.tool("affine_fetch", { id }, SHAPES.fetch_page, "fetch")).markdown;
+  const tableMarkdown = "| Name | **Owner** |\n| --- | --- |\n| Plan | *Ana* |";
+  const table = await newPage(r, "W93 table", `Before\n\n${tableMarkdown}\n\nAfter\n`);
+  const tableSource = await fetched(table.id), tableBefore = await pageState(table.id);
+  const identical = await REPLACERS.legacy(r, table.id, tableSource);
+  const tableAfter = await fetched(table.id);
+  r.output("table_replace", { source: tableSource, after: tableAfter, isError: identical.isError, payload: identical.payload });
+  r.assert(!identical.isError && identical.payload?.lossy === false && !warningTexts(identical.payload).length, `the identical strict table replace was refused, lossy or warned: ${JSON.stringify(identical.payload).slice(0, 600)}`);
+  r.assert(same(await pageState(table.id), tableBefore), "the identical replace changed a stored cell delta or other state");
+  r.assert(tableAfter === tableSource, `the table export changed:\n${tableAfter}`);
+  const createdTable = await r.call("create_doc_from_markdown", { title: "W93 legacy table", markdown: `${tableMarkdown}\n`, strict: true });
+  r.assert(!createdTable.isError && createdTable.payload?.lossy === false, `the strict legacy table create was refused or lossy: ${JSON.stringify(createdTable.payload).slice(0, 400)}`);
+  const createdExport = await fetched(createdTable.payload.docId);
+  r.output("legacy_table_create", { markdown: createdExport });
+  r.assert(createdExport.trim() === tableMarkdown, `the legacy-created table exports as:\n${createdExport}`);
+
+  const file = await uploaded(r, "w93.pdf", "application/pdf", Buffer.from("%PDF-1.4\n%%EOF\n"));
+  const image = await uploaded(r, "w93.png", "image/png", pngBytes());
+  const mentioned = await newPage(r, "W93 mentioned page", "Target\n");
+  const body = [
+    "Before",
+    '<callout icon="💡" color="blue">Callout text.</callout>',
+    "<details><summary>Toggle title</summary>\n\nToggle body.\n\n</details>",
+    "<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>",
+    `<file src="${file}">w93.pdf</file>`,
+    `![Pic](${image})`,
+    `See <mention-page url="${mentioned.url}">Mentioned</mention-page> now`,
+    "After",
+  ];
+  const pg = await newPage(r, "W93 contract blocks", `${body.join("\n\n")}\n`);
+  await r.tool("affine_create_database", { parent: { page_id: pg.id }, title: "W93 tasks", is_inline: true, properties: { Name: { type: "title" } } }, SHAPES.create_database);
+  const { attach, newBlock } = await repoModule("dist/affine/contractSession.js");
+  await withStoredDoc(pg.id, doc => {
+    const blocks = doc.getMap("blocks"), after = noteBlocks(doc).find(b => textOf(b) === "After");
+    const note = [...blocks.values()].find(b => b.get("sys:flavour") === "affine:note" && b.get("sys:children").toArray().includes(after.get("sys:id")));
+    attach(blocks, note, newBlock("affine:embed-linked-doc", { pageId: mentioned.id, style: "horizontal" }));
+  });
+  const source = await fetched(pg.id);
+  // The first line of each construct, which its warning quotes.
+  const quoted = ["<callout", "<details><summary>Toggle title", "<columns><column>", "<file src=", "![Pic]", "<mention-page", "<database", "unsupported: flavour=affine:embed-linked-doc"];
+  for (const q of quoted) r.assert(source.includes(q), `the export holds no ${q}:\n${source}`);
+  const target = await newPage(r, "W93 append target", "Start\n");
+  const targetBefore = await pageState(target.id);
+  const title = `W93 refused create ${Date.now()}`;
+  const titled = () => withStoredDoc(workspaceId, doc => doc.getMap("meta").get("pages").toArray().filter(p => p.get("title") === title).length);
+  const appended = await r.call("append_markdown", { docId: target.id, markdown: source, strict: true });
+  const created = await r.call("create_doc_from_markdown", { title, markdown: source, strict: true });
+  r.output("strict", { append: appended.payload, create: created.payload });
+  for (const [tool, res] of [["append_markdown", appended], ["create_doc_from_markdown", created]])
+    r.assert(res.isError && /unsupported_markdown: /.test(JSON.stringify(res.payload)), `strict ${tool} was not refused naming unsupported_markdown: ${JSON.stringify(res.payload).slice(0, 600)}`);
+  r.assert(same(await pageState(target.id), targetBefore), "the refused append changed the page");
+  r.assert((await titled()) === 0, "the refused create made a page");
+  const loose = {
+    append_markdown: await r.call("append_markdown", { docId: target.id, markdown: source }),
+    create_doc_from_markdown: await r.call("create_doc_from_markdown", { title: `${title} loose`, markdown: source }),
+  };
+  r.output("loose", Object.fromEntries(Object.entries(loose).map(([tool, res]) => [tool, warningTexts(res.payload)])));
+  for (const [tool, res] of Object.entries(loose)) {
+    const warned = warningTexts(res.payload).filter(w => w.startsWith("unsupported_markdown: "));
+    r.assert(!res.isError && res.payload?.lossy === true, `${tool} without strict was refused or not lossy: ${JSON.stringify(res.payload).slice(0, 400)}`);
+    const missing = quoted.filter(q => !warned.some(w => w.includes(q)));
+    r.assert(!missing.length, `${tool} warned for no ${missing.join(", ")}: ${JSON.stringify(warned)}`);
+  }
+});
+
 // The UI script opens these two databases and compares the DOM with this expected state.
 if (f.source && f.legacy) {
   const optionTags = Object.fromEntries(optionProps.map(p => [p.name, p.options.map(o => ({ name: o.name, notion: o.color, tag: AFFINE_TAG[o.color] }))]));

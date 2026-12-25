@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import { attach, children, newBlock, pageFor, type MarkdownSession } from "../affine/contractSession.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
+import type { MarkdownOperation } from "../markdown/types.js";
 import type { Warning } from "./errors.js";
 import { preserveToken } from "./keys.js";
 import {
@@ -21,7 +22,7 @@ const retainedIn = new WeakMap<Y.Doc, Map<string, string>>();
  * What the contract reader finds in Markdown that the legacy reader keeps as text: a block tag, an image, a page
  * mention or a native-block token. Null when both readers agree, as they do on escaped tags.
  */
-function construct(markdown: string, session: MarkdownSession): string | null {
+function construct(markdown: string, session: Pick<MarkdownSession, "ref">): string | null {
   // Every such construct opens with < or ![, so other Markdown skips both parses.
   if (!/<|!\[/.test(markdown)) return null;
   const legacy = parseMarkdownToOperations(htmlBlocksAsCode(markdown));
@@ -35,6 +36,25 @@ function construct(markdown: string, session: MarkdownSession): string | null {
   if (JSON.stringify(blocks) === JSON.stringify(legacy.operations)) return null;
   const kinds = new Set(blocks.map((block) => block.type).filter((type) => !legacy.operations.some((o) => o.type === type)));
   return kinds.size ? `a ${[...kinds].join(", ")} block` : "a page mention";
+}
+
+const keptAsText = (markdown: string, kind: string, why = ""): Warning => {
+  const line = markdown.trim().split("\n")[0];
+  return {
+    code: "unsupported_markdown",
+    message: `The legacy Markdown importer keeps "${line.length > 80 ? line.slice(0, 79) + "…" : line}" as text because it cannot write ${kind}${why}. affine_update_page on an existing page, or affine_create_pages for a new one, writes it as a native block.`,
+  };
+};
+
+/**
+ * An unsupported_markdown warning for each parsed block that holds a construct the legacy importer keeps as text. A new
+ * page or an appended block has no page block to keep, so each one is a loss.
+ */
+export function constructWarnings(operations: MarkdownOperation[], session: Pick<MarkdownSession, "ref">): Warning[] {
+  return operations.flatMap((operation) => {
+    const kind = operation.markdown === undefined ? null : construct(operation.markdown, session);
+    return kind ? [keptAsText(operation.markdown!, kind)] : [];
+  });
 }
 
 /**
@@ -141,11 +161,7 @@ export function legacyConstructs(
       }
     }
     if (!run) {
-      const line = markdown!.trim().split("\n")[0];
-      warnings.push({
-        code: "unsupported_markdown",
-        message: `The legacy Markdown importer keeps "${line.length > 80 ? line.slice(0, 79) + "…" : line}" as text because it cannot write ${kind}, and no block on the page has this Markdown. affine_update_page writes it as a native block.`,
-      });
+      warnings.push(keptAsText(markdown!, kind, ", and no block on the page has this Markdown"));
       i++;
       continue;
     }

@@ -163,7 +163,14 @@ result reports `lossy: true`, and `strict: true` refuses the write. A link
 alone on a line becomes a bookmark only when its label is plain text; a
 formatted label stays a paragraph with a link. A numbered list keeps a start
 other than 1. A page reference holds one set of marks, so a mark on only part
-of its label reports.
+of its label reports. Each table cell keeps the marks its Markdown gives it,
+so a header cell is bold only when the Markdown makes it bold. The legacy
+importer has no form for the `affine_fetch` block tags, page mentions, images
+and native-block tokens. `create_doc_from_markdown` and `append_markdown` write
+new blocks, so no page block can keep one: each stays text with an
+`unsupported_markdown:` warning, the result reports `lossy: true`, and
+`strict: true` refuses before writing. Escaped tags and raw HTML stay text with
+no warning.
 
 `replace_doc_with_markdown` replaces the page body, every page-visible note,
 through the same reconciliation as `affine_update_page`. The legacy importer
@@ -178,9 +185,9 @@ Markdown clears a body of empty paragraphs. Every native state the replacement
 drops, including a block link whose target it removes, gets a
 `native_state_dropped:` warning
 naming the block, the result reports `lossy: true`, and `strict: true` refuses
-the replacement before writing. The legacy importer has no form for the
-`affine_fetch` block tags, page mentions, images and native-block tokens. Where
-such Markdown is a block of the page, unchanged, the block stays, with its ID and
+the replacement before writing. An identical table keeps every cell's marks.
+Where Markdown with a block tag, page mention, image or native-block token is a
+block of the page, unchanged, the block stays, with its ID and
 native state, as `affine_update_page` keeps it. Anything else of that kind stays
 text with an `unsupported_markdown:` warning, which reports `lossy: true` and
 makes `strict: true` refuse the replacement.
