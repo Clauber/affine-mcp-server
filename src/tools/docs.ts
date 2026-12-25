@@ -516,6 +516,9 @@ const MARKDOWN_IMPORT_KNOWN_LOSSES = [
 ] as const;
 const MARKDOWN_IMPORT_IS_LOSSY = MARKDOWN_IMPORT_KNOWN_LOSSES.length > 0;
 
+// A replacement warning for state it drops, or for a contract block the legacy importer keeps as text.
+const losesContent = (warning: string) => /^(native_state_dropped|unsupported_markdown):/.test(warning);
+
 // An explicit strict=true never applies a lossy parse. Omitted strict keeps applying it with warnings.
 function parseMarkdownForImport(parsed: { markdown: string; strict?: boolean }) {
   const result = parseMarkdownToOperations(parsed.markdown);
@@ -4438,7 +4441,7 @@ export function registerDocTools(
             block.set("prop:order", operation.order);
           }
           blocks.set(blockId, block);
-          if (operation.type === "paragraph" && operation.source !== undefined) sources.set(blockId, operation.source);
+          if (operation.markdown !== undefined) sources.set(blockId, operation.markdown);
           for (const extra of extraBlocks ?? []) {
             blocks.set(extra.blockId, extra.block);
           }
@@ -4492,8 +4495,11 @@ export function registerDocTools(
     operations: MarkdownOperation[];
     strict?: boolean;
   }) {
-    const built = new Y.Doc();
+    const built = new Y.Doc(), workspace = new Y.Doc();
     try {
+      // The contract read tools name a mentioned or linked page by its title, so the page renders the same here.
+      const meta = await loadDoc(socket, parsed.workspaceId, parsed.workspaceId);
+      if (meta.missing) Y.applyUpdate(workspace, Buffer.from(meta.missing, "base64"));
       const builtBlocks = built.getMap("blocks") as Y.Map<any>;
       const pageId = crypto.randomUUID();
       builtBlocks.set(pageId, newBlock("affine:page", {}, pageId));
@@ -4508,6 +4514,7 @@ export function registerDocTools(
         ref: (input: string) => parseContractRef(input, parsed.workspaceId),
         format: (ref: ContractRef) => formatContractRef(ref, parsed.workspaceId, gql.baseUrl),
         resolveFile: (reference: string) => reference.replace(/^file:\/\//, ""),
+        pages: () => (workspace.getMap("meta").get("pages") as Y.Array<any> | undefined)?.toArray().filter(page => page instanceof Y.Map) ?? [],
       };
       const warnings = (await withIncomingLinks(
         session,
@@ -4515,9 +4522,9 @@ export function registerDocTools(
         () => readIncomingLinks(socket, parsed.workspaceId, parsed.docId),
         () => replaceWithBlocks(session, parsed.docId, doc, built, result.sources),
       )).map(warning => `${warning.code}: ${warning.message}`);
-      const dropped = warnings.filter(warning => warning.startsWith("native_state_dropped:"));
+      const dropped = warnings.filter(losesContent);
       if (parsed.strict === true && dropped.length) {
-        throw new Error(`strict=true refused a replacement that would drop native state; nothing was written. ${dropped.join(" ")}`);
+        throw new Error(`strict=true refused a replacement that would drop native state or keep a block as text; nothing was written. ${dropped.join(" ")}`);
       }
       // A new copy of a file gets its blob's type and size, as the contract writers give it.
       for (const warning of await completePendingFiles(blocks, blobLookup(gql, parsed.workspaceId)))
@@ -4531,6 +4538,7 @@ export function registerDocTools(
       };
     } finally {
       built.destroy();
+      workspace.destroy();
     }
   }
 
@@ -7598,7 +7606,7 @@ export function registerDocTools(
       docId: parsed.docId,
       replaced: true,
       warnings: mergeWarnings(parsedMarkdown.warnings, applyWarnings, applied.stateWarnings),
-      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.some(warning => warning.startsWith("native_state_dropped:")),
+      lossy: parsedMarkdown.lossy || applied.skippedCount > 0 || applied.stateWarnings.some(losesContent),
       stats: {
         parsedBlocks: parsedMarkdown.stats.blockCount,
         appliedBlocks: applied.appendedCount,

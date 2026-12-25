@@ -19,6 +19,7 @@ type TokenLike = {
   info?: string;
   children?: TokenLike[];
   attrGet?: (name: string) => string | null;
+  map?: [number, number] | null;
 };
 
 const MAX_MARKDOWN_NESTING = 100;
@@ -38,7 +39,10 @@ type ParseState = {
   unsupportedCount: number;
   /** Every token the operations hold; see accounting.ts. */
   kept: Kept;
+  /** The Markdown's lines, which each block operation's own Markdown is cut from. */
+  lines: string[];
 };
+const linesOf = (state: ParseState, token: TokenLike) => token.map ? state.lines.slice(...token.map).join("\n") : undefined;
 
 function addWarning(state: ParseState, warning: string): void {
   if (!state.warningSet.has(warning)) {
@@ -694,6 +698,7 @@ function parseList(
       }
 
       operations.push({
+        markdown: linesOf(state, token),
         type: "list",
         text: itemText,
         style,
@@ -717,6 +722,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
 
   while (i < end) {
     const token = tokens[i];
+    const first = state.operations.length;
 
     switch (token.type) {
       case "heading_open": {
@@ -792,7 +798,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         const text = deltaToText(paragraphDeltas);
         if (text.length > 0) {
           keep();
-          state.operations.push({ type: "paragraph", text, deltas: paragraphDeltas, source: inline.content });
+          state.operations.push({ type: "paragraph", text, deltas: paragraphDeltas });
         }
         i = close + 1;
         break;
@@ -902,6 +908,8 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         i += 1;
         break;
     }
+    // A list item already holds its own lines.
+    for (const operation of state.operations.slice(first)) operation.markdown ??= linesOf(state, token);
   }
 }
 
@@ -942,10 +950,13 @@ export function parseMarkdownToOperations(markdown: string): MarkdownParseResult
     warningSet: new Set<string>(),
     unsupportedCount: 0,
     kept: new Map(),
+    lines: [],
   };
 
   const source = markdown ?? "";
   const body = stripGeneratedFrontmatter(source);
+  // markdown-it numbers lines after normalizing every line break to \n.
+  state.lines = body.split(/\r\n?|\n/);
   const tokens = md.parse(body, {}) as unknown as TokenLike[];
   // Markdown-it skips a container's body once its opener reaches maxNesting.
   // Inline tokens can legitimately have this level without losing any content.

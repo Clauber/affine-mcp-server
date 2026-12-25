@@ -178,7 +178,12 @@ Markdown clears a body of empty paragraphs. Every native state the replacement
 drops, including a block link whose target it removes, gets a
 `native_state_dropped:` warning
 naming the block, the result reports `lossy: true`, and `strict: true` refuses
-the replacement before writing.
+the replacement before writing. The legacy importer has no form for the
+`affine_fetch` block tags, page mentions, images and native-block tokens. Where
+such Markdown is a block of the page, unchanged, the block stays, with its ID and
+native state, as `affine_update_page` keeps it. Anything else of that kind stays
+text with an `unsupported_markdown:` warning, which reports `lossy: true` and
+makes `strict: true` refuse the replacement.
 
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline

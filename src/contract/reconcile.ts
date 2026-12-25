@@ -46,7 +46,7 @@ import { columnAnchorKey, columnGroupKey, columnIndexKey, pendingFile } from "./
 import { layoutColumns, noteBackground, shownBackgrounds } from "./columns.js";
 import { classifyRemovals, committedStateWarnings } from "./stateGuard.js";
 import { IncomingLinksNeeded, linkedBlockIds } from "./backlinks.js";
-import { legacyMedia } from "./attachments.js";
+import { legacyConstructs } from "./legacyConstructs.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
   p.kind === "cell"
@@ -136,7 +136,7 @@ function ownShape(block: Y.Map<any>, flavour: string) {
 
 const same = isDeepStrictEqual;
 
-type ProtectedSpan = { node: MarkdownSpan; start: number; end: number; token: string; listChild: boolean };
+export type ProtectedSpan = { node: MarkdownSpan; start: number; end: number; token: string; listChild: boolean };
 
 // Phase 1. The renderer supplies both the fetched string and exact native block spans.
 function protectedSpans(rendered: RenderedMarkdown): ProtectedSpan[] {
@@ -977,7 +977,7 @@ export function replaceWithBlocks(
   docId: string,
   doc: Y.Doc,
   built: Y.Doc,
-  /** The Markdown each built paragraph came from, by block ID. */
+  /** The Markdown each built block came from, by block ID. */
   sources = new Map<string, string>(),
 ) {
   return reconcileMarkdown(
@@ -985,8 +985,10 @@ export function replaceWithBlocks(
     docId,
     doc,
     (rendered) => {
-      legacyMedia(session, doc, rendered, built, sources);
-      return { markdown: markdownOf(session, built, docId).markdown, warnings: [], protectedNodes: [], replacing: true, built };
+      const { warnings, retained } = legacyConstructs(session, doc, rendered, built, sources);
+      // A retained block shows as its token in the built page, and as itself in the Markdown.
+      const markdown = retained.reduce((md, p) => md.replace(p.token, () => p.node.markdown), markdownOf(session, built, docId).markdown);
+      return { markdown, warnings, protectedNodes: retained, replacing: true, built };
     },
     true,
   );

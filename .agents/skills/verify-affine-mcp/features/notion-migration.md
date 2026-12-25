@@ -22,6 +22,7 @@ An agent migrates a Notion database, the VibeGate feature database from `tests/c
 - `W89` reorders two identical copies, of `Repeated text` or of one uploaded MP4 file, with equal red backgrounds or none, that a second page links to by block ID, and every writer refuses with both pages unchanged in a full native readback.
 - `W90` appends a paragraph after two copies whose bold and real-discussion attributes are equal but stored in opposite key order, and every writer succeeds with no warning and leaves both copies' task, ID and state unchanged.
 - `W91` appends a paragraph after two copies where Task B's has a red background, and every writer succeeds with no warning and keeps the background on Task B's copy with its ID.
+- `W92` exports a page holding a callout, a toggle, a column group, an uploaded file, an image, a labelled page mention, a web-app mention with no label, an inline database and a linked-doc card through `affine_fetch`, and the old replace with `strict: true` of that exact Markdown succeeds with `lossy: false`, no warning and a full native readback unchanged. Changing any one of those constructs is refused naming `unsupported_markdown`, with the page unchanged.
 - `P01` to `P03` keep three-level nested lists and turn an HTML block into an html code block with an `unsupported_markdown` warning.
 - `U00` to `U06` (browser) sign in from the signed-out base URL and check the title column, column order, hidden column, view name and every option chip's color after a reload.
 

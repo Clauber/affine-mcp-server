@@ -192,7 +192,7 @@ function htmlBlocks(markdown: string) {
   return found;
 }
 // The contract keeps each HTML block as an html code block, since AFFiNE has no native HTML block.
-function htmlBlocksAsCode(markdown: string) {
+export function htmlBlocksAsCode(markdown: string) {
   const lines = markdown.split("\n");
   for (const block of htmlBlocks(markdown).reverse()) {
     const body = lines.slice(block.from, block.to),
