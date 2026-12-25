@@ -15,7 +15,7 @@ export type TextDelta = {
   attributes?: TextDeltaAttributes;
 };
 
-export type MarkdownOperation =
+export type MarkdownOperation = (
   | {
       type: "heading";
       text: string;
@@ -26,8 +26,6 @@ export type MarkdownOperation =
       type: "paragraph";
       text: string;
       deltas?: TextDelta[];
-      /** The paragraph's own Markdown, escapes included. */
-      source?: string;
     }
   | {
       type: "quote";
@@ -71,7 +69,11 @@ export type MarkdownOperation =
   | {
       type: "latex";
       latex: string;
-    };
+    }
+) & {
+  /** The block's own Markdown lines, escapes included, as the caller wrote them. */
+  markdown?: string;
+};
 
 export type MarkdownParseResult = {
   operations: MarkdownOperation[];

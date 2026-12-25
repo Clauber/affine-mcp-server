@@ -46,7 +46,10 @@ function latexValues(deltas) {
 function onlyOperation(markdown) {
   const parsed = parseMarkdownToOperations(markdown);
   assert.equal(parsed.operations.length, 1, `expected one operation for ${JSON.stringify(markdown)}`);
-  return parsed.operations[0];
+  // A lone block's own Markdown is the whole input.
+  const { markdown: own, ...operation } = parsed.operations[0];
+  assert.equal(own, markdown);
+  return operation;
 }
 
 // markdown-it leaves empty text tokens around emphasis; AFFiNE writes skip them.
@@ -63,7 +66,7 @@ function renderDeltas(deltas) {
 
 function testDisplayMathBecomesLatexBlock() {
   const multiLine = parseMarkdownToOperations('$$\n\\int_0^1 x \\, dx = \\frac{1}{2}\n$$');
-  assert.deepEqual(multiLine.operations, [{ type: 'latex', latex: '\\int_0^1 x \\, dx = \\frac{1}{2}' }]);
+  assert.deepEqual(multiLine.operations, [{ type: 'latex', latex: '\\int_0^1 x \\, dx = \\frac{1}{2}', markdown: '$$\n\\int_0^1 x \\, dx = \\frac{1}{2}\n$$' }]);
   assert.equal(multiLine.lossy, false);
   assert.deepEqual(multiLine.warnings, []);
 
@@ -251,13 +254,13 @@ function testLatexBlockExport() {
   assert.equal(rendered.lossy, false);
   assert.deepEqual(rendered.warnings, []);
   assert.deepEqual(parseMarkdownToOperations(rendered.markdown).operations, [
-    { type: 'latex', latex: '\\int_0^1 x \\, dx' },
+    { type: 'latex', latex: '\\int_0^1 x \\, dx', markdown: rendered.markdown },
   ]);
 
   const multiLine = '\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}';
   const multiLineRendered = renderSingleBlock(markdownBlock({ flavour: 'affine:latex', type: null, latex: multiLine }));
   assert.equal(multiLineRendered.markdown, `$$\n${multiLine}\n$$`);
-  assert.deepEqual(parseMarkdownToOperations(multiLineRendered.markdown).operations, [{ type: 'latex', latex: multiLine }]);
+  assert.deepEqual(parseMarkdownToOperations(multiLineRendered.markdown).operations, [{ type: 'latex', latex: multiLine, markdown: multiLineRendered.markdown }]);
 }
 
 function testLatexBlockExportEdgeCases() {
@@ -274,7 +277,7 @@ function testLatexBlockExportEdgeCases() {
   assert.equal(unsafe.lossy, true);
   assert.match(unsafe.warnings.join('\n'), /LaTeX block 'block-1'/);
   const reparsed = parseMarkdownToOperations(unsafe.markdown).operations;
-  assert.deepEqual(reparsed, [{ type: 'code', text: 'a $$\nb', language: 'latex' }]);
+  assert.deepEqual(reparsed, [{ type: 'code', text: 'a $$\nb', language: 'latex', markdown: unsafe.markdown }]);
 }
 
 function testDisplayMathInsideNativeCalloutReportsInlineConversion() {
@@ -317,7 +320,7 @@ function testDisplayMathInsideQuoteReportsRootRelocation() {
     const parsed = parseMarkdownToOperations(rendered.markdown);
     assert.deepEqual(parsed.operations.map(operation => operation.type), ['quote', 'latex']);
     assert.equal(parsed.operations[0].text, deep ? 'Quoted text\nContinuation' : 'Quoted text');
-    assert.deepEqual(parsed.operations[1], { type: 'latex', latex });
+    assert.deepEqual(parsed.operations[1], { type: 'latex', latex, markdown: '$$\nx^2\n$$' });
     assert.equal(rendered.lossy, true);
     assert.equal(rendered.stats.unsupportedCount, 1);
     assert.equal(rendered.stats.unsupportedInlineAttributeCount, 0);
@@ -545,7 +548,7 @@ function testStandaloneDoubleDollarInlineMathReportsBlockConversion() {
   for (const deltas of cases) {
     const rendered = renderDeltas(deltas);
     assert.equal(rendered.markdown, `$$${latex}$$`);
-    assert.deepEqual(parseMarkdownToOperations(rendered.markdown).operations, [{ type: 'latex', latex }]);
+    assert.deepEqual(parseMarkdownToOperations(rendered.markdown).operations, [{ type: 'latex', latex, markdown: rendered.markdown }]);
     assert.equal(rendered.lossy, true);
     assert.equal(rendered.stats.unsupportedCount, 1);
     assert.equal(rendered.stats.unsupportedInlineAttributeCount, 0, 'the formula itself is preserved');
@@ -633,6 +636,7 @@ function testExportedMathCannotInjectMarkup() {
   assert.deepEqual(parseMarkdownToOperations(display.markdown).operations, [{
     type: 'latex',
     latex: '# heading\n- item\n[owned] (javascript:alert(1))\n[ref] : javascript:alert(1)\n< script>alert(1)< /script>',
+    markdown: display.markdown,
   }]);
 
   // A `<` opens HTML only before a later `>` or at the start of a line.

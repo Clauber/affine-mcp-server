@@ -9,3 +9,4 @@ await import("./contract-unit/copy-identity.mjs");
 await import("./contract-unit/incoming-links.mjs");
 await import("./contract-unit/insertion-runs.mjs");
 await import("./contract-unit/legacy-media.mjs");
+await import("./contract-unit/legacy-constructs.mjs");

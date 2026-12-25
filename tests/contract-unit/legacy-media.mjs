@@ -23,7 +23,7 @@ function legacyBuild(markdown) {
     const text = new Y.Text();
     text.applyDelta(op.deltas ?? [{ insert: op.text }]);
     const id = attach(blocks, note, newBlock("affine:paragraph", { type: op.type === "heading" ? `h${op.level}` : "text", text }));
-    if (op.source !== undefined) sources.set(id, op.source);
+    if (op.markdown !== undefined) sources.set(id, op.markdown);
   }
   return { doc, sources };
 }

@@ -77,6 +77,7 @@ function testParseAdmonitionAsCallout() {
     type: 'callout',
     text: 'Callout body',
     deltas: [{ insert: 'Callout body' }],
+    markdown: '> [!NOTE]\n> Callout body',
   }]);
   assert.equal(parsed.lossy, false);
 }

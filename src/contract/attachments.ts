@@ -1,11 +1,8 @@
 import * as Y from "yjs";
 import type { GraphQLClient } from "../graphqlClient.js";
-import { children, type MarkdownSession } from "../affine/contractSession.js";
 import type { Warning } from "./errors.js";
 import { pendingFile } from "./keys.js";
-import { insertContractBlocks, parseContractMarkdown, type MarkdownSpan, type RenderedMarkdown } from "./markdown.js";
-import { isPlayableVideo, mediaSystemProps, nativeBlockState } from "./nativeState.js";
-import { plain } from "./properties.js";
+import { isPlayableVideo, nativeBlockState } from "./nativeState.js";
 
 export type BlobInfo = { type: string; size: number };
 export type BlobLookup = (sourceId: string) => Promise<BlobInfo | null>;
@@ -54,44 +51,6 @@ export async function completePendingFiles(blocks: Y.Map<any>, lookup: BlobLooku
     if (!block.has("prop:embed") && isPlayableVideo(info.type, info.size)) block.set("prop:embed", true);
   }
   return warnings;
-}
-
-/**
- * The legacy importer has no media syntax, so it builds a file tag or a file:// image as a text paragraph.
- * Each such paragraph whose Markdown matches a media block on the page becomes a media block, built as the
- * contract writers build it, so reconciliation keeps the old block wherever its place is certain.
- */
-export function legacyMedia(
-  session: MarkdownSession,
-  doc: Y.Doc,
-  rendered: RenderedMarkdown,
-  built: Y.Doc,
-  sources: Map<string, string>,
-) {
-  const media = new Set<string>();
-  const visit = (nodes: MarkdownSpan[]): void =>
-    nodes.forEach((node) => {
-      if (mediaSystemProps[node.flavour]) media.add(node.ownMarkdown.trim());
-      visit(node.children);
-    });
-  visit(rendered.roots);
-  // A copy of an uploaded file takes the blob the page already shows for that reference.
-  const files = new Map<string, string>();
-  for (const block of doc.getMap<Y.Map<any>>("blocks").values()) {
-    const file = plain(block.get("prop:contractFileReference"));
-    if (file) files.set(file.reference, file.sourceId);
-  }
-  const resolving = { ...session, resolveFile: (ref: string) => files.get(ref) ?? session.resolveFile(ref) };
-  const blocks = built.getMap<Y.Map<any>>("blocks");
-  for (const [id, source] of sources) {
-    // A retried plan finds the paragraph already replaced.
-    if (!media.has(source) || !blocks.has(id)) continue;
-    const parent = [...blocks.values()].find((block) => children(block).includes(id))!,
-      index = children(parent).indexOf(id);
-    (parent.get("sys:children") as Y.Array<string>).delete(index, 1);
-    blocks.delete(id);
-    insertContractBlocks(resolving, blocks, parent, parseContractMarkdown(source, resolving), index);
-  }
 }
 
 type Repaired = { block_id: string; type: string; size: number; embed: boolean; caption: string };

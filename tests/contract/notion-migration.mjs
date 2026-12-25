@@ -1951,6 +1951,64 @@ await run.check("W91-append-after-highlighted-copy", "two Repeated text copies u
   });
 });
 
+// Round 12: the old importer reads each contract block tag, page mention and native-block token as text.
+await run.check("W92-legacy-replace-keeps-contract-blocks", "a page with a callout, a toggle, a column group, an uploaded file, an image, a labelled page mention, a web-app mention, an inline database and a linked-doc card, exported by affine_fetch: legacy replace_doc_with_markdown strict with that Markdown returns lossy false and no warnings with a full native readback unchanged, and changing any one construct is refused naming unsupported_markdown with the page unchanged", async r => {
+  r.need(f.root, "root page");
+  const file = await uploaded(r, "w92.pdf", "application/pdf", Buffer.from("%PDF-1.4\n%%EOF\n"));
+  const image = await uploaded(r, "w92.png", "image/png", pngBytes());
+  const target = await newPage(r, "W92 mentioned page", "Target\n");
+  const body = [
+    "Before",
+    '<callout icon="💡" color="blue">Callout text.</callout>',
+    "<details><summary>Toggle title</summary>\n\nToggle body.\n\n</details>",
+    "<columns><column>\n\nLeft\n\n</column><column>\n\nRight\n\n</column></columns>",
+    `<file src="${file}">w92.pdf</file>`,
+    `![Pic](${image})`,
+    `See <mention-page url="${target.url}">Mentioned</mention-page> now`,
+    "Web app mention here",
+    "After draft",
+  ];
+  const pg = await newPage(r, "Legacy contract blocks", `${body.join("\n\n")}\n`);
+  await r.tool("affine_create_database", { parent: { page_id: pg.id }, title: "W92 tasks", is_inline: true, properties: { Name: { type: "title" } } }, SHAPES.create_database);
+  // The web app stores a mention with no label, and a linked-doc card, which no contract Markdown writes.
+  const { attach, newBlock } = await repoModule("dist/affine/contractSession.js");
+  await withStoredDoc(pg.id, doc => {
+    const blocks = doc.getMap("blocks"), after = noteBlocks(doc).find(b => textOf(b) === "After draft");
+    noteBlocks(doc).find(b => textOf(b) === "Web app mention here").get("prop:text").insert(16, " ", { reference: { type: "LinkedPage", pageId: target.id } });
+    const note = [...blocks.values()].find(b => b.get("sys:flavour") === "affine:note" && b.get("sys:children").toArray().includes(after.get("sys:id")));
+    attach(blocks, note, newBlock("affine:embed-linked-doc", { pageId: target.id, style: "horizontal" }));
+  });
+  // A contract write measures the note the database and card grew, as every page write does, before the snapshot.
+  await r.tool("affine_update_page", { page_id: pg.id, command: "update_content", content_updates: [{ old_str: "After draft", new_str: "After" }] }, undefined, "settle layout");
+  const source = (await r.tool("affine_fetch", { id: pg.id }, SHAPES.fetch_page, "fetch")).markdown;
+  // Each construct and the change that makes its Markdown match no block on the page.
+  const changes = {
+    callout: ['color="blue"', 'color="red"'],
+    toggle: ["Toggle title", "Toggle renamed"],
+    columns: ["\nLeft\n", "\nLeft changed\n"],
+    file: ["w92.pdf</file>", "renamed.pdf</file>"],
+    image: ["![Pic]", "![Renamed]"],
+    mention: [">Mentioned<", ">Renamed<"],
+    "web app mention": [">W92 mentioned page<", ">Renamed<"],
+    database: [">W92 tasks<", ">Renamed<"],
+    "linked-doc card": ['title="W92 mentioned page"', 'title="Renamed"'],
+  };
+  for (const [name, [from]] of Object.entries(changes)) r.assert(source.includes(from), `the export holds no ${name} (${from}):\n${source}`);
+  const before = await pageState(pg.id);
+  const identical = await REPLACERS.legacy(r, pg.id, source);
+  r.output("identical", { markdown: source, isError: identical.isError, payload: identical.payload });
+  r.assert(!identical.isError && identical.payload?.lossy === false && !warningTexts(identical.payload).length, `the identical strict replace was refused, lossy or warned: ${JSON.stringify(identical.payload).slice(0, 800)}`);
+  r.assert(same(await pageState(pg.id), before), "the identical replace changed the stored page");
+  const failed = [];
+  for (const [name, [from, to]] of Object.entries(changes)) {
+    const res = await REPLACERS.legacy(r, pg.id, source.replace(from, to));
+    r.output(`changed_${name.replaceAll(" ", "_")}`, { isError: res.isError, payload: res.payload });
+    if (!res.isError || !/unsupported_markdown: /.test(JSON.stringify(res.payload))) failed.push(`${name}: ${JSON.stringify(res.payload).slice(0, 400)}`);
+  }
+  r.assert(!failed.length, `a changed construct was not refused naming unsupported_markdown:\n${failed.join("\n")}`);
+  r.assert(same(await pageState(pg.id), before), "a refused replace changed the stored page");
+});
+
 // The UI script opens these two databases and compares the DOM with this expected state.
 if (f.source && f.legacy) {
   const optionTags = Object.fromEntries(optionProps.map(p => [p.name, p.options.map(o => ({ name: o.name, notion: o.color, tag: AFFINE_TAG[o.color] }))]));
