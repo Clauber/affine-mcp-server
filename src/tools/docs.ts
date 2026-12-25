@@ -49,6 +49,7 @@ import { attach, isTextNote, newBlock, type MarkdownSession } from "../affine/co
 import { layoutColumns } from "../contract/columns.js";
 import { formatContractRef, parseContractRef, type ContractRef } from "../contract/ids.js";
 import { replaceWithBlocks } from "../contract/reconcile.js";
+import { constructWarnings } from "../contract/legacyConstructs.js";
 import { blobLookup, completePendingFiles } from "../contract/attachments.js";
 import { readIncomingLinks, withIncomingLinks } from "../contract/backlinks.js";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
@@ -520,8 +521,15 @@ const MARKDOWN_IMPORT_IS_LOSSY = MARKDOWN_IMPORT_KNOWN_LOSSES.length > 0;
 const losesContent = (warning: string) => /^(native_state_dropped|unsupported_markdown):/.test(warning);
 
 // An explicit strict=true never applies a lossy parse. Omitted strict keeps applying it with warnings.
-function parseMarkdownForImport(parsed: { markdown: string; strict?: boolean }) {
+// New blocks for a page in `workspaceId` have no page block to keep, so a contract construct the legacy
+// importer writes as text is a loss. replace_doc_with_markdown omits it and warns for what it cannot keep.
+function parseMarkdownForImport(parsed: { markdown: string; strict?: boolean }, workspaceId?: string) {
   const result = parseMarkdownToOperations(parsed.markdown);
+  if (workspaceId !== undefined) {
+    const text = constructWarnings(result.operations, { ref: (input: string) => parseContractRef(input, workspaceId) });
+    result.warnings.push(...text.map(warning => `${warning.code}: ${warning.message}`));
+    result.lossy ||= text.length > 0;
+  }
   if (parsed.strict === true && result.lossy) {
     throw new Error(`strict=true refused Markdown that would lose content; nothing was written. ${result.warnings.join(" ")}`);
   }
@@ -2962,10 +2970,8 @@ export function registerDocTools(
             const columnId = columnIds[columnIndex];
             const cellText = tableData[rowIndex]?.[columnIndex] ?? "";
             const cellDeltas = normalized.tableCellDeltas?.[rowIndex]?.[columnIndex];
-            const cellYText = makeTableCellText(
-              cellDeltas ?? cellText,
-              isHeader,
-            );
+            // Given deltas carry their own marks, as a Markdown header cell does. Only plain header text is made bold.
+            const cellYText = cellDeltas ? makeText(cellDeltas) : makeTableCellText(cellText, isHeader);
             block.set(`prop:cells.${rowId}:${columnId}.text`, cellYText);
           }
         }
@@ -7073,7 +7079,7 @@ export function registerDocTools(
         rows: z.number().int().min(1).max(20).optional().describe("Table row count"),
         columns: z.number().int().min(1).max(20).optional().describe("Table column count"),
         tableData: z.array(z.array(z.string())).optional().describe("Plain-text cell contents for type='table', as rows of columns. Row count must equal `rows` and every row length must equal `columns`. Omit to create an empty table."),
-        tableCellDeltas: z.array(z.array(z.array(TextDeltaInput))).optional().describe('Rich-text deltas per cell for type="table", parallel to `tableData` as [row][column][delta]. A cell with deltas here overrides plain text at the same position. LinkedPage references require insert: " " and a pageId in reference attributes.'),
+        tableCellDeltas: z.array(z.array(z.array(TextDeltaInput))).optional().describe('Rich-text deltas per cell for type="table", parallel to `tableData` as [row][column][delta]. A cell with deltas here overrides plain text at the same position and keeps exactly these marks; only plain-text header cells are made bold. LinkedPage references require insert: " " and a pageId in reference attributes.'),
         latex: z.string().optional().describe("Latex expression"),
         level: z.number().int().min(1).max(6).optional().describe("Heading level for type=heading"),
         style: AppendBlockListStyle.optional().describe("List style for type=list"),
@@ -7301,7 +7307,11 @@ export function registerDocTools(
     parentDocId?: string;
     folderId?: string;
   }) => {
-    const parsedMarkdown = parseMarkdownForImport(parsed);
+    const workspaceId = parsed.workspaceId || defaults.workspaceId;
+    if (!workspaceId) {
+      throw new Error("workspaceId is required. Provide it or set AFFINE_WORKSPACE_ID.");
+    }
+    const parsedMarkdown = parseMarkdownForImport(parsed, workspaceId);
     let operations = [...parsedMarkdown.operations];
     let title = (parsed.title ?? "").trim();
     if (!title && operations.length > 0) {
@@ -7316,10 +7326,6 @@ export function registerDocTools(
       title = "Untitled";
     }
 
-    const workspaceId = parsed.workspaceId || defaults.workspaceId;
-    if (!workspaceId) {
-      throw new Error("workspaceId is required. Provide it or set AFFINE_WORKSPACE_ID.");
-    }
     preflightMarkdownOperationsBeforeCreate(
       operations,
       workspaceId,
@@ -7511,7 +7517,7 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const parsedMarkdown = parseMarkdownForImport(parsed);
+    const parsedMarkdown = parseMarkdownForImport(parsed, workspaceId);
     const applied = await applyMarkdownOperationsInternal({
       workspaceId,
       docId: parsed.docId,
