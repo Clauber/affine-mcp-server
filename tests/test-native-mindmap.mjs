@@ -38,6 +38,67 @@ test('native hierarchy survives Yjs serialization and keeps ordered children and
   assert.equal([...copy.getMap('elements').values()].filter(e => e.get('type') === 'connector').length, 0);
 });
 
+test('add and reparent can insert between siblings with the same native index', () => {
+  for (const operation of ['add', 'reparent']) {
+    const f = fixture();
+    const { mindmapId, rootId } = f.map;
+    const [first, left, right, last] = ['First', 'Left', 'Right', 'Last'].map(label => f.add(rootId, label));
+    const moving = f.add(first, 'Moving child');
+    const details = f.values.get(mindmapId).get('children');
+    const firstIndex = details.get(first).index;
+    const lastIndex = details.get(last).index;
+    details.set(right, { ...details.get(right), index: details.get(left).index, collapsed: true });
+    assert.deepEqual(f.read().nodes.find(n => n.nodeId === rootId).children, [first, left, right, last]);
+
+    const inserted = operation === 'add'
+      ? f.add(rootId, 'Inserted child', right)
+      : f.mutate('reparent', { mindmapId, nodeId: moving, parentId: rootId, beforeId: right }).nodeId;
+    assert.deepEqual(f.read().nodes.find(n => n.nodeId === rootId).children, [first, left, inserted, right, last]);
+    assert.equal(details.get(first).index, firstIndex);
+    assert.equal(details.get(last).index, lastIndex);
+    assert.equal(details.get(right).collapsed, true);
+    f.doc.destroy();
+  }
+});
+
+test('bounded mindmap reads follow sibling order across pages and retain cross-page links', () => {
+  const f = fixture();
+  const a = f.add(f.map.rootId, 'First branch');
+  const b = f.add(f.map.rootId, 'Second branch');
+  const leaf = f.add(a, 'Child of first branch');
+  const first = readNativeMindmap(f.values, f.map.mindmapId, { limit: 2 });
+  const second = readNativeMindmap(f.values, f.map.mindmapId, { limit: 2, offset: first.nextOffset });
+  assert.deepEqual(first.nodes.map(node => node.nodeId), [f.map.rootId, a]);
+  assert.deepEqual(first.nodes[1].children, [leaf]);
+  assert.deepEqual(second.nodes.map(node => node.nodeId), [leaf, b]);
+  assert.equal(first.nodeCount, 4);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextOffset, 2);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextOffset, null);
+  assert.equal(second.nodes[0].parentId, a);
+  const pastEnd = readNativeMindmap(f.values, f.map.mindmapId, { offset: 5 });
+  assert.deepEqual(pastEnd.nodes, []);
+  assert.equal(pastEnd.nextOffset, null);
+  assert.equal(f.read().nextOffset, undefined);
+  assert.deepEqual(f.read().nodes.map(node => node.nodeId), [f.map.rootId, a, b, leaf]);
+  f.values.get(leaf).set('lockedBySelf', 'invalid');
+  assert.throws(() => readNativeMindmap(f.values, f.map.mindmapId, { limit: 1 }), /lockedBySelf/);
+  f.doc.destroy();
+});
+
+test('get_mindmap accepts optional bounds', () => {
+  const tools = new Map();
+  registerMindmapTools({ registerTool: (name, options) => tools.set(name, options) }, {}, {}, {});
+  const schema = z.object(tools.get('get_mindmap').inputSchema);
+  const target = { docId: 'doc', mindmapId: 'map' };
+  assert.equal(schema.safeParse(target).success, true);
+  assert.equal(schema.safeParse({ ...target, offset: 0, limit: 2 }).success, true);
+  for (const fields of [{ offset: -1 }, { offset: 0.5 }, { limit: 0 }, { limit: 501 }]) {
+    assert.equal(schema.safeParse({ ...target, ...fields }).success, false);
+  }
+});
+
 test('reparent preserves descendants, root anchor, node IDs, and collapsed state', () => {
   const f = fixture(), a = f.add(f.map.rootId, 'A'), b = f.add(f.map.rootId, 'B'), c = f.add(a, 'C'), d = f.add(c, 'D');
   f.mutate('update', { mindmapId: f.map.mindmapId, nodeId: c, text: 'Renamed\nЗадача', collapsed: true });

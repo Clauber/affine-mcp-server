@@ -294,7 +294,10 @@ async function testRemoteBindPolicy() {
     "Refusing to bind the HTTP MCP server to non-loopback host",
   );
 
-  const local = await startHealthyServer();
+  const local = await startHealthyServer({
+    AFFINE_MCP_HTTP_ALLOWED_ORIGINS: "",
+    AFFINE_MCP_HTTP_ALLOW_ALL_ORIGINS: "false",
+  });
   try {
     const health = await fetch(`${local.baseUrl}/healthz`);
     assertEqual(health.status, 200, "local unauthenticated health status");
@@ -303,6 +306,21 @@ async function testRemoteBindPolicy() {
     const mcp = await fetch(`${local.baseUrl}/mcp`);
     assertEqual(mcp.status, 400, "local unauthenticated MCP reaches protocol handler");
     assertEqual((await readJson(mcp)).jsonrpc, "2.0", "local MCP protocol response");
+
+    for (const origin of ["http://127.0.0.1:8080", "http://[::1]:8080"]) {
+      const preflight = await fetch(`${local.baseUrl}/mcp`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "content-type,mcp-session-id,mcp-protocol-version",
+        },
+      });
+      assertEqual(preflight.status, 204, `loopback preflight for ${origin}`);
+      assertEqual(preflight.headers.get("access-control-allow-origin"), origin, "loopback CORS origin");
+      const headers = preflight.headers.get("access-control-allow-headers")?.toLowerCase().split(/\s*,\s*/);
+      assert(headers?.includes("mcp-protocol-version"), "preflight should allow the MCP protocol version");
+    }
   } finally {
     await local.close();
   }
@@ -379,12 +397,55 @@ async function testBearerTokenPolicy() {
   }
 }
 
+async function testExactReadinessEndpoint() {
+  const cookie = "synthetic-session=readiness";
+  const visits = [];
+  let redirect = true;
+  const upstream = createServer((request, response) => {
+    request.resume();
+    visits.push({ path: request.url, cookie: request.headers.cookie });
+    if (redirect && request.url === "/graphql") {
+      response.writeHead(307, { Location: "/another" }).end();
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ data: { __typename: "Query" } }));
+  });
+  await new Promise((resolve, reject) => {
+    upstream.once("error", reject);
+    upstream.listen(0, "127.0.0.1", resolve);
+  });
+  let server;
+  try {
+    server = await startHealthyServer({
+      AFFINE_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
+      AFFINE_COOKIE: cookie,
+      AFFINE_API_TOKEN: "",
+    });
+    const rejected = await fetch(`${server.baseUrl}/readyz`);
+    assertEqual(rejected.status, 503, "readiness must reject redirected GraphQL endpoints");
+    assertEqual((await readJson(rejected)).component, "affine-graphql", "redirect readiness component");
+    assertEqual(visits.length, 1, "readiness must not forward credentials through a redirect");
+    redirect = false;
+    const accepted = await fetch(`${server.baseUrl}/readyz`);
+    assertEqual(accepted.status, 200, "readiness may use the configured upstream cookie");
+    assertEqual((await readJson(accepted)).status, "ok", "upstream readiness status");
+    assert(visits.every(visit => visit.path === "/graphql" && visit.cookie === cookie),
+      "probe uses the configured session cookie only on the exact endpoint");
+  } finally {
+    await server?.close();
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+  }
+}
+
 async function main() {
   assert(existsSync(SERVER_PATH), "dist/index.js is missing; run npm run build first");
   testQueryTokenShapeRejection();
   await testNetworkPolicyHelpers();
   await testRemoteBindPolicy();
   await testBearerTokenPolicy();
+  await testExactReadinessEndpoint();
   console.log("HTTP security regression tests passed.");
 }
 

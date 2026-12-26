@@ -18,6 +18,7 @@ import {
 import { registerHistoryTools } from "../dist/tools/history.js";
 import { registerIconTools } from "../dist/tools/icons.js";
 import { registerNotificationTools } from "../dist/tools/notifications.js";
+import { registerUserTools } from "../dist/tools/user.js";
 import { registerUserCRUDTools } from "../dist/tools/userCRUD.js";
 import { registerWorkspaceTools } from "../dist/tools/workspaces.js";
 import {
@@ -142,6 +143,28 @@ expectSchemaRejects(updateTableCellSchema, [
   { docId: "doc-1", blockId: "table-1", row: 0, column: -1, text: "x" },
   { docId: "doc-1", blockId: "table-1", row: 1.5, column: 0, text: "x" },
   { docId: "doc-1", blockId: "table-1", row: 0, column: 1.5, text: "x" },
+]);
+
+const addTableRowsSchema = toolSchema("add_table_rows");
+assert.equal(addTableRowsSchema.safeParse({ docId: "doc-1", blockId: "table-1" }).success, true);
+assert.equal(addTableRowsSchema.safeParse({
+  docId: "doc-1",
+  blockId: "table-1",
+  rows: [["plain", [{ insert: "rich", attributes: { italic: true } }]], ["", []]],
+}).success, true);
+assert.equal(addTableRowsSchema.safeParse({
+  workspaceId: "workspace-1", docId: "doc-1", blockId: "table-1", rows: [["x"]], index: 1,
+}).success, true);
+expectSchemaRejects(addTableRowsSchema, [
+  { docId: "doc-1", blockId: "table-1", rows: [] },
+  { docId: "doc-1", blockId: "table-1", rows: ["x"] },
+  { docId: "doc-1", blockId: "table-1", rows: [[42]] },
+  { docId: "doc-1", blockId: "table-1", rows: [[[{ insert: 42 }]]] },
+  { docId: "doc-1", blockId: "table-1", rows: [["x"]], index: 0 },
+  { docId: "doc-1", blockId: "table-1", rows: [["x"]], index: -1 },
+  { docId: "doc-1", blockId: "table-1", rows: [["x"]], index: 1.5 },
+  { docId: "", blockId: "table-1", rows: [["x"]] },
+  { docId: "doc-1", blockId: "", rows: [["x"]] },
 ]);
 
 const updateTableColumnWidthsSchema = toolSchema("update_table_column_widths");
@@ -452,6 +475,98 @@ assert.throws(() => normalizeIconInput({ type: "affine-icon", name: "  " }), /no
 
 console.log("Input contract tests passed");
 
+{
+  const comments = new ToolRegistry();
+  registerCommentTools(comments, {
+    async request(query, variables) {
+      assert.equal(query.match(/content @include\(if: \$includeContent\)/g)?.length, 2);
+      assert.equal(variables.workspaceId, "workspace-1");
+      assert.equal(variables.docId, "doc-1");
+      assert.equal(variables.after, "previous-comment");
+      const content = variables.includeContent ? { content: { snapshot: "thread-content" } } : {};
+      return { workspace: { comments: {
+        totalCount: 2,
+        pageInfo: { hasNextPage: true, endCursor: "comment-cursor" },
+        edges: [{
+          cursor: "comment-cursor",
+          node: { id: "comment-1", resolved: false, ...content, replies: [{ id: "reply-1", ...content }] },
+        }],
+      } } };
+    },
+  }, { workspaceId: "workspace-1" });
+  const list = comments.tools.get("list_comments").handler;
+  const input = { docId: "doc-1", after: "previous-comment" };
+  const full = parseResult(await list(input));
+  assert.deepEqual(full.edges[0].node.content, { snapshot: "thread-content" });
+  assert.deepEqual(full.edges[0].node.replies[0].content, { snapshot: "thread-content" });
+  const compact = parseResult(await list({ ...input, includeContent: false }));
+  assert.deepEqual(compact, {
+    totalCount: 2,
+    pageInfo: { hasNextPage: true, endCursor: "comment-cursor" },
+    edges: [{
+      cursor: "comment-cursor",
+      node: { id: "comment-1", resolved: false, replies: [{ id: "reply-1" }] },
+    }],
+  });
+}
+
+// The supported AFFiNE comment resolvers paginate by cursor and ignore a raw offset.
+{
+  const comments = new ToolRegistry();
+  const requests = [];
+  let cursorOverride;
+  registerCommentTools(comments, {
+    async request(query, variables, signal) {
+      requests.push({ query, signal, ...variables });
+      const start = variables.after ? Number(variables.after.slice(8)) : 0;
+      const end = Math.min(start + Math.min(variables.first, 100), 260);
+      const edges = Array.from({ length: end - start }, (_, index) => ({
+        cursor: "",
+        node: { id: `comment-${start + index + 1}` },
+      }));
+      return { workspace: { comments: {
+        totalCount: 260,
+        pageInfo: { hasNextPage: edges.length > 0, endCursor: cursorOverride === undefined ? `comment-${end}` : cursorOverride },
+        edges,
+      } } };
+    },
+  }, { workspaceId: "workspace-1" });
+  const list = comments.tools.get("list_comments").handler;
+  const page = parseResult(await list({ docId: "doc-1", offset: 202, first: 2, includeContent: false }));
+  assert.deepEqual(page.edges.map(({ node }) => node.id), ["comment-203", "comment-204"]);
+  assert.equal(page.totalCount, 260);
+  assert.deepEqual(page.pageInfo, { hasNextPage: true, endCursor: "comment-204" });
+  assert.deepEqual(requests.map(({ first, after }) => [first, after]), [
+    [200, undefined], [102, "comment-100"], [2, "comment-200"], [2, "comment-202"],
+  ]);
+  assert.ok(requests.slice(0, -1).every(({ query }) => !/\bcontent\b/.test(query)), "offset skipping does not fetch comment bodies");
+  assert.ok(requests.slice(0, -1).every(({ signal }) => signal instanceof AbortSignal), "offset skipping uses a shared deadline");
+  assert.equal(requests[0].signal, requests[1].signal);
+  assert.equal(requests[0].signal, requests.at(-1).signal, "the final comment page shares the offset deadline");
+  assert.equal(requests.at(-1).includeContent, false);
+
+  requests.length = 0;
+  const end = parseResult(await list({ docId: "doc-1", offset: 300, first: 2 }));
+  assert.deepEqual(end, { totalCount: 260, pageInfo: { hasNextPage: false, endCursor: null }, edges: [] });
+  assert.equal(requests.length, 1, "an offset at or beyond the server total stops navigation");
+
+  requests.length = 0;
+  cursorOverride = "comment-100";
+  await assert.rejects(list({ docId: "doc-1", offset: 150, first: 2 }), /did not advance/i);
+  assert.equal(requests.length, 2, "a repeating cursor cannot create an endless walk");
+
+  requests.length = 0;
+  cursorOverride = null;
+  await assert.rejects(list({ docId: "doc-1", offset: 1, first: 2 }), /did not advance/i);
+  assert.equal(requests.length, 1, "a missing cursor cannot silently repeat the first page");
+
+  requests.length = 0;
+  cursorOverride = undefined;
+  const cursorPage = parseResult(await list({ docId: "doc-1", offset: 200, after: "comment-1", first: 2 }));
+  assert.deepEqual(cursorPage.edges.map(({ node }) => node.id), ["comment-2", "comment-3"]);
+  assert.deepEqual(requests.map(({ first, after }) => [first, after]), [[2, "comment-1"]]);
+}
+
 // Comment API acknowledgements alone do not establish renderable editor content.
 {
   const calls = [];
@@ -492,4 +607,65 @@ console.log("Input contract tests passed");
     assert.equal(result.isError, true);
   }
   assert.equal(calls.length, 3, "malformed content must never reach a GraphQL mutation");
+}
+
+// A successful HTTP/GraphQL response still needs to acknowledge the tool's result.
+{
+  const registry = new ToolRegistry();
+  let response;
+  const gql = { endpoint: "http://127.0.0.1:1/graphql", async request() { return response; } };
+  registerWorkspaceTools(registry, gql);
+  registerCommentTools(registry, gql, { workspaceId: "workspace-1" });
+  registerHistoryTools(registry, gql, { workspaceId: "workspace-1" });
+  registerUserTools(registry, gql);
+  registerUserCRUDTools(registry, gql);
+  const call = (name, args) => registry.tools.get(name).handler(args);
+
+  for (response of [{}, { workspaces: null }, { workspaces: [{}] }]) {
+    assert.equal((await call("list_workspaces", { includeProfile: false })).isError, true);
+  }
+  response = { workspaces: [] };
+  assert.deepEqual(parseResult(await call("list_workspaces", { includeProfile: false })), { items: [] });
+  response = { workspace: null };
+  assert.equal((await call("get_workspace", { id: "workspace-1", includeProfile: false })).isError, true);
+  for (const updateWorkspace of [{}, [], { id: "different", public: true }, { id: "workspace-1", public: false }]) {
+    response = { updateWorkspace };
+    const result = await call("update_workspace", { id: "workspace-1", public: true });
+    assert.equal(result.isError, true);
+    assert.equal(parseResult(result).code, "workspace_update_failed");
+  }
+  response = { updateWorkspace: { id: "workspace-1", public: false, enableAi: false } };
+  assert.equal(parseResult(await call("update_workspace", { id: "workspace-1", public: false })).status, "updated");
+  response = { createComment: { id: " " } };
+  await assert.rejects(call("create_comment", { docId: "doc-1", content: "fixture" }), { code: "comment_create_failed" });
+  response = { workspace: { comments: null, histories: null } };
+  await assert.rejects(call("list_comments", { docId: "doc-1" }), { code: "comment_pagination_failed" });
+  await assert.rejects(call("list_histories", { guid: "doc-1" }), { code: "history_list_failed" });
+  response = { workspace: { comments: { totalCount: 10, pageInfo: { hasNextPage: true, endCursor: "skip" }, edges: [] } } };
+  await assert.rejects(call("list_comments", { docId: "doc-1", offset: 5 }), { code: "comment_pagination_failed" });
+  await assert.rejects(call("list_comments", { docId: "doc-1", first: 1 }), { code: "comment_pagination_failed" });
+  response.workspace.comments.edges = [{ node: { id: "first" } }, { node: { id: "second" } }];
+  await assert.rejects(call("list_comments", { docId: "doc-1", first: 1 }), { code: "comment_pagination_failed" });
+  response = { workspace: { histories: [] } };
+  assert.deepEqual(parseResult(await call("list_histories", { guid: "doc-1" })), { items: [] });
+  const history = { id: "history-1", workspaceId: "workspace-1", timestamp: "2026-12-01T00:00:00.000Z" };
+  for (const invalid of [{ ...history, workspaceId: "other" }, { ...history, timestamp: "not-a-date" }, { ...history, id: "" }]) {
+    response.workspace.histories = [invalid];
+    await assert.rejects(call("list_histories", { guid: "doc-1" }), { code: "history_list_failed" });
+  }
+  response.workspace.histories = [history];
+  assert.deepEqual(parseResult(await call("list_histories", { guid: "doc-1", take: 1 })), { items: [history] });
+  response = { currentUser: {} };
+  await assert.rejects(call("current_user", {}), { code: "invalid_response" });
+  response = { currentUser: null };
+  await assert.rejects(call("current_user", {}), { code: "auth_required" });
+  response = { updateProfile: { id: " " }, updateSettings: "true" };
+  assert.equal((await call("update_profile", { name: "fixture" })).isError, true);
+  assert.equal((await call("update_settings", { settings: { receiveCommentEmail: false } })).isError, true);
+  response.updateProfile = { id: "actor", name: "unchanged", avatarUrl: null };
+  assert.equal((await call("update_profile", { name: "fixture" })).isError, true);
+  assert.equal((await call("update_profile", { avatarUrl: "https://example.invalid/avatar.png" })).isError, true);
+  assert.equal(parseResult(await call("update_profile", { avatarUrl: "" })).id, "actor");
+  response.updateProfile.name = "fixture";
+  assert.equal(parseResult(await call("update_profile", { name: "fixture" })).name, "fixture");
 }

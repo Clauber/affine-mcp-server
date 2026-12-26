@@ -114,6 +114,26 @@ try {
   responseContentType = 'Application/GraphQL-Response+JSON; charset=utf-8';
   responseBody = '{"data":{"__typename":"Query"}}';
   assert.deepEqual(await gql.request('query { __typename }'), { __typename: 'Query' });
+  for (const [body, message] of [
+    ['null', /invalid response object/],
+    ['[{}]', /invalid response object/],
+    ['{}', /missing or invalid data/],
+    ['{"data":"unexpected"}', /missing or invalid data/],
+    ['{"errors":"unexpected"}', /invalid errors/],
+    ['{"errors":[null]}', /invalid errors/],
+    ['{"errors":[{}]}', /invalid errors/],
+  ]) {
+    responseBody = body;
+    await assert.rejects(gql.request('query { __typename }'), message);
+  }
+  responseBody = '{"data":{"__typename":"Query"},"errors":[]}';
+  assert.deepEqual(await gql.request('query { __typename }'), { __typename: 'Query' });
+  responseBody = '{"data":null}';
+  await assert.rejects(gql.request('query { __typename }'), /missing or invalid data/);
+  responseBody = '{"data":{"currentUser":null}}';
+  assert.deepEqual(await gql.request('query { currentUser { id } }'), { currentUser: null });
+  responseBody = '{"data":null,"errors":[{"message":"Session expired","extensions":{"code":{},"name":"SESSION_EXPIRED"}}]}';
+  await assert.rejects(gql.request('query { __typename }'), { code: 'auth_required' });
   status = 403;
   responseContentType = 'Application/JSON; charset=utf-8';
   responseBody = JSON.stringify({ errors: [{ message: 'Permission denied' }] });

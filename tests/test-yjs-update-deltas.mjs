@@ -7,7 +7,37 @@ import { pushPageDocUpdate } from '../dist/ws.js';
 import { ensureDocumentCreator, docPropertiesDocId } from '../dist/util/docCreator.js';
 import { setExplorerIcon, explorerIconDocId } from '../dist/util/explorerIcon.js';
 import { setDocTrashState } from '../dist/tools/docs.js';
-import { addOrganizeLinkToFolder } from '../dist/tools/organize.js';
+import { addOrganizeLinkToFolder, collectOrganizeSubtreeIds } from '../dist/tools/organize.js';
+
+test('partial insertions and pending deletions cannot be used as mutation bases', () => {
+  for (const operation of ['insert', 'delete']) {
+    const base = new Y.Doc(), partial = new Y.Doc();
+    try {
+      const value = base.getText('body');
+      value.insert(0, 'prefix');
+      const initial = Y.encodeStateAsUpdate(base);
+      const vector = Y.encodeStateVector(base);
+      if (operation === 'insert') value.insert(6, ' suffix');
+      else value.delete(0, 6);
+      const capture = captureDocUpdate(partial);
+      partial.getMap('meta').set('saved', true);
+      Y.applyUpdate(base, Y.encodeStateAsUpdate(partial));
+      Y.applyUpdate(partial, Y.encodeStateAsUpdate(base, vector));
+      assert.throws(() => capture.finish(), /incomplete Yjs snapshot/);
+      capture.dispose();
+      assert.throws(() => captureDocUpdate(partial), /incomplete Yjs snapshot/);
+      Y.applyUpdate(partial, initial);
+      assert.equal(partial.getText('body').toString(), value.toString());
+      const complete = captureDocUpdate(partial);
+      partial.getMap('meta').set('saved', false);
+      Y.applyUpdate(base, complete.finish());
+      assert.equal(base.getMap('meta').get('saved'), false);
+    } finally {
+      base.destroy();
+      partial.destroy();
+    }
+  }
+});
 
 function copy(doc) {
   const result = new Y.Doc();
@@ -208,6 +238,23 @@ test('production timestamp retry reloads state and sends only its successful loc
 
 process.on('exit', () => historical.destroy());
 
+function folderSocket(folders) {
+  const connection = singleDocSocket(folders, 'db$workspace$folders');
+  const workspace = new Y.Doc();
+  const pages = new Y.Array();
+  pages.push(['page', 'docC'].map(id => new Y.Map([['id', id]])));
+  workspace.getMap('meta').set('pages', pages);
+  const missing = Buffer.from(Y.encodeStateAsUpdate(workspace)).toString('base64');
+  workspace.destroy();
+  const emit = connection.socket.emit;
+  connection.socket.emit = (event, payload, ack) => {
+    if (payload.docId !== 'workspace') return emit(event, payload, ack);
+    assert.equal(event, 'space:load-doc', 'organizing existing pages must not mutate the root');
+    ack({ data: { missing } });
+  };
+  return connection;
+}
+
 function singleDocSocket(doc, docId) {
   const updates = [];
   return {
@@ -246,6 +293,33 @@ test('production creator and icon subdocument writes omit unrelated historical d
   properties.destroy(); icons.destroy();
 });
 
+test('setting the same explorer icon or clearing an absent icon skips the write', async () => {
+  const icons = new Y.Doc();
+  try {
+    const workspaceId = 'workspace';
+    const key = 'doc:page';
+    const { socket, updates } = singleDocSocket(icons, explorerIconDocId(workspaceId));
+    const icon = { type: 'affine-icon', name: 'FlagPanel', color: 'red' };
+
+    assert.deepEqual(await setExplorerIcon(socket, workspaceId, key, null), { key, icon: null });
+    assert.equal(icons.share.has(key), false);
+    assert.equal(updates.length, 0);
+
+    await setExplorerIcon(socket, workspaceId, key, icon);
+    await setExplorerIcon(socket, workspaceId, key, { color: 'red', name: 'FlagPanel', type: 'affine-icon' });
+    assert.equal(updates.length, 1);
+    assert.deepEqual(icons.getMap(key).get('icon'), icon);
+
+    await setExplorerIcon(socket, workspaceId, key, null);
+    await setExplorerIcon(socket, workspaceId, key, null);
+    assert.equal(updates.length, 2);
+    assert.equal(icons.getMap(key).get('id'), key);
+    assert.equal(icons.getMap(key).has('icon'), false);
+  } finally {
+    icons.destroy();
+  }
+});
+
 test('production trash and restore retain canonical metadata without resending root history', async () => {
   const root = copy(historical);
   const { socket, updates } = singleDocSocket(root, 'workspace');
@@ -264,11 +338,74 @@ test('production organize link writes use deltas rather than full folder snapsho
   const folders = copy(historical);
   const parent = folders.getMap('folder');
   for (const [key, value] of Object.entries({ id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' })) parent.set(key, value);
-  const { socket, updates } = singleDocSocket(folders, 'db$workspace$folders');
+  const { socket, updates } = folderSocket(folders);
   const result = await addOrganizeLinkToFolder(socket, 'workspace', { folderId: 'folder', type: 'doc', targetId: 'page' });
   assert.equal(folders.getMap(result.id).get('data'), 'page');
   assert.equal(updates.length, 1);
   assert(updates[0].length < 500);
   assert.equal(folders.getMap('history').get('value'), 1200);
   folders.destroy();
+});
+
+test('organize links append after the largest valid fractional index in ASCII order', async () => {
+  const folders = new Y.Doc();
+  try {
+    const records = [
+      { id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' },
+      { id: 'uppercase', type: 'doc', data: 'docA', parentId: 'folder', index: 'aZ' },
+      { id: 'lowercase', type: 'doc', data: 'docB', parentId: 'folder', index: 'aa' },
+      { id: 'malformed', type: 'doc', data: 'docD', parentId: 'folder', index: 'z!' },
+      { id: 'other-root', type: 'folder', data: 'Other', parentId: null, index: 'az' },
+    ];
+    for (const record of records) {
+      for (const [key, value] of Object.entries(record)) folders.getMap(record.id).set(key, value);
+    }
+    const { socket } = folderSocket(folders);
+    const added = await addOrganizeLinkToFolder(socket, 'workspace', {
+      folderId: 'folder', type: 'doc', targetId: 'docC',
+    });
+    assert.match(added.index, /^ab0/, 'append after aa, even though aZ sorts later in locale order');
+    assert.equal(folders.getMap(added.id).get('index'), added.index);
+    assert.equal(folders.getMap('malformed').get('index'), 'z!', 'preserve the existing malformed sibling');
+  } finally {
+    folders.destroy();
+  }
+});
+
+test('organize links reject malformed explicit indexes and accept long plain indexes', async () => {
+  const folders = new Y.Doc();
+  try {
+    const parent = folders.getMap('folder');
+    for (const [key, value] of Object.entries({ id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' })) parent.set(key, value);
+    const { socket, updates } = folderSocket(folders);
+    const addLink = (index) => addOrganizeLinkToFolder(socket, 'workspace', {
+      folderId: 'folder', type: 'doc', targetId: 'page', index,
+    });
+    for (const invalid of ['', 'a0!', 'z', 'a00']) {
+      await assert.rejects(addLink(invalid), /valid fractional-index key/);
+    }
+    assert.equal(updates.length, 0);
+
+    const index = `a0${'A'.repeat(31)}V`;
+    const explicit = await addLink(index);
+    assert.equal(folders.getMap(explicit.id).get('index'), index);
+    const appended = await addLink();
+    assert(appended.index > index, 'append after the long plain index');
+  } finally {
+    folders.destroy();
+  }
+});
+
+test('organize subtree deletion visits each node once even with persisted parent cycles', () => {
+  const folder = (id, parentId) => ({ id, parentId, type: 'folder', data: id, index: 'a0' });
+  assert.deepEqual(
+    collectOrganizeSubtreeIds([
+      folder('root', 'nested'),
+      folder('nested', 'root'),
+      { id: 'link', parentId: 'nested', type: 'doc', data: 'page', index: 'a0' },
+      folder('unrelated', null),
+    ], 'root'),
+    ['root', 'nested', 'link'],
+  );
+  assert.deepEqual(collectOrganizeSubtreeIds([folder('root', 'root')], 'root'), ['root']);
 });

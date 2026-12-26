@@ -1,15 +1,109 @@
 import * as Y from "yjs";
 import type { GraphQLClient } from "../graphqlClient.js";
-import type { Warning } from "./errors.js";
+import { ContractError, type Warning } from "./errors.js";
 import { pendingFile } from "./keys.js";
 import { isPlayableVideo, nativeBlockState } from "./nativeState.js";
 
 export type BlobInfo = { type: string; size: number };
 export type BlobLookup = (sourceId: string) => Promise<BlobInfo | null>;
 
+/** Lists workspace blob metadata via GraphQL (works on AFFiNE 0.27.5 even before a blob is embedded in a page). */
+export async function listWorkspaceBlobs(
+  gql: GraphQLClient,
+  workspaceId: string,
+): Promise<Map<string, BlobInfo> | null> {
+  const result = new Map<string, BlobInfo>();
+  let after: string | undefined;
+  try {
+    for (let page = 0; page < 50; page++) {
+      const data = await gql.request<{
+        workspace?: { blobs?: Array<{ key?: unknown; size?: unknown; mime?: unknown }> } | null;
+      }>(
+        "query ContractWorkspaceBlobs($id:String!,$first:Int!,$after:String){workspace(id:$id){blobs(first:$first,after:$after){key size mime}}}",
+        { id: workspaceId, first: 1000, ...(after ? { after } : {}) },
+      );
+      const rows = data?.workspace?.blobs;
+      if (!Array.isArray(rows)) return null;
+      for (const row of rows) {
+        if (typeof row?.key !== "string" || !row.key) continue;
+        result.set(row.key, {
+          type: typeof row.mime === "string" && row.mime.trim() ? row.mime.split(";")[0].trim() : "application/octet-stream",
+          size: typeof row.size === "number" && Number.isFinite(row.size) ? row.size : 0,
+        });
+      }
+      if (rows.length < 1000) break;
+      const last = rows.at(-1)?.key;
+      if (typeof last !== "string" || !last || last === after) break;
+      after = last;
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+/** Finds readable source docIds for blobs via AFFiNE 0.27.5's readable-blob-manifest/v1 endpoint. */
+export async function findBlobSourceDocs(
+  gql: GraphQLClient,
+  workspaceId: string,
+  wantedKeys: ReadonlySet<string>,
+): Promise<{ supported: boolean; docByKey: Map<string, string> }> {
+  const docByKey = new Map<string, string>();
+  if (!wantedKeys.size) return { supported: true, docByKey };
+  const auth = await gql.getConnectionAuth();
+  let cursor: string | undefined;
+  for (let page = 0; page < 200; page++) {
+    const url = new URL(`${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/readable-blob-manifest/v1`);
+    url.searchParams.set("limit", "100");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const res = await fetch(url, {
+      headers: auth.headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      await res.body?.cancel();
+      return { supported: false, docByKey };
+    }
+    if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel();
+      throw new ContractError("unauthorized", "AFFiNE file access denied.");
+    }
+    if (!res.ok) {
+      await res.body?.cancel();
+      return { supported: false, docByKey };
+    }
+    const body = (await res.json()) as {
+      entries?: Array<{ key?: unknown; source?: { docId?: unknown } | null }>;
+      nextCursor?: unknown;
+    };
+    for (const entry of body.entries ?? []) {
+      if (typeof entry?.key === "string" && wantedKeys.has(entry.key) && !docByKey.has(entry.key)) {
+        const docId = entry.source?.docId;
+        if (typeof docId === "string" && docId) docByKey.set(entry.key, docId);
+      }
+    }
+    if (docByKey.size >= wantedKeys.size) break;
+    if (typeof body.nextCursor !== "string" || !body.nextCursor || body.nextCursor === cursor) break;
+    cursor = body.nextCursor;
+  }
+  return { supported: true, docByKey };
+}
+
 export function blobLookup(gql: GraphQLClient, workspaceId: string): BlobLookup {
   const cache = new Map<string, Promise<BlobInfo | null>>();
+  let listed: Promise<Map<string, BlobInfo> | null> | undefined;
   const head = async (key: string): Promise<BlobInfo | null> => {
+    const map = await (listed ??= listWorkspaceBlobs(gql, workspaceId));
+    if (map?.has(key)) return map.get(key)!;
+    // Refresh once if a blob was uploaded after the initial listing in the same session.
+    if (map) {
+      const refreshed = await listWorkspaceBlobs(gql, workspaceId);
+      if (refreshed) {
+        listed = Promise.resolve(refreshed);
+        if (refreshed.has(key)) return refreshed.get(key)!;
+      }
+    }
     const auth = await gql.getConnectionAuth();
     const url = `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/${encodeURIComponent(key)}`;
     try {

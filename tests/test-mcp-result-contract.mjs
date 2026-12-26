@@ -7,6 +7,7 @@ import { receipt, text, toolError } from "../dist/util/mcp.js";
 import { registerBlobTools } from "../dist/tools/blobStorage.js";
 import { registerCommentTools } from "../dist/tools/comments.js";
 import { registerNotificationTools } from "../dist/tools/notifications.js";
+import { registerUserTools } from "../dist/tools/user.js";
 import { registerUserCRUDTools } from "../dist/tools/userCRUD.js";
 import { registerWorkspaceTools } from "../dist/tools/workspaces.js";
 
@@ -17,6 +18,22 @@ function parsed(result) {
 const success = text({ value: 42 });
 assert.equal(success.isError, undefined);
 assert.deepEqual(parsed(success), { value: 42 });
+
+let getterCalls = 0;
+const original = {
+  date: new Date("2026-12-01T00:00:00Z"),
+  absent: undefined,
+  values: [NaN, undefined, 42],
+  get dynamic() { return ++getterCalls; },
+};
+const normalized = text(original);
+original.values.push(99);
+assert.equal(normalized.content[0].text, '{"date":"2026-12-01T00:00:00.000Z","values":[null,null,42],"dynamic":1}');
+assert.deepEqual(normalized.structuredContent, JSON.parse(normalized.content[0].text));
+assert.equal(getterCalls, 1);
+const array = text([undefined, { answer: 42 }]);
+assert.equal(array.content[0].text, '[null,{"answer":42}]');
+assert.deepEqual(array.structuredContent.items, JSON.parse(array.content[0].text));
 
 const failure = toolError(new Error("backend unavailable"), {
   code: "backend_unavailable",
@@ -67,10 +84,12 @@ const falseResultClient = {
       deleteBlob: false,
       deleteComment: false,
       deleteWorkspace: false,
+      currentUser: null,
       readAllNotifications: false,
       releaseDeletedBlobs: false,
       resolveComment: false,
       updateComment: false,
+      updateProfile: null,
       updateSettings: false,
     };
   },
@@ -79,8 +98,11 @@ const registry = new ToolRegistry();
 registerBlobTools(registry, falseResultClient);
 registerCommentTools(registry, falseResultClient, {});
 registerNotificationTools(registry, falseResultClient);
+registerUserTools(registry, falseResultClient);
 registerUserCRUDTools(registry, falseResultClient);
 registerWorkspaceTools(registry, falseResultClient);
+
+await assert.rejects(registry.tools.get("current_user")(), { code: "auth_required" });
 
 const falseMutationCases = [
   ["delete_blob", { workspaceId: "workspace-1", key: "blob-1" }, "blob_delete_failed"],
@@ -91,6 +113,7 @@ const falseMutationCases = [
   ],
   ["read_all_notifications", {}, "notification_update_failed"],
   ["update_settings", { settings: { receiveCommentEmail: true } }, "settings_update_failed"],
+  ["update_profile", { name: "Updated" }, "profile_update_failed", "AFFiNE did not confirm the profile update."],
   [
     "update_comment",
     { id: "comment-1", content: "updated" },

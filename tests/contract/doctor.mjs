@@ -4,7 +4,7 @@
 import { existsSync } from "node:fs";
 import { CONTRACT_TOOLS, config, gitInfo, startServer } from "./harness.mjs";
 
-const expectedVersion = process.env.AFFINE_EXPECT_VERSION || "0.27.4";
+const expectedVersion = process.env.AFFINE_EXPECT_VERSION || "0.27.5";
 let failed = false;
 const report = (ok, message) => {
   if (!ok) failed = true;

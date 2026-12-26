@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { captureDocUpdate } from "./docUpdate.js";
 import * as Y from "yjs";
 
+import { ToolFailure } from "./mcp.js";
 import { loadDoc, pushDocUpdate, type WorkspaceSocket } from "../ws.js";
 
 /**
@@ -96,9 +98,22 @@ async function loadExplorerIconDoc(
   workspaceId: string,
 ): Promise<Y.Doc> {
   const snap = await loadDoc(socket, workspaceId, explorerIconDocId(workspaceId));
+  // A workspace has no icon database until its first icon write. An empty
+  // acknowledgement alone cannot distinguish that case from an incomplete read.
+  if (snap.notFound === true && snap.missing === undefined) return new Y.Doc();
+  function unconfirmed() {
+    return new ToolFailure("AFFiNE did not return a complete explorer icon snapshot.", "explorer_icon_snapshot_unconfirmed");
+  }
+  if (typeof snap.missing !== "string" || !snap.missing) throw unconfirmed();
   const doc = new Y.Doc();
-  if (snap.missing) Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
-  return doc;
+  try {
+    Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
+    if (doc.store.pendingStructs || doc.store.pendingDs) throw unconfirmed();
+    return doc;
+  } catch {
+    doc.destroy();
+    throw unconfirmed();
+  }
 }
 
 function readIcon(doc: Y.Doc, key: ExplorerIconKey): ExplorerIconValue | null {
@@ -125,25 +140,32 @@ export async function setExplorerIcon(
   icon: ExplorerIconValue | null,
 ): Promise<{ key: ExplorerIconKey; icon: ExplorerIconValue | null }> {
   const doc = await loadExplorerIconDoc(socket, workspaceId);
-  const pendingUpdate = captureDocUpdate(doc);
+  try {
+    const result = { key, icon };
+    const existing = doc.share.has(key) ? doc.getMap(key) : undefined;
+    if (icon === null && !existing?.has("icon")) return result;
+    if (existing?.has("id") && isDeepStrictEqual(readIcon(doc, key), icon)) return result;
 
-  const map = doc.getMap(key);
-  if (!map.has("id")) map.set("id", key);
-  if (icon === null) {
-    if (map.has("icon")) map.delete("icon");
-  } else {
-    map.set("icon", icon);
+    const pendingUpdate = captureDocUpdate(doc);
+    const map = existing ?? doc.getMap(key);
+    doc.transact(() => {
+      if (!map.has("id")) map.set("id", key);
+      if (icon === null) {
+        map.delete("icon");
+      } else {
+        map.set("icon", icon);
+      }
+    });
+    await pushDocUpdate(
+      socket,
+      workspaceId,
+      explorerIconDocId(workspaceId),
+      Buffer.from(pendingUpdate.finish()).toString("base64"),
+    );
+    return result;
+  } finally {
+    doc.destroy();
   }
-
-  const delta = pendingUpdate.finish();
-  await pushDocUpdate(
-    socket,
-    workspaceId,
-    explorerIconDocId(workspaceId),
-    Buffer.from(delta).toString("base64"),
-  );
-
-  return { key, icon };
 }
 
 /**
@@ -156,5 +178,9 @@ export async function getExplorerIcon(
   key: ExplorerIconKey,
 ): Promise<{ key: ExplorerIconKey; icon: ExplorerIconValue | null }> {
   const doc = await loadExplorerIconDoc(socket, workspaceId);
-  return { key, icon: readIcon(doc, key) };
+  try {
+    return { key, icon: readIcon(doc, key) };
+  } finally {
+    doc.destroy();
+  }
 }

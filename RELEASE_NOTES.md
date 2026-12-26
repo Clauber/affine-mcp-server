@@ -1,5 +1,229 @@
 # Release Notes
 
+## Version 3.21.0 (2026-12-21)
+
+### Align images and other blocks
+
+To move an existing page image to the left, call `update_block` with `{"docId":"project-notes","blockId":"image-id","textAlign":"left"}`. This keeps the image, size and block ID intact. To insert a sized image on a page, supply its placement as well as its alignment. See the [image example](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.21.0/docs/tool-reference.md#block-alignment).
+
+- `append_block`, `update_block` and `update_blocks` accept `left`, `center` and `right` for images, paragraphs, headings, quotes, list items and native tables. Align the children of a note individually. Alignment leaves Edgeless coordinates unchanged.
+- `read_doc` and `find_blocks` report the stored alignment when available. Omitting `textAlign` preserves an existing value and leaves the default for new blocks to AFFiNE.
+- For local file uploads, set `AFFINE_BLOB_UPLOAD_FILE_ROOTS` on the MCP server. The `upload_blob` error now names this setting.
+
+### Read a complete page while the workspace is syncing
+
+If the workspace root has pending Yjs updates, an operator can set `AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT=true` on the MCP server and restart it. This option is off by default. The requested page must still load and pass validation independently.
+
+- A content-only `read_doc` result includes a warning, `workspaceMetadataAvailable: false` and `revision: null`. It omits tags. To get Markdown, use `includeMarkdown: true` on a full-page read.
+- The option leaves exports, revision checks and writes unchanged. Wait for synchronization to recover and read again before editing. See [incomplete workspace snapshots](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.21.0/docs/tool-reference.md#incomplete-workspace-snapshots). Thanks to [@ts2580](https://github.com/ts2580) for [#591](https://github.com/DAWNCR0W/affine-mcp-server/pull/591).
+
+### Avoid partial block edits
+
+`update_block` and `update_blocks` check the workspace and page snapshots before saving. On legacy connections they also check the root and page registration needed for the timestamp update. Snapshot errors identify the affected document. If a later timestamp update fails with `workspace_page_updated_date_failed`, the content was already saved. Read the page before deciding what to do next.
+
+### Upgrade from 3.20.0
+
+- **npm** — Use Node.js 20.18.1 or later. Run `npm install -g affine-mcp-server@3.21.0`, restart the MCP server and check `affine-mcp --version` and `affine-mcp doctor`.
+- **Docker** — Run `docker pull ghcr.io/dawncr0w/affine-mcp-server:3.21.0`. Stop the old container and rename it if you want to reuse its name. [Create a new container](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.21.0/README.md#docker-and-http) with the same environment, port mappings and mounted volumes.
+- **Docker checks** — Replace `CONTAINER` with the new container name or ID. Run `docker exec CONTAINER node /app/bin/affine-mcp --version` and expect `3.21.0`. For HTTP deployments, check `/healthz` and `/readyz` from your private network.
+- All 146 tool names and the default protocol remain unchanged. The project lockfile updates `markdown-it` to 14.3.4 and `linkify-it` to 5.0.4.
+
+## Version 3.20.0 (2026-12-15)
+
+### Export a database in pages
+
+- Start `read_database_cells` or `export_database_csv` with `offset: 0`. Both default to 200 rows per page. Reads apply filters and sorting first. CSV exports follow database order and can now cover more than 200 rows across multiple calls.
+- Keep the same selection, pass `nextOffset` as the next `offset` and include the first page's `pageRevision`. Stop when `nextOffset` is null. If the document changes, `database_page_changed` tells you to discard the earlier pages and restart without a revision.
+- Each CSV page includes a column ID header. Keep one header when joining files. Reduce the page size if a page exceeds 2 MiB. See the [database guide](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.20.0/docs/database-sync.md#read-or-export-in-pages).
+
+### Read and back up large documents
+
+- Scoped reads decode only the requested blocks. Database reads skip unrequested output cells. Editing one native table cell or resizing a column no longer decodes the text of the entire table.
+- Markdown exports can traverse deeply nested and very wide documents without exhausting the call stack.
+- Backup Markdown now includes visible table cells in display order with supported formatting. Bookmark captions appear as link labels. Tables still carry `markdownLossy: true`. Large tables can use placeholders to fit the Markdown limit. Restore from the native checkpoint to keep the full table.
+- Workspace audits count local bookmarks and active database links. A partial scan reports pending link targets in `unscannedTargets` separately from failed reads.
+
+### Search, imports and connections
+
+- Local and hybrid searches handle spacing differences in Han, Japanese kana, Thai, Lao, Khmer and Myanmar text as well as Hangul. Search excerpts and previews keep character clusters intact.
+- Incomplete GitHub label lists and Notion relations produce warnings and leave the stored field unchanged during sync. A complete empty list still clears it. GitHub imports accept GraphQL edges, and Notion text keeps spaces between runs.
+- The stdio bridge forwards progress and server requests immediately and returns the matching reply even if the event stream stays open. A new workspace connection can retry an inconclusive compatibility check after five seconds.
+- Local CLI commands load fewer modules. Large JSON results finish writing before the command exits.
+
+### Upgrade from 3.19.0
+
+- **npm** — Use Node.js 20.18.1 or later. Run `npm install -g affine-mcp-server@3.20.0`, restart the MCP server, then run `affine-mcp --version` and `affine-mcp doctor`.
+- **Docker** — Run `docker pull ghcr.io/dawncr0w/affine-mcp-server:3.20.0`. Stop the old container. Rename it if you want to reuse its name. [Create a new container](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.20.0/README.md#docker-and-http) from that image with the same environment, port mappings and mounted volumes. Restarting the old container keeps its original image.
+- **Docker checks** — Replace `CONTAINER` with the new container name or ID. Run `docker exec CONTAINER node /app/bin/affine-mcp --version` and expect `3.20.0`. For HTTP deployments, check `/healthz` and `/readyz` from your private network.
+- The 146 tool names and default protocol are unchanged. Unpaged reads keep their existing response format. An unpaged CSV export still rejects more than 200 rows to prevent silent truncation.
+
+## Version 3.19.0 (2026-12-14)
+
+### Search with or without an AFFiNE index
+
+- Use `search_workspace` to find text in pages, database cells and Edgeless canvases. The default `auto` mode searches readable documents locally when the index is unavailable. Check `coverage.nextCursor` and warnings for partial results. Choose `indexed` to require the index.
+- Search locally with Hangul spacing support or try offline hybrid ranking. Use `semantic_search` to find related passages.
+- Connect to the official AFFiNE MCP service with a separate workspace key. If the provider is unavailable, `native_search` can check Markdown in up to 20 supplied documents. For workspace-wide fallback, use `search_workspace` in extended or hybrid mode.
+
+### Editing, recovery and automation
+
+- Preview and apply revision-checked Markdown patches, verify changes, look up operation receipts and revert snapshots. Audit workspaces and validate portable backups before restoring them.
+- Sync database rows by external key, import and export CSV, prepare external imports and turn Mermaid diagrams into editable canvas elements.
+- Run `affine-mcp setup` to choose a connection and tool profile. The full extended profile offers 143 tools. Hybrid mode adds three official MCP tools. Choose `--profile full` during hybrid setup to include the extended writing tools.
+- Writes now check more upstream responses and reject incomplete snapshots. If a write or blob deletion has an uncertain outcome, check the stored state before retrying.
+
+### Upgrade from 3.18.0
+
+- Run `npm install -g affine-mcp-server@3.19.0` or pull `ghcr.io/dawncr0w/affine-mcp-server:3.19.0`. Restart the MCP server and run `affine-mcp doctor`. Node.js 20.18.1 remains the minimum. Docker uses Node.js 24.
+- Extended mode and sync protocol 1 remain the defaults. Protocol 2 writes require explicit opt-in on a [supported lifecycle-enabled server](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.19.0/docs/protocol2.md).
+- Saved credentials and headers are tied to the AFFiNE URL. Sign in again if you change servers. OAuth deployments should check the exact issuer URL and signing key availability.
+- Use column IDs for ambiguous database names. When reimporting this server's spreadsheet-protected CSV, set `spreadsheetEscaped: true`. Leave it off for third-party files to preserve literal apostrophes.
+- Markdown imports keep filenames and bare domains as text. Use an explicit URL or Markdown link to make a domain clickable. Thanks to @agerescue for [#558](https://github.com/DAWNCR0W/affine-mcp-server/pull/558).
+
+## Version 3.18.0 (2026-12-10)
+
+### Database attachments
+- Create native attachment columns and add, read, update, or clear attachment cells through the existing database tools. Use `empty` to find empty attachment cells. Malformed stored values return a warning on the affected cell. [#552](https://github.com/DAWNCR0W/affine-mcp-server/pull/552)
+- Before saving a file reference in a cell, add an attachment or image block with the same `sourceId` in the database document. Keep that block while the cell uses the file so AFFiNE can recognize the reference during storage cleanup. Read and clear existing cells through the same tools. [#555](https://github.com/DAWNCR0W/affine-mcp-server/pull/555)
+
+### Compatibility
+- Download a referenced file with `get_blob` using the cell's `sourceId` as `key` and the database document's ID as `docId`. Tested with AFFiNE 0.27.4 and 0.27.5-beta.4. The beta rejects downloads when the file is referenced only by a database cell.
+- Upgrade the npm package or pull `ghcr.io/dawncr0w/affine-mcp-server:3.18.0`, then restart the MCP server.
+
+### Thanks
+- Thanks to @MXMLN-sec for contributing database attachment support and the editor tests.
+
+## Version 3.17.3 (2026-12-08)
+
+### Fixed
+- Download an existing attachment by passing its `blobUri` and the same `docId` from `read_doc` or `get_edgeless_canvas` to `get_blob`. Full reads include the filename, size, MIME type, caption, and embed state. Compact and outline document reads retain the download reference.
+- Keep attachment blob links in Markdown exports and report fidelity loss because Markdown re-import cannot restore the original attachment blocks or their metadata.
+
+### Upgrade
+- Upgrade the npm package or pull `ghcr.io/dawncr0w/affine-mcp-server:3.17.3`, then restart the MCP server.
+
+### Thanks
+- Thanks to @NazarkinRoman for reporting the attachment issue and contributing the fix and download test in [#550](https://github.com/DAWNCR0W/affine-mcp-server/pull/550).
+
+## Version 3.17.2 (2026-12-07)
+
+### Security
+- Use `cross-spawn` 7.1.2 and `ws` 8.23.1 in source, Docker, and npm distributions. See the [cross-spawn advisory](https://github.com/advisories/GHSA-w3gc-668g-rf8f) and [ws advisory](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
+- Reject redirects on login, GraphQL, and multipart requests that carry configured authentication or routing headers.
+
+### Fixed
+- Read deeply nested documents and canvas notes safely. Preserve legacy rich text, inline links, and table cells. Remove stale references after deletion, moves, or Markdown replacement.
+- Preserve templates, embedded content, and literal variable values. Report a tag-sync failure with the ID of the document already created.
+- Validate database columns and cell values before saving. Prevent cycles in folders, groups, and frames, and save workspace blueprints in one update.
+- Apply comment offsets, validate collaboration and attachment responses, and keep SSE sessions active through long calls. Forward the negotiated MCP version through the stdio HTTP bridge.
+
+### Compatibility
+- The 124 MCP tools and existing tool profiles carry forward. Local integration verified calls to all 124 tools against AFFiNE 0.27.4 and 0.27.5-beta.4.
+- Upgrade the npm package or pull `ghcr.io/dawncr0w/affine-mcp-server:3.17.2`, then restart the MCP server.
+
+## Version 3.17.1 (2026-12-07)
+
+### Fixed
+- When `move_doc` removes an embedded document link from its source canvas, it also removes that embed's references from native edgeless groups. The other group members stay in place.
+
+### Updated
+- Update locked `jose` to 6.2.19 for stricter JWT audience option validation (#540).
+- Update development-only `@types/node` to 24.19.4 (#541).
+
+Pull `ghcr.io/dawncr0w/affine-mcp-server:3.17.1` or upgrade the npm package, then restart the MCP server.
+
+## Version 3.17.0 (2026-12-03)
+
+### Highlights
+- Reduce the advertised tool list from 124 to 119 with `AFFINE_TOOL_PROFILE=compact`. Consolidate single-item canvas, database-row, and block edits into the existing batch tools.
+- Pass `{"view":"summary"}` to `get_capabilities` for the active profile and enabled and supported tool counts. Omit the argument to keep the full response.
+- Run against AFFiNE 0.27.4 and 0.27.5-beta.4, including the beta's document-scoped attachment reads, native templates, and workspace properties.
+
+### What Changed
+- Request smaller batch edit receipts, compact title search results, metadata-only comments and notifications, or a page of mindmap nodes. Blob reads can omit the binary payload, use a readable source document ID, or save directly to a configured directory on the MCP server host (#502, #503, #513–#516, #535).
+- Preserve links and formatting across Markdown import and export, legacy rich-text editing, and document moves. Preserve existing values when editing older databases and keep canvas frame membership and geometry consistent (#506, #510–#512, #518–#524, #530, #534).
+- Skip unchanged database and explorer-icon writes, reuse mindmap layout measurements, serialize MCP responses once, and remove redundant encoding from large Base64 uploads (#517, #520, #527, #531, #533).
+- Make document revisions consistent across equivalent snapshots. When AFFiNE acknowledges a deletion and the content is still readable, `delete_doc` reports a partial result (#535).
+- Serialize competing file downloads and report confirmed progress when a document move needs manual verification.
+
+### Compatibility
+- The canonical surface stays at 124 tools. Existing profile defaults and single-item calls carry forward. Choose `compact` after migrating callers to the [batch equivalents](docs/configuration-and-deployment.md#use-a-tool-profile).
+- If you disable `docs.edgeless` and rely on it to hide `delete_block`, add `delete_block` to `AFFINE_DISABLED_TOOLS` before upgrading. Disabling `docs.table` now also hides `update_table_cell` and `update_table_column_widths` (#534).
+- Refresh an older rejected revision with `get_doc_revision` before retrying the edit. Use a readable document containing the attachment as `get_blob.docId` on servers that require scoped access.
+- Node.js 20.18.1 remains the minimum. Realtime protocol 2 supports reads only, and 0.27.5-beta.2 remains unsupported.
+- Upgrade the npm package or pull `ghcr.io/dawncr0w/affine-mcp-server:3.17.0`, then restart the MCP server.
+
+### Thanks
+- Thanks to @NazarkinRoman for contributing server-host blob downloads.
+
+## Version 3.16.0 (2026-11-30)
+
+### Highlights
+- Set a native callout's emoji and background color when creating or editing it, and read the styling back in MCP document results.
+- Use realtime reads and writes with the AFFiNE 0.27.5-beta.3 batch gateway while retaining legacy sync with 0.27.4.
+
+### What Changed
+- `append_block`, `update_block`, and `update_blocks` accept optional callout styling, and `read_doc` returns the stored icon and color. Callout text can also be updated in place (#497, #498).
+- Choose the realtime join contract per server, subscribe to documents over batch joins, and report join or connection failures with clearer diagnostics (#495).
+- Update the locked `jose` dependency to 6.2.18 (#496).
+
+### Compatibility
+- Realtime synchronization supports AFFiNE 0.27.4 and the beta.3-compatible 0.27.5 batch gateway (verified with 0.27.5-beta.3; beta.2 is unsupported). Earlier release sections below describe their original validation targets.
+- Select the join mode from each server's `/info` compatibility version, using batch joins for beta.3 and stable 0.27.5+ with conservative date-form canary detection. Authenticated discovery has a separate 2 second budget (`AFFINE_WS_INFO_TIMEOUT_MS`) and an expiring cache. If a proxy hides `/info`, set `AFFINE_WS_JOIN_MODE=batch` explicitly.
+- Batch mode defaults to client version `0.27.5` and sync protocol 1, matching the beta.3 web client. Existing client-version overrides remain supported. Protocol 2 can be selected for reads on lifecycle-activated workspaces; selecting protocol 2 rejects every mutating tool, push, and document deletion before mutation because lifecycle registration is not implemented. No migration is activated automatically.
+- See [realtime configuration](docs/configuration-and-deployment.md#websocket-compatibility) for overrides and diagnostics.
+- Callout styling fields are optional. Existing tool names and required inputs are unchanged.
+- Editing the body of an older callout saves it in a native child paragraph and removes the superseded text stored on the callout itself. Appearance-only edits preserve the stored body.
+- Upgrade the npm package or use `ghcr.io/dawncr0w/affine-mcp-server:3.16.0`, then restart the MCP server.
+
+### Thanks
+- Thanks to @biolimbo for the batch sync fix and compatibility testing, and to @zombie241088 for the detailed callout proposal and AFFiNE verification.
+
+## Version 3.15.0 (2026-11-23)
+
+### Highlights
+- Edit native table rows and columns and maintain database columns, select options, and views in place.
+- Find blocks, edit rich text, and update database rows in batches. Request compact results and limit document, Markdown, and database reads.
+- Recover a saved page missing from workspace metadata and continue editing with the returned revision.
+
+### What Changed
+- Add `add_table_rows`, `delete_table_row`, `insert_table_column`, and `delete_table_column`. Keep the table ID, existing cell formatting, and widths. Omit `rows` to insert one blank row. A table can keep just its header, and its final row and column are protected. New tables support up to 1,000 rows, 100 columns, and 5,000 cells per request (#479, #480, #484).
+- Add `update_database_column`, `delete_database_column`, and `update_database_view` for column and select-option maintenance and view column visibility and order. Preserve IDs on rename and protect view dependencies during removal (#481, #485).
+- Add `find_blocks`, `edit_block_text`, and `update_database_rows`. Search for blocks by text, type, section, or linked page, replace unique literal spans while preserving surrounding formatting, and validate up to 200 row updates before a single content write (#482, #483).
+- Add opt-in compact and outline document views, bounded Markdown exports, filtered and sorted database reads, and smaller write receipts (#486, #487).
+- Repair a saved page missing from workspace metadata through `update_doc_title`. The tool registers the page and returns a revision that subsequent writes can use (#489, #490).
+- Update the locked Playwright test dependency to 1.65.1 (#488).
+
+### Compatibility
+- The canonical MCP surface increases from 114 to 124 tools. Existing tool names and required inputs carry forward. Full responses remain the default, and `read_doc` now includes the document-wide `totalBlockCount`.
+- Pass `expectedRevision` to reject stale document and table edits through a shared MCP server. Existing configuration and stored data work as-is.
+- Node.js 20.18.1 or newer remains required. Release integration targets AFFiNE 0.27.4.
+- Upgrade the npm package or use `ghcr.io/dawncr0w/affine-mcp-server:3.15.0`, then restart the MCP server.
+
+### Thanks
+- Thanks to @Clauber, @NazarkinRoman, and @nurtaiuly-b for the contributions, proposals, and reports.
+
+## Version 3.14.0 (2026-11-18)
+
+### Highlights
+- Continue editing with a document revision from the previous write, or use a lightweight lookup that returns the revision without block content.
+- Read selected blocks and update up to 200 existing blocks in one call.
+
+### What Changed
+- Add `get_doc_revision` and return reusable revisions from successful content mutations, including no-ops and edits to tables, databases, Markdown, canvas elements, and mindmaps. Successful verified `delete_doc` results return `revision: null`. Partial and failed writes omit the token (#470, #472, #473).
+- Add optional `read_doc.blockIds` for up to 200 selected blocks. Results preserve native formatting and references and report missing block IDs (#471, #472).
+- Add `update_blocks` with a single optional `expectedRevision` for the batch. The tool validates every entry before saving, sends one content update, and returns results in request order (#471, #472).
+- Preserve the revision when the title already matches in the sidebar and page. Confirm the workspace timestamp when repairing a page title and bound automatic registration retries to one acknowledgement budget, 10 seconds by default (#474, #475).
+
+### Compatibility
+- The canonical MCP surface increases from 112 to 114 tools. Existing tool names and required inputs remain unchanged. Targeted `read_doc` results omit rendered Markdown.
+- Pass a string revision as `expectedRevision` to reject stale content edits through one shared MCP server. Edits in the AFFiNE client or through another server can make the token stale.
+- No configuration or data migration is required. Node.js 20.18.1 or newer remains required. Release integration targets AFFiNE 0.27.4.
+- Upgrade the npm package or use `ghcr.io/dawncr0w/affine-mcp-server:3.14.0`, then restart the MCP server.
+
+### Thanks
+- Thanks to @CloudelMat for requesting document revisions, targeted reads, and batch editing in #470 and #471.
+
 ## Version 3.13.1 (2026-11-16)
 
 ### Highlights

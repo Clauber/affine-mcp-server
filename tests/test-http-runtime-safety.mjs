@@ -9,6 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 
 import {
   loadHttpRuntimeConfig,
@@ -533,6 +535,69 @@ async function testShutdownWithActiveSession() {
   assert(!server.logs().stderr.includes("forcing remaining"), "transport close should unblock HTTP close");
 }
 
+async function testShutdownDuringSessionCreation() {
+  const previousLimit = process.env.AFFINE_MCP_HTTP_MAX_SESSIONS;
+  process.env.AFFINE_MCP_HTTP_MAX_SESSIONS = "1";
+  const config = {
+    baseUrl: "http://127.0.0.1:3010",
+    graphqlEndpoint: "http://127.0.0.1:3010/graphql",
+    graphqlPath: "/graphql",
+    authMode: "bearer",
+    oauthScopes: ["mcp"],
+    oauthClockSkewSeconds: 60,
+    transportMode: "http",
+    loginAtStart: "async",
+    http: { host: "127.0.0.1", port: 0, allowedOrigins: [], allowAllOrigins: false },
+    oauthAllowServiceWrites: false,
+  };
+  try {
+    for (const route of ["/mcp", "/sse"]) {
+      let started;
+      let release;
+      let failedConnection = false;
+      const creationStarted = new Promise(resolve => { started = resolve; });
+      const creationGate = new Promise(resolve => { release = resolve; });
+      const handle = await startHttpMcpServer(async () => {
+        started();
+        await creationGate;
+        const server = new McpServer({ name: "runtime-shutdown-test", version: "1.0.0" });
+        const connect = server.connect.bind(server);
+        server.connect = async transport => {
+          failedConnection = true;
+          await connect(transport);
+        };
+        return server;
+      }, config);
+      const baseUrl = `http://127.0.0.1:${handle.port}`;
+      const response = route === "/mcp"
+        ? postMcp(baseUrl, initializeBody(35))
+        : fetch(baseUrl + route);
+      try {
+        await Promise.race([
+          creationStarted,
+          response.then(() => { throw new Error(`${route} responded before session creation began`); }),
+        ]);
+        await assertSessionCapacity(await postMcp(baseUrl, initializeBody(36)), 0, 1, 1);
+        const closing = handle.close("Pending session test shutdown");
+        release();
+        const result = await response;
+        assertEqual(result.status, 503, `${route} does not open a session after shutdown begins`);
+        await result.body?.cancel();
+        await closing;
+        assert(!failedConnection, `${route} must not connect its transport after shutdown begins`);
+        assertEqual(handle.sessionCount(), 0, `${route} left no session after shutdown`);
+      } finally {
+        release();
+        await response.then(result => result.body?.cancel()).catch(() => {});
+        await handle.close();
+      }
+    }
+  } finally {
+    if (previousLimit === undefined) delete process.env.AFFINE_MCP_HTTP_MAX_SESSIONS;
+    else process.env.AFFINE_MCP_HTTP_MAX_SESSIONS = previousLimit;
+  }
+}
+
 async function testForcedConnectionDeadline() {
   const server = await startHealthyServer({
     AFFINE_MCP_HTTP_SHUTDOWN_TIMEOUT_MS: "100",
@@ -650,6 +715,57 @@ async function testIdempotentProgrammaticClose() {
   }
 }
 
+async function testLegacySseToolSurvivesIdleSweep() {
+  let notifyRequestStarted;
+  let releaseResponse;
+  const requestStarted = new Promise((resolve) => { notifyRequestStarted = resolve; });
+  const responseGate = new Promise((resolve) => { releaseResponse = resolve; });
+  const upstream = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* Drain the GraphQL POST body. */ }
+    notifyRequestStarted();
+    await responseGate;
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end('{"data":{"workspaces":[]}}');
+  });
+  await new Promise((resolve, reject) => {
+    upstream.once("error", reject);
+    upstream.listen(0, "127.0.0.1", resolve);
+  });
+  let server;
+  const client = new Client({ name: "legacy-idle-test", version: "1.0.0" });
+  let toolCall;
+  try {
+    server = await startHealthyServer({
+      AFFINE_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
+      AFFINE_MCP_HTTP_SESSION_IDLE_TIMEOUT_MS: "300",
+      AFFINE_MCP_HTTP_SHUTDOWN_TIMEOUT_MS: "500",
+    });
+    await client.connect(new SSEClientTransport(new URL(`${server.baseUrl}/sse`)));
+    toolCall = client.callTool({ name: "list_workspaces", arguments: { includeProfile: false } }, undefined, { timeout: 3_000 });
+    await Promise.race([
+      requestStarted,
+      toolCall.then(() => { throw new Error("Tool completed before reaching the fixture"); }),
+    ]);
+    await delay(650);
+    assert(!server.logs().stderr.includes("idle timeout"), "legacy SSE must retain a session with an active tool call");
+    releaseResponse();
+    const response = await toolCall;
+    assert(response.isError !== true, `legacy SSE tool response succeeds after idle sweeps: ${JSON.stringify(response)}`);
+    assertEqual(response.content[0].text, "[]", "legacy SSE returns the fixture result");
+    const idleDeadline = Date.now() + 2_000;
+    while (!server.logs().stderr.includes("idle timeout") && Date.now() < idleDeadline) {
+      await delay(25);
+    }
+    assert(server.logs().stderr.includes("idle timeout"), "completed legacy SSE tool should release session activity");
+  } finally {
+    releaseResponse();
+    await client.close();
+    await toolCall?.catch(() => {});
+    await server?.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+}
+
 async function main() {
   assert(existsSync(SERVER_PATH), "dist/index.js is missing; run npm run build first");
   await testRuntimeConfig();
@@ -660,8 +776,10 @@ async function main() {
   await testSessionCapacityActivityAndIdleCleanup();
   await testPendingAndSharedSessionCapacity();
   await testShutdownWithActiveSession();
+  await testShutdownDuringSessionCreation();
   await testForcedConnectionDeadline();
   await testInitializeRequestSurvivesIdleSweep();
+  await testLegacySseToolSurvivesIdleSweep();
   await testIdempotentProgrammaticClose();
   console.log("HTTP runtime safety regression tests passed.");
 }

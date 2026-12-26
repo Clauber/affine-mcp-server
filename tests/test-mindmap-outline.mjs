@@ -46,6 +46,21 @@ test('invalid or oversized outlines are rejected before any element is written',
   }
 });
 
+test('deep untrusted outlines fail the depth limit before recursive validation or mutation', () => {
+  const f = fixture(), before = f.values.toJSON();
+  let node = { text: 'leaf' };
+  for (let depth = 0; depth < 2000; depth++) node = { text: 'parent', children: [node] };
+  const registered = new Map();
+  registerMindmapTools({ registerTool: (name, options) => registered.set(name, options) }, {}, {}, {});
+  const create = z.object(registered.get('create_mindmap').inputSchema);
+  const outcome = create.safeParse({ docId: 'doc', text: 'Root', children: [node] });
+  assert.equal(outcome.success, false);
+  assert.match(outcome.error.issues[0].message, /maximum depth 64/);
+  assert.throws(() => f.mutate('create', { text: 'Root', children: [node] }), /maximum depth 64/);
+  assert.deepEqual(f.values.toJSON(), before);
+  f.doc.destroy();
+});
+
 test('a maximum-size outline produces a bounded final update with native styles and layout', () => {
   const f = fixture();
   const base = Y.encodeStateAsUpdate(f.doc);
@@ -70,6 +85,27 @@ test('a maximum-size outline produces a bounded final update with native styles 
     assert.ok(restored.getMap('elements').get(node.nodeId).get('fontFamily'), 'every outlined node persists its native style');
   }
   restored.destroy();
+  f.doc.destroy();
+});
+
+test('balanced layout keeps deep visible branches on their sides and leaves hidden descendants in place', () => {
+  const f = fixture();
+  let outline = { text: 'Deepest' };
+  for (let depth = 62; depth > 0; depth--) {
+    outline = { text: `Level ${depth}`, children: [outline] };
+  }
+  const map = f.mutate('create', { text: 'Root', children: [{ text: 'Right' }, outline] });
+  const hidden = map.nodes.find(node => node.text === 'Deepest');
+  const collapsed = map.nodes.find(node => node.text === 'Level 31');
+  f.mutate('update', { mindmapId: map.mindmapId, nodeId: collapsed.nodeId, collapsed: true });
+  const placed = f.mutate('layout', { mindmapId: map.mindmapId, layout: 'balance' });
+  const left = placed.nodes.find(node => node.text === 'Level 31');
+  const right = placed.nodes.find(node => node.text === 'Right');
+  const root = placed.nodes.find(node => node.nodeId === map.rootId);
+  const x = node => JSON.parse(node.xywh)[0];
+  assert.ok(x(left) < x(root));
+  assert.ok(x(right) > x(root));
+  assert.equal(placed.nodes.find(node => node.nodeId === hidden.nodeId).xywh, hidden.xywh);
   f.doc.destroy();
 });
 

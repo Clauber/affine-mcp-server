@@ -22,7 +22,7 @@ const run = createRun("notion-migration");
 const f = {}; // fixture ids and results later checks build on
 let workspaceId = null;
 
-// Spec item 1: Notion color name -> AFFiNE 0.27.4 tag color. brown has no AFFiNE color and falls back to gray.
+// Spec item 1: Notion color name -> AFFiNE 0.27.5 tag color. brown has no AFFiNE color and falls back to gray.
 const AFFINE_TAG = { default: "white", gray: "gray", brown: "gray", orange: "orange", yellow: "yellow", green: "green", blue: "blue", purple: "purple", pink: "pink", red: "red" };
 const tagVar = notion => `var(--affine-tag-${AFFINE_TAG[notion]})`;
 const readBack = notion => (notion === "brown" ? "gray" : notion);
@@ -2148,6 +2148,88 @@ await run.check("W94-nested-blocks-paragraph-boundaries-tag-prose", "a native li
     if (!same((await texts(legacyPage.id)).slice(0, 3), contractTexts)) failed.push(`${line}: the legacy replace differs from replace_content`);
   }
   r.assert(!failed.length, failed.join("\n"));
+});
+
+await run.check("S03-batch-join-protocol1-and-p2-fail-closed", "on AFFiNE 0.27.5, protocol 1 space:join-batch writes (page, database, linked row, PNG upload) read back cleanly on a fresh server, while AFFINE_WS_PROTOCOL_VERSION=2 with AFFINE_WS_PROTOCOL_2_WRITES=true fails closed with sync_protocol_unsupported and creates no page", async r => {
+  const info = await (await fetch(`${config.baseUrl}/info`, { signal: AbortSignal.timeout(5000) })).json();
+  r.output("server_info", { compatibility: info.compatibility, type: info.type, flavor: info.flavor });
+
+  // Protocol 2 writes must fail closed on stable 0.27.5 and leave the workspace untouched.
+  const p2Title = `S03-p2-must-not-exist-${Date.now()}`;
+  const p2Server = await startServer({
+    label: "s03-p2-fail-closed",
+    workspaceId,
+    extraEnv: { AFFINE_WS_PROTOCOL_VERSION: "2", AFFINE_WS_PROTOCOL_2_WRITES: "true" },
+  });
+  let p2Create;
+  try {
+    p2Create = await p2Server.call("affine_create_pages", {
+      parent: { workspace_id: workspaceId },
+      pages: [page(p2Title, "Should fail closed.\n")],
+    });
+  } finally {
+    await p2Server.close();
+  }
+  r.output("protocol2_create", { isError: p2Create.isError, payload: p2Create.payload });
+  r.assert(p2Create.isError, `expected protocol 2 write to fail closed, got ${JSON.stringify(p2Create.payload)}`);
+  const p2Text = JSON.stringify(p2Create.payload ?? {});
+  r.assert(/sync_protocol_unsupported|Protocol 2 is read-only/i.test(p2Text), `expected sync_protocol_unsupported, got ${p2Text}`);
+  const afterP2Search = await r.tool("affine_search", { query: p2Title }, undefined, "verify p2 wrote no page");
+  r.assert((afterP2Search.results ?? []).length === 0, `protocol 2 refusal still created a page: ${JSON.stringify(afterP2Search.results)}`);
+
+  // Synthetic protocol 1 write: page, inline DB, linked row, PNG upload, read back from a fresh server.
+  const marker = `S03-synthetic-${Date.now()}`;
+  const host = (await r.tool("affine_create_pages", {
+    parent: { workspace_id: workspaceId },
+    pages: [page(marker, "Synthetic 0.27.5 batch protocol 1 write proof.\n")],
+  }, SHAPES.create_pages, "create synthetic page")).pages[0];
+  const db = await r.tool("affine_create_database", {
+    parent: { page_id: host.id },
+    title: `${marker} DB`,
+    is_inline: true,
+    properties: { Name: { type: "title" }, Status: { type: "select", options: [{ name: "Ready", color: "green" }] } },
+  }, SHAPES.create_database, "create synthetic db");
+  const row = (await r.tool("affine_create_pages", {
+    parent: { data_source_id: db.data_source_id },
+    pages: [{
+      properties: { Name: writeValue("title", `${marker} row`), Status: writeValue("select", "Ready") },
+      content_markdown: "Synthetic row body.\n",
+    }],
+  }, SHAPES.create_pages, "create synthetic linked row")).pages[0];
+  const upload = await r.tool("affine_create_file_upload", { filename: "s03-proof.png", content_type: "image/png" }, undefined, "create synthetic upload");
+  const png = pngBytes();
+  const upRes = await postMultipart(upload, png, "s03-proof.png", "image/png");
+  r.assert(upRes.status >= 200 && upRes.status < 300, `synthetic PNG upload returned ${upRes.status}`);
+  const attach = await r.tool("affine_create_attachment", { file_upload_id: upload.file_upload_id }, undefined, "attach synthetic upload");
+  await r.tool("affine_update_page", {
+    page_id: row.id,
+    command: "insert_content_after",
+    selection: "Synthetic row body.",
+    new_str: `\n\n${attach.suggested_markdown}`,
+  }, undefined, "embed synthetic PNG on row");
+
+  const reader = await startServer({ label: "s03-fresh-readback", workspaceId });
+  try {
+    const readHost = await reader.call("affine_fetch", { id: host.id });
+    const readQuery = await reader.call("affine_query_data_source", { data_source_id: db.data_source_id });
+    const readRow = await reader.call("affine_fetch", { id: row.id });
+    const fileRef = attach.suggested_markdown.match(/\((file:\/\/[^)]+)\)/)?.[1];
+    const readFile = await reader.call("affine_get_file_content", { file_ref: fileRef });
+    r.output("fresh_readback", {
+      hostTitle: readHost.payload?.title,
+      rowCount: readQuery.payload?.results?.length,
+      rowStatus: readQuery.payload?.results?.[0]?.properties?.Status?.select?.name,
+      rowHasFileRef: readRow.payload?.markdown?.includes(fileRef),
+      fileBytesMatch: readFile.payload?.content === png.toString("base64"),
+    });
+    r.assert(!readHost.isError && readHost.payload?.title === marker, "fresh server did not read synthetic host page");
+    r.assert(!readQuery.isError && readQuery.payload?.results?.length === 1, "fresh server did not read synthetic database row");
+    r.assert(readQuery.payload.results[0].properties?.Status?.select?.name === "Ready", "synthetic row select property mismatch");
+    r.assert(!readRow.isError && readRow.payload?.markdown?.includes(fileRef), "fresh server did not read embedded PNG on row");
+    r.assert(!readFile.isError && readFile.payload?.content === png.toString("base64"), "synthetic PNG bytes did not round-trip identically");
+  } finally {
+    await reader.close();
+  }
 });
 
 // The UI script opens these two databases and compares the DOM with this expected state.

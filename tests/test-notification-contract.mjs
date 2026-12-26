@@ -1,5 +1,8 @@
 #!/usr/bin/env node
+import { z } from "zod/v4";
+import { toolOutputSchemaFor } from "../dist/toolOutputSchemas.js";
 import { registerNotificationTools } from "../dist/tools/notifications.js";
+import { ToolFailure } from "../dist/util/mcp.js";
 
 function expect(condition, message) {
   if (!condition) throw new Error(message);
@@ -117,9 +120,14 @@ const gql = {
       nextListResponse = undefined;
       return response;
     }
+    expect(/body @include\(if: \$includeBody\)/.test(query), "notification body must be projected by GraphQL");
+    const notifications = makeConnection();
+    if (!variables.includeBody) {
+      for (const { node } of notifications.edges) delete node.body;
+    }
     return {
       currentUser: {
-        notifications: makeConnection(),
+        notifications,
       },
     };
   },
@@ -142,6 +150,14 @@ expect(
 
 const initialResult = await listTool.handler({});
 const initial = initialResult.structuredContent;
+const listSchema = toolOutputSchemaFor("list_notifications");
+expect(listSchema.safeParse(initial).success, "the reported list must satisfy the advertised output schema");
+expect(!listSchema.safeParse({ kind: initial.kind }).success, "an incomplete list must fail output validation");
+const listProperties = z.toJSONSchema(listSchema).properties;
+for (const field of ["notifications", "pagination", "counts", "filter"]) {
+  expect(Object.hasOwn(listProperties, field), `notification list output must advertise ${field}`);
+}
+expect(!Object.hasOwn(listProperties, "items"), "notification list does not return an items envelope");
 expectEqual(initial.kind, "notification.list", "list envelope kind");
 expectEqual(initial.pagination, {
   mode: "initial",
@@ -168,6 +184,8 @@ expectEqual(initial.filter, {
   affectsPageInfo: false,
 }, "unfiltered filter metadata");
 expectEqual(requests[0].variables.pagination, { first: 20 }, "default GraphQL pagination variables");
+expectEqual(requests[0].variables.includeBody, true, "default request must fetch bodies");
+expectEqual(initial.notifications[0].body, { text: "First" }, "full response must retain notification bodies");
 
 const unreadResult = await listTool.handler({ first: 3, offset: 10, unreadOnly: true });
 const unread = unreadResult.structuredContent;
@@ -207,6 +225,13 @@ expectEqual(requests[2].variables.pagination, {
   after: "cursor-before",
 }, "cursor GraphQL pagination variables");
 
+const metadataOnly = (await listTool.handler({ includeBody: false })).structuredContent;
+expectEqual(requests[3].variables.includeBody, false, "metadata request must omit bodies in GraphQL");
+expectEqual(metadataOnly.notifications, initial.notifications.map(({ body, ...notification }) => notification),
+  "metadata requests must retain every notification field except the body");
+expectEqual(metadataOnly.pagination, initial.pagination, "metadata requests must retain server page metadata");
+expectEqual(metadataOnly.counts, initial.counts, "metadata requests must retain server and page counts");
+
 const invalidCases = [
   [{ first: 0 }, /greater than or equal to 1/, "first lower bound"],
   [{ first: 101 }, /less than or equal to 100/, "first upper bound"],
@@ -221,7 +246,7 @@ const invalidCases = [
 for (const [args, pattern, label] of invalidCases) {
   await expectRejected(listTool.handler(args), pattern, label);
 }
-expectEqual(requests.length, 3, "invalid pagination must fail before GraphQL requests");
+expectEqual(requests.length, 4, "invalid pagination must fail before GraphQL requests");
 
 const malformedListCases = [
   {
@@ -301,6 +326,34 @@ const malformedListCases = [
     message: /node\.id is missing or malformed/i,
   },
   {
+    label: "malformed read state",
+    response: {
+      currentUser: {
+        notifications: {
+          edges: [{ cursor: "cursor-1", node: { id: "notification-1", read: "false" } }],
+          totalCount: 1,
+          pageInfo: { hasNextPage: false },
+        },
+      },
+    },
+    status: "invalid_response",
+    message: /node\.read is missing or malformed/i,
+  },
+  {
+    label: "missing next-page cursor",
+    response: {
+      currentUser: {
+        notifications: {
+          edges: [{ cursor: "cursor-1", node: { id: "notification-1", read: false } }],
+          totalCount: 2,
+          pageInfo: { hasNextPage: true, endCursor: null },
+        },
+      },
+    },
+    status: "invalid_response",
+    message: /endCursor is missing or malformed/i,
+  },
+  {
     label: "missing total count",
     response: {
       currentUser: {
@@ -337,6 +390,20 @@ for (const malformed of malformedListCases) {
   expect(malformed.message.test(payload.error), `${malformed.label}: unexpected error: ${payload.error}`);
 }
 
+for (const [label, args, notifications] of [
+  ["stalled continuation", { after: "cursor-3" }, makeConnection()],
+  ["empty nonterminal page", {}, { ...makeConnection(), edges: [] }],
+  ["oversized page", { first: 2 }, makeConnection()],
+  ["inconsistent total", {}, { ...makeConnection(), totalCount: 2 }],
+]) {
+  nextListResponse = { currentUser: { notifications } };
+  expectToolFailure(await listTool.handler(args), {
+    code: "notification_list_failed",
+    retryable: false,
+    status: "invalid_response",
+  }, label);
+}
+
 nextRequestError = new Error("GraphQL HTTP 401: session expired");
 const authFailure = await listTool.handler({ first: 5 });
 expectToolFailure(authFailure, {
@@ -362,8 +429,15 @@ const listFailurePayload = expectToolFailure(listFailure, {
 }, "list failure contract");
 expectEqual(listFailurePayload.kind, "notification.list", "list failure kind");
 expectEqual(listFailurePayload.error, "notification backend unavailable", "list failure error");
+expect(listSchema.safeParse(listFailurePayload).success, "the advertised list schema must retain the error envelope");
 
 const appliedResult = (await readAllTool.handler({})).structuredContent;
+const readAllSchema = toolOutputSchemaFor("read_all_notifications");
+expect(readAllSchema.safeParse(appliedResult).success, "the read-all receipt must satisfy the advertised output schema");
+const readAllProperties = z.toJSONSchema(readAllSchema).properties;
+for (const field of ["applied", "status", "serverResult"]) {
+  expect(Object.hasOwn(readAllProperties, field), `read-all output must advertise ${field}`);
+}
 expectEqual(appliedResult, {
   kind: "notification.read_all",
   success: true,
@@ -379,6 +453,7 @@ const notAppliedResult = expectToolFailure(notAppliedToolResult, {
   retryable: false,
   status: "not_applied",
 }, "not-applied read-all contract");
+expect(readAllSchema.safeParse(notAppliedResult).success, "the advertised schema must accept a rejected mutation receipt");
 expectEqual(notAppliedResult, {
   kind: "notification.read_all",
   applied: false,
@@ -404,6 +479,7 @@ const malformedReadAllPayload = expectToolFailure(malformedReadAll, {
 }, "malformed read-all response");
 expectEqual(malformedReadAllPayload.applied, false, "malformed read-all applied");
 expectEqual(malformedReadAllPayload.serverResult, null, "malformed read-all server result");
+expect(readAllSchema.safeParse(malformedReadAllPayload).success, "the advertised schema must accept an unknown server result on failure");
 expect(
   /readAllNotifications is missing or malformed/i.test(malformedReadAllPayload.error),
   `malformed read-all response: unexpected error: ${malformedReadAllPayload.error}`,
@@ -413,7 +489,7 @@ nextRequestError = new Error("notification mutation timed out");
 const failedReadAll = await readAllTool.handler({});
 const failedReadAllPayload = expectToolFailure(failedReadAll, {
   code: "notification_update_failed",
-  retryable: true,
+  retryable: false,
   status: "failed",
 }, "read-all exception contract");
 expectEqual(failedReadAllPayload.kind, "notification.read_all", "read-all exception kind");
@@ -429,6 +505,14 @@ const failedAuthReadAllPayload = expectToolFailure(failedAuthReadAll, {
   status: "failed",
 }, "read-all authentication failure");
 expectEqual(failedAuthReadAllPayload.kind, "notification.read_all", "read-all auth failure kind");
+
+nextRequestError = new ToolFailure("Session check failed.", "auth_required");
+const structuredAuthFailure = expectToolFailure(await listTool.handler({}), {
+  code: "notification_list_failed",
+  retryable: false,
+  status: "auth_required",
+}, "structured upstream authentication failure");
+expectEqual(structuredAuthFailure.causeCode, "auth_required", "preserve upstream authentication cause");
 
 console.log(JSON.stringify({
   ok: true,

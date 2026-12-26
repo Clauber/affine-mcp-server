@@ -194,8 +194,8 @@ function testLinkEscapingAndUnsafeSchemes() {
   assert.ok(!destinationSafeLink.includes('\n'));
   const destinationParsed = parseMarkdownToOperations(destinationSafeLink);
   assert.equal(destinationParsed.operations.length, 1);
-  assert.equal(destinationParsed.operations[0]?.type, 'bookmark');
-  assert.match(destinationParsed.operations[0]?.url ?? '', /^https:\/\/example\.com\//);
+  assert.deepEqual(destinationParsed.operations, [{ type: 'paragraph', text: 'Destination' }]);
+  assert.match(destinationParsed.warnings[0], /unsupported destinations.*plain text/);
 }
 
 function testPlainAndDeltaTextCannotInjectBlocks() {
@@ -401,6 +401,22 @@ function testUnsupportedPlaceholderCannotCloseItsComment() {
   assert.equal((rendered.markdown.match(/-->/g) ?? []).length, 1);
 }
 
+function testTableCellInlineCodeCanContainPipes() {
+  const code = '  `left`|middle\\|right  ';
+  const tableData = [['Example', 'Notes'], [code, 'second cell']];
+  const rendered = renderSingleBlock(markdownBlock({
+    flavour: 'affine:table',
+    tableData,
+    tableCellDeltas: [[[], []], [[{ insert: code, attributes: { code: true } }], []]],
+  }));
+
+  assert.equal(rendered.lossy, false, rendered.markdown);
+  const { operations } = parseMarkdownToOperations(rendered.markdown);
+  assert.equal(operations.length, 1);
+  assert.deepEqual(operations[0].tableData, [['Example', 'Notes'], [code.trim(), 'second cell']]);
+  assert.deepEqual(operations[0].tableCellDeltas[1][0], [{ insert: code, attributes: { code: true } }]);
+}
+
 testYamlFrontmatterEscaping();
 testExportedFrontmatterDoesNotBecomeImportedBody();
 testCodeFenceSelectionAndRoundTrip();
@@ -412,5 +428,6 @@ testFormattedRichTextCannotInjectStructure();
 testUnsafeRichTextLinkDowngradesWithoutLosingText();
 testBookmarkBlockEscapingAndDowngrade();
 testTableCellInjectionRoundTrip();
+testTableCellInlineCodeCanContainPipes();
 testUnsupportedPlaceholderCannotCloseItsComment();
 console.log('Markdown output safety tests passed');

@@ -1,6 +1,6 @@
 {
   "name": "affine-mcp-server",
-  "version": "3.13.1",
+  "version": "3.21.0",
   "private": false,
   "type": "module",
   "description": "Model Context Protocol server for AFFiNE - enables AI assistants to interact with AFFiNE workspaces, documents, and collaboration features.",
@@ -101,7 +101,9 @@
     "test:markdown-export-safety": "npm run test:markdown-roundtrip && npm run test:markdown-output-safety",
     "test:markdown-rich-text-import": "node tests/test-markdown-rich-text-import.mjs",
     "test:playwright": "npx playwright test --config tests/playwright/playwright.config.ts",
-    "pack:check": "npm pack --dry-run",
+    "measure:responses": "node scripts/measure-response-sizes.mjs",
+    "pack:check": "node scripts/pack-release.mjs --dry-run",
+    "pack:artifact": "node scripts/pack-release.mjs",
     "release:verify": "node scripts/verify-release.mjs",
     "ci": "npm test && npm run pack:check",
     "prepublishOnly": "npm run ci",
@@ -135,16 +137,22 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "cors": "^2.8.6",
+    "eventsource-parser": "^3.1.1",
     "express": "^5.2.1",
-    "form-data": "^4.0.4",
-    "jose": "^6.2.1",
+    "form-data": "^4.0.7",
     "fractional-indexing": "^4.0.0",
+    "jose": "^6.3.1",
     "markdown-it": "^14.1.0",
     "node-fetch": "^3.3.2",
     "socket.io-client": "^4.8.1",
-    "undici": "^7.30.2",
+    "undici": "^7.30.5",
     "yjs": "^13.6.27",
     "zod": "^4.6.7"
+  },
+  "overrides": {
+    "engine.io-client": {
+      "ws": "8.23.1"
+    }
   },
   "devDependencies": {
     "@playwright/test": "^1.50.0",

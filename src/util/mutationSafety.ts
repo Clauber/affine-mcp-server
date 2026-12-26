@@ -8,15 +8,16 @@ export interface DocumentMoveOutcome {
   addedToNewParent: boolean;
   removedFromParent: boolean;
   requiresManualRepair: boolean;
+  retryable?: boolean;
   warnings: string[];
 }
 
 export interface SafeDocumentMoveDependencies {
-  assertResourcesExist: () => Promise<void>;
-  wouldCreateCycle: () => Promise<boolean>;
+  assertResourcesExist: () => Promise<ReadonlySet<string>>;
+  wouldCreateCycle: (registeredDocs: ReadonlySet<string>) => Promise<boolean>;
   isLinkedToNewParent: () => Promise<boolean>;
   addToNewParent: () => Promise<void>;
-  removeFromOldParent: () => Promise<boolean>;
+  removeFromOldParent: () => Promise<boolean | "unverified">;
 }
 
 /** Return whether the requested move reached a complete, trustworthy state. */
@@ -28,7 +29,6 @@ export type DocumentMoveResult = DocumentMoveOutcome & {
   ok: boolean;
   error?: string;
   code?: "DOCUMENT_MOVE_PARTIAL" | "DOCUMENT_MOVE_INCONSISTENT";
-  retryable?: boolean;
 };
 
 /** Build the stable tool status fields for a document move outcome. */
@@ -42,7 +42,7 @@ export function toDocumentMoveResult(outcome: DocumentMoveOutcome): DocumentMove
     ...outcome,
     error: outcome.warnings[0] ?? "The document move did not reach a complete state.",
     code: outcome.partial ? "DOCUMENT_MOVE_PARTIAL" : "DOCUMENT_MOVE_INCONSISTENT",
-    retryable: outcome.partial,
+    retryable: outcome.retryable ?? outcome.partial,
   };
 }
 
@@ -62,7 +62,7 @@ export async function executeSafeDocumentMove(
     throw new Error("A document cannot be moved under itself.");
   }
 
-  await dependencies.assertResourcesExist();
+  const registeredDocs = await dependencies.assertResourcesExist();
 
   if (input.fromParentDocId === input.toParentDocId) {
     const linkedToNewParent = await dependencies.isLinkedToNewParent();
@@ -80,7 +80,7 @@ export async function executeSafeDocumentMove(
     };
   }
 
-  if (await dependencies.wouldCreateCycle()) {
+  if (await dependencies.wouldCreateCycle(registeredDocs)) {
     throw new Error(
       `Moving document "${input.docId}" under "${input.toParentDocId}" would create a document cycle.`,
     );
@@ -89,6 +89,22 @@ export async function executeSafeDocumentMove(
   const alreadyLinked = await dependencies.isLinkedToNewParent();
   if (!alreadyLinked) {
     await dependencies.addToNewParent();
+    const destinationVerified = await dependencies.isLinkedToNewParent().catch(() => false);
+    if (!destinationVerified) {
+      return {
+        status: "partial",
+        moved: false,
+        partial: true,
+        linkedToNewParent: false,
+        addedToNewParent: false,
+        removedFromParent: false,
+        requiresManualRepair: true,
+        retryable: false,
+        warnings: [
+          "The destination link may have been saved, but it could not be verified. Source cleanup did not run. Inspect the destination parent before attempting the move again.",
+        ],
+      };
+    }
   }
 
   if (!input.fromParentDocId) {
@@ -108,7 +124,8 @@ export async function executeSafeDocumentMove(
 
   try {
     const removedFromParent = await dependencies.removeFromOldParent();
-    if (!removedFromParent) {
+    if (removedFromParent !== true) {
+      const removalUnverified = removedFromParent === "unverified";
       return {
         status: "partial",
         moved: false,
@@ -117,8 +134,11 @@ export async function executeSafeDocumentMove(
         addedToNewParent: !alreadyLinked,
         removedFromParent: false,
         requiresManualRepair: true,
+        ...(removalUnverified ? { retryable: false } : {}),
         warnings: [
-          "The destination link is present, but no matching link was found in the declared source parent; verify the source parent before retrying.",
+          removalUnverified
+            ? "The destination link was confirmed. Source cleanup may have been saved, but it could not be verified. Inspect the source parent before attempting the move again."
+            : "The destination link is present, but no matching link was found in the declared source parent; verify the source parent before retrying.",
         ],
       };
     }
@@ -166,7 +186,7 @@ export function handleMarkdownOperationFailure(
   );
 }
 
-export type DocumentCreationStage = "content" | "metadata";
+export type DocumentCreationStage = "content" | "metadata" | "tags";
 export type DocumentCreationStatus = "partial" | "uncertain";
 export type DocumentCreationPersistence = boolean | null;
 
@@ -222,10 +242,16 @@ export class DocumentCreationError extends Error implements DocumentCreationFail
   constructor(input: DocumentCreationErrorInput) {
     const contentConfirmed = input.contentPersisted === true;
     const metadataMissing = input.metadataPersisted === false;
-    const status: DocumentCreationStatus = contentConfirmed && metadataMissing ? "partial" : "uncertain";
-    const recoveryGuidance = status === "partial"
-      ? `Document "${input.docId}" content is persisted but workspace page or creator metadata is incomplete. Do not retry document creation; inspect this docId and repair its workspace registration or creator metadata manually.`
-      : `Document "${input.docId}" creation could not be fully confirmed. Do not retry document creation until this docId is inspected; reconcile existing content and workspace metadata first.`;
+    const tagsUnconfirmed = input.stage === "tags" && contentConfirmed;
+    const status: DocumentCreationStatus = contentConfirmed && (metadataMissing || tagsUnconfirmed) ? "partial" : "uncertain";
+    let recoveryGuidance: string;
+    if (tagsUnconfirmed) {
+      recoveryGuidance = `Document "${input.docId}" content is persisted, but template tags could not be confirmed. Do not retry document creation. Inspect the existing document's tags and apply any missing template tags using add_tag_to_doc.`;
+    } else if (status === "partial") {
+      recoveryGuidance = `Document "${input.docId}" content is persisted but workspace page or creator metadata is incomplete. Do not retry document creation; inspect this docId and repair its workspace registration or creator metadata manually.`;
+    } else {
+      recoveryGuidance = `Document "${input.docId}" creation could not be fully confirmed. Do not retry document creation until this docId is inspected; reconcile existing content and workspace metadata first.`;
+    }
     const message = `Document creation ${status} at ${input.stage} for doc "${input.docId}": ${creationErrorMessage(input.cause)}. ${recoveryGuidance}`;
 
     super(message);

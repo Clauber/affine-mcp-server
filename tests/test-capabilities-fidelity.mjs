@@ -116,6 +116,7 @@ async function main() {
     expectEqual(capabilities?.database?.intentDrivenComposition, true, 'intentDrivenComposition flag');
     expectArray(capabilities?.database?.columnTypes, 'database column types');
     expectTruthy(capabilities.database.columnTypes.includes('title'), 'database title column advertised');
+    expectTruthy(capabilities.database.columnTypes.includes('attachment'), 'database attachment column advertised');
     expectEqual(capabilities?.database?.advancedViewMutation, false, 'advancedViewMutation flag');
     expectEqual(capabilities?.workspace?.ruleBackedCollections, true, 'ruleBackedCollections flag');
     expectEqual(capabilities?.workspace?.workspaceBlueprints, true, 'workspaceBlueprints flag');
@@ -256,8 +257,8 @@ async function main() {
     expectEqual(fidelity?.exists, true, 'analyze_doc_fidelity exists');
     expectTruthy(['medium', 'high'].includes(fidelity?.overallRisk), 'overallRisk should indicate loss risk');
     expectArray(fidelity?.unsupportedBlocks, 'unsupportedBlocks');
-    if (!fidelity.unsupportedBlocks.some(block => block?.flavour === 'affine:attachment')) {
-      throw new Error('unsupportedBlocks should include affine:attachment');
+    if (fidelity.unsupportedBlocks.some(block => block?.flavour === 'affine:attachment')) {
+      throw new Error('attachments export natively and must not be listed in unsupportedBlocks');
     }
     if (!fidelity.unsupportedBlocks.some(block => block?.flavour === 'affine:frame')) {
       throw new Error('unsupportedBlocks should include affine:frame');

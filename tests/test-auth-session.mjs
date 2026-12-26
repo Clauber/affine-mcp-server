@@ -10,9 +10,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-import { AuthSession, parseLoginMode } from "../src/authSession.ts";
+import { parseLoginAtStart } from "../src/config.ts";
+import { AuthSession } from "../src/authSession.ts";
 import { loginWithPassword } from "../src/auth.ts";
 import { GraphQLClient } from "../src/graphqlClient.ts";
+import { registerAuthTools } from "../src/tools/auth.ts";
 import { resolveConfiguredAuth } from "../src/util/configuredAuth.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -86,6 +88,7 @@ async function startMockAffine(options = {}) {
     graphqlHeaders: [],
     loginCompletedAt: 0,
     signInCalls: 0,
+    signInHeaders: [],
     unauthenticatedGraphqlCalls: 0,
   };
 
@@ -93,6 +96,7 @@ async function startMockAffine(options = {}) {
     void (async () => {
       if (req.url === "/api/auth/sign-in" && req.method === "POST") {
         state.signInCalls += 1;
+        state.signInHeaders.push(req.headers);
         await readRequestBody(req);
         await loginGate;
         if (options.failLogin) {
@@ -292,9 +296,9 @@ async function testSingleFlightPrimitive() {
   assertEqual(loginCalls, 1, "concurrent ready calls share one login");
   assert(snapshots.every((snapshot) => snapshot.kind === "cookie" && snapshot.cookie === COOKIE), "shared login result");
   assertEqual(session.source, "cookie", "resolved auth source");
-  assertEqual(parseLoginMode(undefined), "async", "default login mode");
-  assertEqual(parseLoginMode("SYNC"), "sync", "sync login mode");
-  assertThrows(() => parseLoginMode("background"), "must be", "invalid login mode");
+  assertEqual(parseLoginAtStart(undefined), "async", "default login mode");
+  assertEqual(parseLoginAtStart("SYNC"), "sync", "sync login mode");
+  assertThrows(() => parseLoginAtStart("background"), "Invalid AFFINE_LOGIN_AT_START", "invalid login mode");
 
   const bearerPriority = new AuthSession({
     baseUrl: "http://127.0.0.1:1",
@@ -469,21 +473,12 @@ async function testCookieRenewal() {
 
 async function testExpiredCookieRenewal() {
   for (const cookieAttributes of [
-    "; Max-Age=0", "; Max-Age=-1", "; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    "; Max-Age=0", "; Max-Age=-1", "; Max-Age=0 ; SameSite=Lax", "; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
   ]) {
     const mock = await startMockAffine({ cookieAttributes });
     try {
-      const result = await loginWithPassword(mock.baseUrl, EMAIL, PASSWORD);
-      assert(Number.isFinite(result.expiresAt) && result.expiresAt <= Date.now(),
-        `${cookieAttributes} must retain an expired deadline`);
-      let calls = 0;
-      const session = new AuthSession({
-        baseUrl: mock.baseUrl, email: EMAIL, password: PASSWORD,
-        login: async () => ++calls === 1 ? result : { cookieHeader: "session=renewed" },
-      });
-      await session.ready();
-      assertEqual((await session.ready()).cookie, "session=renewed", "expired cookie renews on the next request");
-      assertEqual(calls, 2, "expired cookie must not receive the no-expiry fallback");
+      await assertRejects(loginWithPassword(mock.baseUrl, EMAIL, PASSWORD), "expired session cookie",
+        cookieAttributes + " must fail before authentication reaches a tool");
     } finally {
       await mock.close();
     }
@@ -491,16 +486,32 @@ async function testExpiredCookieRenewal() {
 
   for (const cookieAttributes of ["", "; Max-Age=120"]) {
     const mock = await startMockAffine({
-      cookieAttributes, additionalCookies: ["obsolete=; Max-Age=0; Path=/"],
+      cookieAttributes, additionalCookies: ["obsolete=; Max-Age=0; Path=/", "expired=unused; Max-Age=0; Path=/"],
     });
     try {
       const result = await loginWithPassword(mock.baseUrl, EMAIL, PASSWORD);
+      assertEqual(result.cookieHeader, COOKIE, "expired cookies are excluded even when another cookie is active");
       if (cookieAttributes) assert(result.expiresAt > Date.now(), "cleared cookie must not expire a live cookie");
       else assertEqual(result.expiresAt, undefined, "cleared cookie must not change a session cookie's fallback");
     } finally {
       await mock.close();
     }
   }
+
+  let expiredAt = 1_000;
+  let attempts = 0;
+  const expired = new AuthSession({
+    baseUrl: "http://127.0.0.1:1", email: EMAIL, password: PASSWORD,
+    now: () => expiredAt,
+    login: async () => ++attempts === 1
+      ? { cookieHeader: "session=expired", expiresAt: expiredAt }
+      : { cookieHeader: "session=renewed" },
+  });
+  await assertRejects(expired.ready(), "expired session cookie", "an expired login result must never be returned");
+  await assertRejects(expired.ready(), "expired session cookie", "expired login attempts share a cooldown");
+  assertEqual(attempts, 1, "the expired login has not been retried before the cooldown");
+  expiredAt += 5_000;
+  assertEqual((await expired.ready()).cookie, "session=renewed", "a later login can recover");
 
   let now = 0;
   let calls = 0;
@@ -564,20 +575,26 @@ async function testEnvironmentCredentialsOverrideSavedAuthentication() {
         }),
       },
     },
+    {
+      label: "saved headers from a different AFFiNE deployment",
+      differentDeployment: true,
+      values: { AFFINE_API_TOKEN: "example-saved-token-for-another-deployment" },
+    },
   ];
 
   for (const [index, scenario] of scenarios.entries()) {
     const configHome = mkdtempSync(path.join(os.tmpdir(), "affine-mcp-env-auth-"));
+    const mock = await startMockAffine();
     const tenant = `saved-tenant-${index}`;
     const existingHeaders = scenario.values.AFFINE_HEADERS_JSON
       ? JSON.parse(scenario.values.AFFINE_HEADERS_JSON)
       : {};
     writeSavedConfig(configHome, {
       ...scenario.values,
+      AFFINE_BASE_URL: scenario.differentDeployment ? "https://saved-affine.example.test" : mock.baseUrl,
       AFFINE_HEADERS_JSON: JSON.stringify({ ...existingHeaders, "X-Tenant": tenant }),
     });
 
-    const mock = await startMockAffine();
     const mcp = await startMcpServer(mock.baseUrl, { configHome });
     let client;
     try {
@@ -594,7 +611,8 @@ async function testEnvironmentCredentialsOverrideSavedAuthentication() {
       );
       assertEqual(mock.state.graphqlHeaders[0]?.cookie, COOKIE, `${scenario.label} session cookie`);
       assertEqual(mock.state.graphqlHeaders[0]?.authorization, "", `${scenario.label} bearer header`);
-      assertEqual(mock.state.graphqlHeaders[0]?.tenant, tenant, `${scenario.label} non-auth header`);
+      assertEqual(mock.state.graphqlHeaders[0]?.tenant, scenario.differentDeployment ? "" : tenant,
+        scenario.label + " non-auth header");
     } finally {
       if (client) {
         try { await client.client.close(); } catch {}
@@ -668,6 +686,55 @@ async function testConcurrentHttpSessionsAndDirectMultipart() {
   }
 }
 
+async function testExplicitSignInUsesConfiguredHeaders() {
+  const mock = await startMockAffine();
+  try {
+    const gql = new GraphQLClient({
+      endpoint: `${mock.baseUrl}/graphql`,
+      headers: {
+        "X-Affine-Version": "0.27.5",
+        "X-Tenant": "tenant-a",
+        Authorization: "Bearer stale",
+        "cOnTeNt-TyPe": "application/graphql",
+        "Content-Length": "0",
+        "Transfer-Encoding": "chunked",
+      },
+    });
+    let handler;
+    registerAuthTools({ registerTool(name, _definition, action) {
+      assertEqual(name, "sign_in", "explicit sign-in tool registered");
+      handler = action;
+    } }, gql, mock.baseUrl);
+    const result = await handler({ email: EMAIL, password: PASSWORD });
+    assertEqual(result.structuredContent.signedIn, true, "successful explicit sign-in");
+    assertEqual(mock.state.signInHeaders[0]["x-affine-version"], "0.27.5", "configured version used");
+    assertEqual(mock.state.signInHeaders[0]["x-tenant"], "tenant-a", "configured tenant used");
+    assertEqual(mock.state.signInHeaders[0].authorization, undefined, "stale bearer omitted");
+    assertEqual(mock.state.signInHeaders[0]["content-type"], "application/json", "sign-in uses only its JSON content type");
+    assertEqual(mock.state.signInHeaders[0]["content-length"], String(Buffer.byteLength(JSON.stringify({ email: EMAIL, password: PASSWORD }))), "HTTP client sets the JSON body length");
+    assertEqual(mock.state.signInHeaders[0]["transfer-encoding"], undefined, "stale request framing omitted");
+    assertEqual(gql.cookie, COOKIE, "explicit sign-in installs the new cookie");
+  } finally {
+    await mock.close();
+  }
+}
+
+async function testExplicitSignInPreservesAuthOnExpiredCookie() {
+  const mock = await startMockAffine({ cookieAttributes: "; Max-Age=0" });
+  try {
+    const gql = new GraphQLClient({
+      endpoint: `${mock.baseUrl}/graphql`,
+      bearer: "fixture-bearer",
+    });
+    let handler;
+    registerAuthTools({ registerTool(_name, _definition, action) { handler = action; } }, gql, mock.baseUrl);
+    await assertRejects(handler({ email: EMAIL, password: PASSWORD }), "expired session cookie", "explicit sign-in rejects an expired cookie");
+    assertEqual(gql.bearer, "fixture-bearer", "failed sign-in preserves the prior authentication");
+  } finally {
+    await mock.close();
+  }
+}
+
 async function main() {
   assert(existsSync(MCP_SERVER_PATH), "dist/index.js is missing; run npm run build first");
   await testSingleFlightPrimitive();
@@ -676,6 +743,8 @@ async function main() {
   await testCookieRenewal();
   await testExpiredCookieRenewal();
   await testExclusiveAuthState();
+  await testExplicitSignInUsesConfiguredHeaders();
+  await testExplicitSignInPreservesAuthOnExpiredCookie();
   await testFailureNeverFallsBack();
   await testEnvironmentCredentialsOverrideSavedAuthentication();
   await testConcurrentHttpSessionsAndDirectMultipart();

@@ -230,6 +230,7 @@ Everything above writes to the native BlockSuite schema — no custom overlay:
 - Compact canvas reads preserve `labelXYWH`, including label bounds moved by the editor.
 - Group members resolve to surface models or native GFX block models (`model/src/utils/helper.ts` and `model/src/blocks/*` in AFFiNE v0.27.4). Self/ancestor rejection follows `canSafeAddToContainer` in `framework/std/src/utils/tree.ts`, including group/mindmap children and frame ownership.
 - `append_block(type="edgeless_text", text=…)` auto-creates a child `affine:paragraph` — the edgeless-text view walks `sys:children` for glyphs, so without it the block renders as an invisible sliver.
+- Callouts inside notes store the background in `prop:backgroundColorName` and emoji fields at `prop:icon.type` and `prop:icon.unicode`. This follows the [BlockSuite callout model](https://github.com/toeverything/AFFiNE/blob/v0.27.3/blocksuite/affine/model/src/blocks/callout/callout-model.ts) and [native property writer](https://github.com/toeverything/AFFiNE/blob/v0.27.3/blocksuite/framework/store/src/reactive/flat-native-y/y-map-updater.ts). BlockSuite [renders callout text via child blocks](https://github.com/toeverything/AFFiNE/blob/v0.27.3/blocksuite/affine/blocks/callout/src/callout-block.ts).
 - `src/edgeless/layout.ts` is a dependency-free module citing the upstream BlockSuite files each helper mirrors (`connector.ts`, `connector-manager.ts`, `edgeless-note-mask.ts`), so future parity audits stay cheap.
 
 ## Canvas layer and frame presentation order
@@ -266,6 +267,13 @@ and
 `generatePresentationIndex()` and `framePresentationComparator` govern slides.
 
 ## Image blocks: page vs canvas
+
+BlockSuite's [image model](https://github.com/toeverything/AFFiNE/blob/v0.27.4/blocksuite/affine/model/src/blocks/image/image-model.ts)
+stores optional `prop:textAlign`. Its [page renderer](https://github.com/toeverything/AFFiNE/blob/v0.27.4/blocksuite/affine/blocks/image/src/image-block.ts)
+positions the image within the page. Changing alignment preserves `prop:xywh`,
+both dimensions, the blob key and the parent. When supplying dimensions, use
+[explicit page placement](tool-reference.md#block-alignment) to keep the image
+in the note. Use `update_edgeless_block` to position a canvas image.
 
 AFFiNE stores an image's rendered size in `prop:width`/`prop:height` and its
 canvas placement in `prop:xywh`. The two are not interchangeable:
