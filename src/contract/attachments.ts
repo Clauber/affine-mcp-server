@@ -1,6 +1,6 @@
 import * as Y from "yjs";
 import type { GraphQLClient } from "../graphqlClient.js";
-import { ContractError, type Warning } from "./errors.js";
+import { ContractError, contractError, type Warning } from "./errors.js";
 import { pendingFile } from "./keys.js";
 import { isPlayableVideo, nativeBlockState } from "./nativeState.js";
 
@@ -37,7 +37,9 @@ export async function listWorkspaceBlobs(
       after = last;
     }
     return result;
-  } catch {
+  } catch (error) {
+    const mapped = contractError(error);
+    if (mapped && (mapped.code === "unauthorized" || mapped.code === "rate_limited")) throw mapped;
     return null;
   }
 }
@@ -69,9 +71,14 @@ export async function findBlobSourceDocs(
       await res.body?.cancel();
       throw new ContractError("unauthorized", "AFFiNE file access denied.");
     }
+    if (res.status === 429) {
+      const retryAfter = Number(res.headers.get("retry-after")) || 1;
+      await res.body?.cancel();
+      throw new ContractError("rate_limited", "AFFiNE file lookup rate limited.", retryAfter);
+    }
     if (!res.ok) {
       await res.body?.cancel();
-      return { supported: false, docByKey };
+      throw new Error(`Readable blob manifest failed with HTTP ${res.status}.`);
     }
     const body = (await res.json()) as {
       entries?: Array<{ key?: unknown; source?: { docId?: unknown } | null }>;

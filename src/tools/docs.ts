@@ -10792,7 +10792,10 @@ export function registerDocTools(
           } else if (plan.action === "update" && plan.rowId) {
             // Sync inputs already resolve to concrete column IDs. A regular
             // cell named Title must not replace the native row paragraph.
-            applyDatabaseRowEdit(ctx, databaseBlockId, { rowBlockId: plan.rowId, cells: plan.changed }, true, hasAttachmentSource, false);
+            const rename = applyDatabaseRowEdit(ctx, databaseBlockId, { rowBlockId: plan.rowId, cells: plan.changed }, true, hasAttachmentSource, false);
+            if (rename) {
+              throw new Error(`Row '${plan.rowId}' links to document ${rename.linkedDocId}; database sync cannot rename a linked row's title. Update the linked document title directly or omit the title column.`);
+            }
           }
         }
       });

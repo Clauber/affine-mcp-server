@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import * as Y from "yjs";
 import { formatDatabaseCsv, parseDatabaseCsv, unescapeDatabaseCsvText } from "../dist/databaseSyncCsv.js";
 import { normalizeDatabaseNumericKey, normalizeDatabaseSyncValue } from "../dist/databaseSyncValues.js";
 import { createResponseFixture, databaseDocId, databaseBlockId } from "./support/response-fixture.mjs";
@@ -199,6 +200,28 @@ try {
   assert.equal(readBack.rows[0].cells["Choice key"].value, "retired-option-id");
   assert.notEqual(readBack.rows[0].cells["Choice key"].optionId, "retired-option-id");
   assert.equal((await identityFixture.call("upsert_database_rows", repair)).unchanged, 1);
+
+  // Linked-row title changes must be rejected during preview and apply without mutating the doc.
+  const linkedRow = blocks.get("row00");
+  const linkedText = new Y.Text();
+  linkedRow.set("prop:text", linkedText);
+  linkedText.insert(0, " ", { reference: { type: "LinkedPage", pageId: "linked-doc-1" } });
+  const pushesBeforeLinked = identityFixture.pushes;
+  const linkedRevision = (await identityFixture.call("get_doc_revision", { docId: databaseDocId })).revision;
+  await assert.rejects(identityFixture.call("upsert_database_rows", {
+    ...keyed, rows: [{ "external-key": "=literal", title: "Renamed linked row" }],
+  }), /cannot rename a linked row's title/);
+  await assert.rejects(identityFixture.call("upsert_database_rows", {
+    ...keyed, dryRun: false, expectedRevision: linkedRevision, rows: [{ "external-key": "=literal", title: "Renamed linked row" }],
+  }), /cannot rename a linked row's title/);
+  assert.equal(identityFixture.pushes, pushesBeforeLinked);
+  const nonTitleSync = { ...keyed, rows: [{ "external-key": "=literal", notes: "Updated beside linked title" }] };
+  const nonTitlePlan = await identityFixture.call("upsert_database_rows", nonTitleSync);
+  assert.equal(nonTitlePlan.updated, 1);
+  await identityFixture.call("upsert_database_rows", { ...nonTitleSync, dryRun: false, expectedRevision: nonTitlePlan.revision });
+  const afterLinkedUpdate = await identityFixture.call("read_database_cells", { ...scope, rowBlockIds: ["row00"] });
+  assert.equal(afterLinkedUpdate.rows[0].linkedDocId, "linked-doc-1");
+  assert.equal(afterLinkedUpdate.rows[0].cells.Notes.value, "Updated beside linked title");
 } finally {
   await identityFixture.close();
 }

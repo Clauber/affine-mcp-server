@@ -4,7 +4,7 @@ import { generateNKeysBetween } from "fractional-indexing";
 import { children, isTextNote, newBlock, pageFor } from "../affine/contractSession.js";
 import type { Warning } from "./errors.js";
 import { columnAnchorKey, columnGroupKey, columnIndexKey, continuationKey, layoutPendingKey } from "./keys.js";
-import { droppedState, nativeSnapshot } from "./nativeState.js";
+import { canonicalJson, droppedState, nativeSnapshot } from "./nativeState.js";
 
 // AFFiNE 0.27.4 has no column block, so a Notion column group is one note per column. Page mode shows
 // notes one after another in page order, so the text note is split at each group: the text before a
@@ -41,7 +41,7 @@ export function shownBackgrounds(blocks: Y.Map<any>) {
   };
   for (const id of children(pageFor(blocks))) {
     const note = blocks.get(id);
-    if (isNote(note) && prop(note, "displayMode") !== "edgeless") visit(note, JSON.stringify(noteBackground(note)));
+    if (isNote(note) && prop(note, "displayMode") !== "edgeless") visit(note, canonicalJson(noteBackground(note)));
   }
   return shown;
 }

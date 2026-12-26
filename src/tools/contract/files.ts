@@ -3,7 +3,8 @@ import { ContractTools, str, type ContractContext } from "./context.js";
 import { blobUrl, blobV1Url, fetchAttachment } from "../../contract/uploads.js";
 import { findBlobSourceDocs, listWorkspaceBlobs } from "../../contract/attachments.js";
 import { invalid, missing, ContractError } from "../../contract/errors.js";
-import { openWorkspaceBlob, validateBlobRedirect } from "../blobStorage.js";
+import { openWorkspaceBlob, readWorkspaceBlobBytes, validateBlobRedirect } from "../blobStorage.js";
+import { cancelResponseBody } from "../../util/httpResponse.js";
 export function registerFileTools(context: ContractContext) {
   const tools = new ContractTools(context),
     store = context.uploads;
@@ -51,22 +52,34 @@ export function registerFileTools(context: ContractContext) {
     const docId = docByKey.get(key);
     if (!supported || docId) {
       const response = await openWorkspaceBlob(context.gql, s.workspaceId, key, docId, AbortSignal.timeout(30000));
-      if (response.status === 404) missing("File not found.");
-      if ([401, 403].includes(response.status)) throw new ContractError("unauthorized", "AFFiNE file access denied.");
-      if (!response.ok) throw new Error(`Blob download failed with HTTP ${response.status}.`);
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      if (response.body)
-        for await (const chunk of response.body as any) {
-          size += chunk.length;
-          if (size > 20 * 1024 * 1024) {
-            (response.body as any).destroy?.();
-            invalid("File exceeds 20 MiB.");
-          }
-          chunks.push(chunk);
+      if (response.status === 404) {
+        cancelResponseBody(response);
+        missing("File not found.");
+      }
+      if ([401, 403].includes(response.status)) {
+        cancelResponseBody(response);
+        throw new ContractError("unauthorized", "AFFiNE file access denied.");
+      }
+      if (response.status === 429) {
+        const retryAfter = Number(response.headers.get("retry-after")) || 1;
+        cancelResponseBody(response);
+        throw new ContractError("rate_limited", "AFFiNE file download rate limited.", retryAfter);
+      }
+      if (response.status !== 200 || response.headers.has("content-range")) {
+        cancelResponseBody(response);
+        const unexpectedSuccess = response.ok ? " instead of a complete HTTP 200 blob" : "";
+        throw new Error(`Blob download failed with HTTP ${response.status}${unexpectedSuccess}.`);
+      }
+      let data: Buffer;
+      try {
+        data = await readWorkspaceBlobBytes(response, 20 * 1024 * 1024);
+      } catch (error) {
+        if (error instanceof Error && /the configured limit/i.test(error.message)) {
+          invalid("File exceeds 20 MiB.");
         }
-      const data = Buffer.concat(chunks),
-        content_type = response.headers.get("content-type") ?? "application/octet-stream";
+        throw error;
+      }
+      const content_type = response.headers.get("content-type") ?? "application/octet-stream";
       return formatContent(key, data, content_type);
     }
     const blobs = await listWorkspaceBlobs(context.gql, s.workspaceId);
@@ -92,7 +105,6 @@ export function registerFileTools(context: ContractContext) {
       }
     }
     const { supported, docByKey } = await findBlobSourceDocs(context.gql, s.workspaceId, wanted);
-    let listed: Map<string, { type: string; size: number }> | null | undefined;
     const auth = await context.gql.getConnectionAuth();
     const headReadable = async (url: string): Promise<boolean> => {
       const res = await fetch(url, { method: "HEAD", headers: auth.headers, redirect: "manual", signal: AbortSignal.timeout(10000) });
@@ -127,9 +139,8 @@ export function registerFileTools(context: ContractContext) {
         if (await headReadable(url)) files.push({ reference, url });
         else unresolved.push(reference);
       } else {
-        listed ??= await listWorkspaceBlobs(context.gql, s.workspaceId);
-        if (listed?.has(key)) files.push({ reference, url: blobUrl(context.gql, s.workspaceId, key) });
-        else unresolved.push(reference);
+        // Source-scoped AFFiNE 0.27.5 has no usable HTTP download URL until a readable doc embeds the blob.
+        unresolved.push(reference);
       }
     }
     return { files, unresolved };

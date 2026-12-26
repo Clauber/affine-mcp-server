@@ -328,8 +328,13 @@ await run.check("C27-get_file_content", "affine_get_file_content returns the upl
 
 await run.check("C28-get_file_download_urls", "affine_get_file_download_urls result shape and unresolved", async r => {
   const bogus = "file://does-not-exist-conformance";
-  const out = await r.tool("affine_get_file_download_urls", { references: [r.need(f.pngRef, "png upload"), bogus] }, SHAPES.get_file_download_urls);
-  r.assert(out.files.some(x => x.reference === f.pngRef && /^https?:\/\//.test(x.url)), JSON.stringify(out.files));
+  const pngRef = r.need(f.pngRef, "png upload");
+  await r.tool("affine_create_pages", {
+    parent: { page_id: r.need(f.root, "fixture").id },
+    pages: [page("File URL Host", `![conformance](${pngRef})\n`)],
+  }, SHAPES.create_pages, "embed png for source-scoped download url");
+  const out = await r.tool("affine_get_file_download_urls", { references: [pngRef, bogus] }, SHAPES.get_file_download_urls);
+  r.assert(out.files.some(x => x.reference === pngRef && /^https?:\/\//.test(x.url)), JSON.stringify(out.files));
   r.assert(JSON.stringify(out.unresolved).includes(bogus), `unresolved ${JSON.stringify(out.unresolved)}`);
 });
 

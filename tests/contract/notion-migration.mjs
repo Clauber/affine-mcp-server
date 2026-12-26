@@ -40,7 +40,10 @@ const editedOrder = [...VIEW_EDIT.first, ...names.filter(n => !VIEW_EDIT.first.i
 
 const title = text => ({ title: writeValue("title", text) });
 const page = (text, markdown) => ({ properties: title(text), content_markdown: markdown });
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const same = (a, b) => {
+  if (a === undefined || b === undefined) return a === b;
+  return isDeepStrictEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));
+};
 const legacyRef = id => { const [docId, databaseBlockId] = String(id).split(":"); return { docId, databaseBlockId }; };
 const sortedIfList = (type, value) => (type === "multi_select" ? [...value].sort() : value);
 
@@ -2196,11 +2199,31 @@ await run.check("S03-batch-join-protocol1-and-p2-fail-closed", "on AFFiNE 0.27.5
       content_markdown: "Synthetic row body.\n",
     }],
   }, SHAPES.create_pages, "create synthetic linked row")).pages[0];
+  // Build distinct valid PNG bytes (unique tEXt chunk before IEND) so S03 never reuses a blob key embedded by W92-W94.
+  const basePng = pngBytes();
+  const textPayload = Buffer.from(`s03\0${marker}`, "utf8");
+  const chunkType = Buffer.from("tEXt", "ascii");
+  const crcInput = Buffer.concat([chunkType, textPayload]);
+  let crc = 0xffffffff;
+  for (const byte of crcInput) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  const chunkLen = Buffer.alloc(4);
+  chunkLen.writeUInt32BE(textPayload.length, 0);
+  const chunkCrc = Buffer.alloc(4);
+  chunkCrc.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+  const png = Buffer.concat([basePng.subarray(0, basePng.length - 12), chunkLen, crcInput, chunkCrc, basePng.subarray(basePng.length - 12)]);
+
   const upload = await r.tool("affine_create_file_upload", { filename: "s03-proof.png", content_type: "image/png" }, undefined, "create synthetic upload");
-  const png = pngBytes();
   const upRes = await postMultipart(upload, png, "s03-proof.png", "image/png");
   r.assert(upRes.status >= 200 && upRes.status < 300, `synthetic PNG upload returned ${upRes.status}`);
   const attach = await r.tool("affine_create_attachment", { file_upload_id: upload.file_upload_id }, undefined, "attach synthetic upload");
+  const fileRef = attach.suggested_markdown.match(/\((file:\/\/[^)]+)\)/)?.[1];
+  r.assert(fileRef, `missing file:// ref in ${attach.suggested_markdown}`);
+  const beforeEmbedUrls = await r.tool("affine_get_file_download_urls", { references: [fileRef] }, SHAPES.get_file_download_urls, "download url before embed");
+  r.output("download_urls_before_embed", beforeEmbedUrls);
+  r.assert(beforeEmbedUrls.files.length === 0 && beforeEmbedUrls.unresolved.includes(fileRef), `unattached blob on 0.27.5 must stay unresolved: ${JSON.stringify(beforeEmbedUrls)}`);
   await r.tool("affine_update_page", {
     page_id: row.id,
     command: "insert_content_after",
@@ -2213,20 +2236,23 @@ await run.check("S03-batch-join-protocol1-and-p2-fail-closed", "on AFFiNE 0.27.5
     const readHost = await reader.call("affine_fetch", { id: host.id });
     const readQuery = await reader.call("affine_query_data_source", { data_source_id: db.data_source_id });
     const readRow = await reader.call("affine_fetch", { id: row.id });
-    const fileRef = attach.suggested_markdown.match(/\((file:\/\/[^)]+)\)/)?.[1];
     const readFile = await reader.call("affine_get_file_content", { file_ref: fileRef });
+    const readUrls = await reader.call("affine_get_file_download_urls", { references: [fileRef] });
+    const resolvedUrl = readUrls.payload?.files?.find((x) => x.reference === fileRef)?.url ?? null;
     r.output("fresh_readback", {
       hostTitle: readHost.payload?.title,
       rowCount: readQuery.payload?.results?.length,
       rowStatus: readQuery.payload?.results?.[0]?.properties?.Status?.select?.name,
       rowHasFileRef: readRow.payload?.markdown?.includes(fileRef),
       fileBytesMatch: readFile.payload?.content === png.toString("base64"),
+      resolvedDownloadUrl: resolvedUrl,
     });
     r.assert(!readHost.isError && readHost.payload?.title === marker, "fresh server did not read synthetic host page");
     r.assert(!readQuery.isError && readQuery.payload?.results?.length === 1, "fresh server did not read synthetic database row");
     r.assert(readQuery.payload.results[0].properties?.Status?.select?.name === "Ready", "synthetic row select property mismatch");
     r.assert(!readRow.isError && readRow.payload?.markdown?.includes(fileRef), "fresh server did not read embedded PNG on row");
     r.assert(!readFile.isError && readFile.payload?.content === png.toString("base64"), "synthetic PNG bytes did not round-trip identically");
+    r.assert(!readUrls.isError && typeof resolvedUrl === "string" && resolvedUrl.includes("/blobs/v1/") && resolvedUrl.includes(`docId=${encodeURIComponent(row.id)}`), `expected usable v1 download url for row ${row.id}, got ${JSON.stringify(readUrls.payload)}`);
   } finally {
     await reader.close();
   }
