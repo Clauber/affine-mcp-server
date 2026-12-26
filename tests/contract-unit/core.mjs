@@ -896,7 +896,7 @@ remoteUploads.close();
   const uploads = new UploadStore(gql);
   const stubDoc = new Y.Doc();
   const previous = ContractSession.open;
-  ContractSession.open = async () => ({ workspaceId: ws, meta: stubDoc.getMap("meta"), close: () => {} });
+  ContractSession.open = async () => ({ workspaceId: ws, meta: stubDoc.getMap("meta"), writeAttempts: 0, close: () => {} });
   registerFileTools({
     server: { registerTool: (name, _config, handler) => { handlers[name] = handler; } },
     gql,
@@ -921,6 +921,13 @@ remoteUploads.close();
       listWorkspaceBlobs(gql, ws),
       (err) => err instanceof ContractError && err.code === "unauthorized",
     );
+    gqlStatus = 503;
+    manifestStatus = 200;
+    manifestEntries = [];
+    await assert.rejects(
+      handlers.affine_get_file_content({ file_ref: "file://unattached-key" }),
+      /503|upstream_unavailable/i,
+    );
     gqlStatus = 200;
     manifestStatus = 200;
     manifestEntries = [{ key: "attached-key", mime: "text/plain", size: 2, source: { type: "currentDoc", workspaceId: ws, docId } }];
@@ -935,8 +942,10 @@ remoteUploads.close();
     for (const [status, headers] of [[204, {}], [206, { "content-range": "bytes 0-0/2" }], [200, { "content-range": "bytes 0-1/2" }]]) {
       blobStatus = status;
       blobHeaders = headers;
-      const bad = await handlers.affine_get_file_content({ file_ref: "file://attached-key" });
-      assert.equal(bad.isError, true, `expected HTTP ${status} with ${JSON.stringify(headers)} to fail`);
+      await assert.rejects(
+        handlers.affine_get_file_content({ file_ref: "file://attached-key" }),
+        new RegExp(`Blob download failed with HTTP ${status}`),
+      );
     }
     blobStatus = 429;
     blobHeaders = {};

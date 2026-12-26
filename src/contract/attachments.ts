@@ -11,6 +11,7 @@ export type BlobLookup = (sourceId: string) => Promise<BlobInfo | null>;
 export async function listWorkspaceBlobs(
   gql: GraphQLClient,
   workspaceId: string,
+  options: { fallbackOnUnsupported?: boolean } = {},
 ): Promise<Map<string, BlobInfo> | null> {
   const result = new Map<string, BlobInfo>();
   let after: string | undefined;
@@ -23,7 +24,10 @@ export async function listWorkspaceBlobs(
         { id: workspaceId, first: 1000, ...(after ? { after } : {}) },
       );
       const rows = data?.workspace?.blobs;
-      if (!Array.isArray(rows)) return null;
+      if (!Array.isArray(rows)) {
+        if (options.fallbackOnUnsupported) return null;
+        throw new Error("Workspace blob listing returned an invalid response.");
+      }
       for (const row of rows) {
         if (typeof row?.key !== "string" || !row.key) continue;
         result.set(row.key, {
@@ -40,6 +44,7 @@ export async function listWorkspaceBlobs(
   } catch (error) {
     const mapped = contractError(error);
     if (mapped && (mapped.code === "unauthorized" || mapped.code === "rate_limited")) throw mapped;
+    if (!options.fallbackOnUnsupported) throw error;
     return null;
   }
 }
@@ -101,11 +106,11 @@ export function blobLookup(gql: GraphQLClient, workspaceId: string): BlobLookup 
   const cache = new Map<string, Promise<BlobInfo | null>>();
   let listed: Promise<Map<string, BlobInfo> | null> | undefined;
   const head = async (key: string): Promise<BlobInfo | null> => {
-    const map = await (listed ??= listWorkspaceBlobs(gql, workspaceId));
+    const map = await (listed ??= listWorkspaceBlobs(gql, workspaceId, { fallbackOnUnsupported: true }));
     if (map?.has(key)) return map.get(key)!;
     // Refresh once if a blob was uploaded after the initial listing in the same session.
     if (map) {
-      const refreshed = await listWorkspaceBlobs(gql, workspaceId);
+      const refreshed = await listWorkspaceBlobs(gql, workspaceId, { fallbackOnUnsupported: true });
       if (refreshed) {
         listed = Promise.resolve(refreshed);
         if (refreshed.has(key)) return refreshed.get(key)!;
