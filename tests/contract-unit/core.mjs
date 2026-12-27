@@ -302,8 +302,8 @@ const fileCellDoc = new Y.Doc();
 const fileCell = fileCellDoc.getMap("cell");
 fileCell.set("value", propertyCodecs.files.store(["file://one", "file://two"]).value);
 assert.deepEqual(fileCell.get("value"), {
-  one: { id: "one", name: "one", order: "a000" },
-  two: { id: "two", name: "two", order: "a001" },
+  one: { id: "one", name: "one", order: "a0" },
+  two: { id: "two", name: "two", order: "a1" },
 });
 assert.deepEqual(
   decodeProperty(fileCell.get("value"), columnFromInput("Files", { type: "files" })).files,

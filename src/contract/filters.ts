@@ -158,7 +158,8 @@ const nativeNumberToContract: Record<string, string> = {
 };
 
 const TAUTOLOGY = Symbol("filter_tautology");
-type DecodedNode = Filter | typeof TAUTOLOGY | null;
+const OMIT = Symbol("filter_omit");
+type DecodedNode = Filter | typeof TAUTOLOGY | typeof OMIT | null;
 
 function decodeNativeFilterInternal(rawNode: any, columns: Column[]): DecodedNode {
   const node = plain(rawNode);
@@ -174,17 +175,17 @@ function decodeNativeFilterInternal(rawNode: any, columns: Column[]): DecodedNod
         if (groupKey === "or") return TAUTOLOGY;
         continue;
       }
-      if (child === null) continue;
+      if (child === OMIT || child === null) continue;
       if (Array.isArray(child[groupKey])) conditions.push(...child[groupKey]!);
       else conditions.push(child);
     }
-    if (!conditions.length) return TAUTOLOGY;
+    if (!conditions.length) return OMIT;
     if (conditions.length === 1) return conditions[0];
     return { [groupKey]: conditions };
   }
   if (node.type !== "filter") return null;
   const column = columns.find((c) => c.id === node.left?.name);
-  if (!column) return TAUTOLOGY;
+  if (!column) return OMIT;
   const type = columnType(column);
   if (!type) return null;
   const fn = String(node.function ?? "");
@@ -198,7 +199,8 @@ function decodeNativeFilterInternal(rawNode: any, columns: Column[]): DecodedNod
       .map((id) => opts.find((o) => o.id === id)?.name)
       .filter((name): name is string => typeof name === "string");
     if (fn === "isOneOf") {
-      if (!names.length) return TAUTOLOGY;
+      if (!ids.length) return TAUTOLOGY;
+      if (!names.length) return OMIT;
       return { property: column.name, [type]: names.length === 1 ? { equals: names[0] } : { is_one_of: names } };
     }
     if (fn === "isNotOneOf") {
@@ -222,7 +224,8 @@ function decodeNativeFilterInternal(rawNode: any, columns: Column[]): DecodedNod
             .map((id) => opts.find((o) => o.id === id)?.name)
             .filter((v): v is string => typeof v === "string");
     if (fn === "containsOneOf") {
-      if (!values.length) return TAUTOLOGY;
+      if (!ids.length) return TAUTOLOGY;
+      if (!values.length) return OMIT;
       return {
         property: column.name,
         [type]: values.length === 1 ? { contains: values[0] } : { contains_one_of: values },
@@ -236,7 +239,8 @@ function decodeNativeFilterInternal(rawNode: any, columns: Column[]): DecodedNod
       };
     }
     if (fn === "containsAll") {
-      if (!values.length) return TAUTOLOGY;
+      if (!ids.length) return TAUTOLOGY;
+      if (!values.length) return OMIT;
       return {
         property: column.name,
         [type]: values.length === 1 ? { contains: values[0] } : { contains_all: values },
@@ -273,12 +277,12 @@ function decodeNativeFilterInternal(rawNode: any, columns: Column[]): DecodedNod
 /** Decodes AFFiNE's native view filter back to the Notion contract Filter shape. */
 export function decodeNativeFilter(rawNode: any, columns: Column[]): Filter | null {
   const decoded = decodeNativeFilterInternal(rawNode, columns);
-  return decoded === TAUTOLOGY ? null : decoded;
+  return decoded === TAUTOLOGY || decoded === OMIT ? null : decoded;
 }
 
 /** Prunes removed columns and deleted option IDs from AFFiNE's native filter AST while preserving 0.27.5 semantics. */
 export function pruneNativeFilter(rawNode: any, columns: Column[]): any {
-  const pruneNode = (node: any): any | typeof TAUTOLOGY => {
+  const pruneNode = (node: any): any | typeof TAUTOLOGY | typeof OMIT => {
     const p = plain(node);
     if (!p || typeof p !== "object") return p;
     if (p.type === "group") {
@@ -292,23 +296,26 @@ export function pruneNativeFilter(rawNode: any, columns: Column[]): any {
           if (op === "or") return TAUTOLOGY;
           continue;
         }
+        if (next === OMIT) continue;
         kept.push(next);
       }
-      if (!kept.length) return TAUTOLOGY;
+      if (!kept.length) return OMIT;
       return { type: "group", op, conditions: kept };
     }
     if (p.type !== "filter") return p;
     const col = columns.find((c) => c.id === p.left?.name);
-    if (!col) return TAUTOLOGY;
+    if (!col) return OMIT;
     const type = columnType(col);
     const fn = String(p.function ?? "");
-    const optionFns = new Set(["isOneOf", "isNotOneOf", "containsOneOf", "doesNotContainOneOf", "containsAll", "doesNotContainAll"]);
-    if (type && ["select", "status", "multi_select", "people"].includes(type) && optionFns.has(fn)) {
+    const positiveOptionFns = new Set(["isOneOf", "containsOneOf", "containsAll"]);
+    const negativeOptionFns = new Set(["isNotOneOf", "doesNotContainOneOf", "doesNotContainAll"]);
+    if (type && ["select", "status", "multi_select", "people"].includes(type) && (positiveOptionFns.has(fn) || negativeOptionFns.has(fn))) {
       const validIds = new Set(optionsFor(col).map((o) => o.id));
       const arg = p.args?.[0]?.value;
       const ids = Array.isArray(arg) ? arg : arg == null ? [] : [arg];
+      if (!ids.length) return TAUTOLOGY;
       const liveIds = ids.filter((id) => validIds.has(id));
-      if (!liveIds.length) return TAUTOLOGY;
+      if (!liveIds.length) return negativeOptionFns.has(fn) ? TAUTOLOGY : OMIT;
       if (liveIds.length === ids.length) return p;
       return {
         ...p,
@@ -318,12 +325,12 @@ export function pruneNativeFilter(rawNode: any, columns: Column[]): any {
     return p;
   };
   const result = pruneNode(rawNode);
-  return result === TAUTOLOGY ? { type: "group", op: "and", conditions: [] } : result;
+  return result === TAUTOLOGY || result === OMIT ? { type: "group", op: "and", conditions: [] } : result;
 }
 
-/** Prunes removed columns and deleted options from a stored contractFilter (used for mixed non-native relation filters). */
-export function pruneContractFilter(rawFilter: any, columns: Column[]): Filter | null {
-  const prune = (node: any): Filter | typeof TAUTOLOGY | null => {
+/** Migrates a stored contractFilter across schema edits (option renames/deletions and column renames/removals) losslessly. */
+export function migrateContractFilter(rawFilter: any, prevColumns: Column[], nextColumns: Column[]): Filter | null {
+  const migrate = (node: any): Filter | typeof TAUTOLOGY | typeof OMIT | null => {
     const p = plain(node);
     if (!p || typeof p !== "object") return null;
     if (Array.isArray(p.and) || Array.isArray(p.or)) {
@@ -331,44 +338,67 @@ export function pruneContractFilter(rawFilter: any, columns: Column[]): Filter |
       const parts = (p[groupKey] as any[]) ?? [];
       const kept: Filter[] = [];
       for (const child of parts) {
-        const next = prune(child);
+        const next = migrate(child);
         if (next === TAUTOLOGY) {
           if (groupKey === "or") return TAUTOLOGY;
           continue;
         }
-        if (next) kept.push(next);
+        if (next === OMIT || !next) continue;
+        kept.push(next);
       }
-      if (!kept.length) return TAUTOLOGY;
+      if (!kept.length) return OMIT;
       return kept.length === 1 ? kept[0] : { [groupKey]: kept };
     }
-    const col = columns.find((c) => c.id === p.property || c.name === p.property);
-    if (!col) return TAUTOLOGY;
-    const type = columnType(col);
-    const cond = type ? p[type] : null;
-    if (!type || !cond || typeof cond !== "object") return TAUTOLOGY;
+    const prevCol = prevColumns.find((c) => c.id === p.property || c.name === p.property);
+    const nextCol = prevCol
+      ? nextColumns.find((c) => c.id === prevCol.id)
+      : nextColumns.find((c) => c.id === p.property || c.name === p.property);
+    if (!nextCol) return OMIT;
+    const type = columnType(nextCol);
+    const prevType = prevCol ? columnType(prevCol) : type;
+    const cond = (prevType ? p[prevType] : null) ?? (type ? p[type] : null);
+    if (!type || !cond || typeof cond !== "object") return OMIT;
     if (["select", "status", "multi_select", "people"].includes(type)) {
-      const opts = optionsFor(col);
-      const find = (item: any) =>
-        type === "people"
-          ? (opts.find((o) => o.id === item) ?? opts.find((o) => o.name === item))
-          : (opts.find((o) => o.name === item) ?? opts.find((o) => o.id === item));
+      const prevOpts = prevCol ? optionsFor(prevCol) : [];
+      const nextOpts = optionsFor(nextCol);
+      const mapItem = (item: any): string | undefined => {
+        const prevOpt =
+          type === "people"
+            ? (prevOpts.find((o) => o.id === item) ?? prevOpts.find((o) => o.name === item))
+            : (prevOpts.find((o) => o.name === item) ?? prevOpts.find((o) => o.id === item));
+        const nextOpt = prevOpt
+          ? nextOpts.find((o) => o.id === prevOpt.id)
+          : type === "people"
+            ? (nextOpts.find((o) => o.id === item) ?? nextOpts.find((o) => o.name === item))
+            : (nextOpts.find((o) => o.name === item) ?? nextOpts.find((o) => o.id === item));
+        if (!nextOpt) return undefined;
+        return type === "people" ? nextOpt.id : nextOpt.name;
+      };
       const [op, want] = Object.entries(cond)[0] ?? [];
-      if (["is_one_of", "is_not_one_of", "contains_one_of", "does_not_contain_one_of", "contains_all", "does_not_contain_all"].includes(op)) {
+      const positiveListOps = new Set(["is_one_of", "contains_one_of", "contains_all"]);
+      const negativeListOps = new Set(["is_not_one_of", "does_not_contain_one_of", "does_not_contain_all"]);
+      if (positiveListOps.has(op) || negativeListOps.has(op)) {
         const list = Array.isArray(want) ? want : [];
-        const live = list.map(find).filter((o): o is NonNullable<typeof o> => Boolean(o)).map((o) => (type === "people" ? o.id : o.name));
-        if (!live.length) return TAUTOLOGY;
-        return { property: col.name, [type]: { [op]: live } };
+        if (!list.length) return TAUTOLOGY;
+        const live = list.map(mapItem).filter((v): v is string => typeof v === "string");
+        if (!live.length) return negativeListOps.has(op) ? TAUTOLOGY : OMIT;
+        return { property: nextCol.name, [type]: { [op]: live } };
       }
-      if (["equals", "does_not_equal", "contains", "does_not_contain"].includes(op)) {
-        const found = find(want);
-        if (!found) return TAUTOLOGY;
-        return { property: col.name, [type]: { [op]: type === "people" ? found.id : found.name } };
+      if (op === "equals" || op === "contains") {
+        const mapped = mapItem(want);
+        if (mapped === undefined) return OMIT;
+        return { property: nextCol.name, [type]: { [op]: mapped } };
+      }
+      if (op === "does_not_equal" || op === "does_not_contain") {
+        const mapped = mapItem(want);
+        if (mapped === undefined) return TAUTOLOGY;
+        return { property: nextCol.name, [type]: { [op]: mapped } };
       }
     }
-    return { ...p, property: col.name };
+    return { property: nextCol.name, [type]: cond };
   };
-  const res = prune(rawFilter);
-  return res === TAUTOLOGY ? null : res;
+  const res = migrate(rawFilter);
+  return res === TAUTOLOGY || res === OMIT ? null : res;
 }
 
 export function decodeNativeSorts(rawSort: any, columns: Column[]): any[] {

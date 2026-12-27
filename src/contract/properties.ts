@@ -536,7 +536,12 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
           const entries = Object.values(value).filter(
             (e: any) => e && typeof e === "object" && typeof e.id === "string",
           ) as Array<{ id: string; order?: string }>;
-          entries.sort((a, b) => String(a.order ?? "").localeCompare(String(b.order ?? "")));
+          // Match fractional-indexing 3.2.0 strict ASCII code-point order ('0'<'9'<'A'<'Z'<'a'<'z'), not localeCompare.
+          entries.sort((a, b) => {
+            const ao = String(a.order ?? "");
+            const bo = String(b.order ?? "");
+            return ao < bo ? -1 : ao > bo ? 1 : 0;
+          });
           return entries.map((e) => `file://${e.id}`);
         }
         if (typeof value !== "string") return value ?? [];
@@ -560,7 +565,25 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
             : { ref: item, name: item }
           : item,
       );
-      const orderKey = (index: number) => `a${index.toString(36).padStart(3, "0")}`;
+      // Generate valid fractional-indexing 3.2.0 base-62 order keys ("a0", "a1", ..., "az", "b00", ...)
+      // with no trailing zeros in the fractional part so AFFiNE 0.27.5 can append attachments natively.
+      const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+      const orderKey = (index: number) => {
+        let rem = index;
+        let width = 1;
+        let capacity = 62;
+        while (rem >= capacity) {
+          rem -= capacity;
+          width++;
+          capacity *= 62;
+        }
+        let digits = "";
+        for (let i = 0; i < width; i++) {
+          digits = BASE62[rem % 62] + digits;
+          rem = Math.floor(rem / 62);
+        }
+        return String.fromCharCode(96 + width) + digits;
+      };
       const nativeValue: Record<string, { id: string; name: string; mime?: string; order: string }> = {};
       let orderIndex = 0;
       for (const entry of entries) {

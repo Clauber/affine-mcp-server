@@ -640,23 +640,24 @@ async function missingDualBacklinkIds(
   }
   const reverseCol = columnsOf(targetDb.block).find((c) => c.name === dualName && columnType(c) === "relation");
   if (!reverseCol) return [];
+  const targetDbFormattedId = session.format({ kind: "block", docId: targetDb.ref.docId, blockId: targetDb.ref.blockId }).id;
+  const targetDbRowIds = new Set(children(targetDb.block));
   const tCells = targetDb.block.get("prop:cells") as Y.Map<any>;
-  const sourceSourceId = pagesById.get(sourceDocId)?.get(sourceIdProp);
   const missing: string[] = [];
   for (const targetDocId of resolvedTargetIds) {
     const targetEntry = pagesById.get(targetDocId);
-    const targetRowId = targetEntry?.get("contractRowId");
-    if (typeof targetRowId !== "string") continue;
+    if (!targetEntry || pageIsTrashed(targetEntry)) continue;
+    if (targetEntry.get("contractParent")?.data_source_id !== targetDbFormattedId) continue;
+    const targetRowId = targetEntry.get("contractRowId");
+    if (typeof targetRowId !== "string" || !targetDbRowIds.has(targetRowId)) continue;
     // Never overwrite a target cell that a user edited natively in AFFiNE.
     if (cellHasNativeEdits(tCells, targetRowId, reverseCol.id)) continue;
     const existingSlots = readPendingSlots(tCells, targetRowId, reverseCol.id);
     if (existingSlots) {
-      const hasBacklink = existingSlots.some(
-        (s) =>
-          (s.kind === "resolved" && s.id === sourceDocId) ||
-          (s.kind === "pending" && typeof sourceSourceId === "string" && s.source_id === sourceSourceId),
-      );
-      if (!hasBacklink) missing.push(targetDocId);
+      // Only treat the backlink as satisfied when a resolved slot links sourceDocId;
+      // a still-pending slot on the reverse side must be resolved in place by syncDualRelationTargets.
+      const hasResolvedBacklink = existingSlots.some((s) => s.kind === "resolved" && s.id === sourceDocId);
+      if (!hasResolvedBacklink) missing.push(targetDocId);
       continue;
     }
     const live = decodeLiveRelationIds(tCells, targetRowId, reverseCol);

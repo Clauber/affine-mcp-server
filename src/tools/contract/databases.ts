@@ -8,7 +8,7 @@ import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from ".
 import { columnType, optionsFor, plain, propertyCodecs, type Column } from "../../contract/properties.js";
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
 import { repairDatabaseRelations } from "../../contract/relations.js";
-import { compileFilter, compileSorts, decodeNativeFilter, pruneContractFilter, pruneNativeFilter } from "../../contract/filters.js";
+import { compileFilter, compileSorts, migrateContractFilter, pruneNativeFilter } from "../../contract/filters.js";
 import {
   buildView,
   viewResult,
@@ -234,27 +234,34 @@ export function registerDatabaseTools(context: ContractContext) {
             }
           }
         }
-        // Prune removed columns and deleted option IDs from saved view filters and sorts so views remain queryable and editable.
+        // Migrate saved view filters across option renames/deletions and column renames/removals while preserving
+        // lossless contract predicates (date.equals, mixed relation filters) and native AFFiNE UI edits.
         const rawFilter = plain(view.get("filter"));
-        if (rawFilter) {
+        const rawContractFilter = plain(view.get("contractFilter"));
+        let contractFilterActive = false;
+        if (rawContractFilter != null) {
+          try {
+            contractFilterActive = same(rawFilter, compileFilter(rawContractFilter, old).native());
+          } catch {
+            contractFilterActive = false;
+          }
+        }
+        if (contractFilterActive) {
+          const nextContract = migrateContractFilter(rawContractFilter, old, columns);
+          const nextNative = nextContract
+            ? compileFilter(nextContract, columns).native()
+            : { type: "group", op: "and", conditions: [] };
+          if (!same(nextContract, rawContractFilter)) {
+            view.set("contractFilter", nextContract ? yValue(nextContract) : null);
+          }
+          if (!same(nextNative, rawFilter)) {
+            view.set("filter", yValue(nextNative));
+          }
+        } else if (rawFilter) {
           const prunedFilter = pruneNativeFilter(rawFilter, columns);
           if (!same(prunedFilter, rawFilter)) {
             view.set("filter", yValue(prunedFilter));
-            const decoded = decodeNativeFilter(prunedFilter, columns);
-            view.set("contractFilter", decoded ? yValue(decoded) : null);
-          } else {
-            const rawContractFilter = plain(view.get("contractFilter"));
-            if (rawContractFilter) {
-              try {
-                compileFilter(rawContractFilter, columns);
-              } catch {
-                const hasNativeConds = Array.isArray(rawFilter?.conditions) && rawFilter.conditions.length > 0;
-                const nextContract = hasNativeConds
-                  ? decodeNativeFilter(rawFilter, columns)
-                  : pruneContractFilter(rawContractFilter, columns);
-                view.set("contractFilter", nextContract ? yValue(nextContract) : null);
-              }
-            }
+            if (rawContractFilter != null) view.set("contractFilter", null);
           }
         }
         const rawSort = plain(view.get("sort"));

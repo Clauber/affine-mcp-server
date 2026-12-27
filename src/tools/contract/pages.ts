@@ -270,13 +270,7 @@ export function registerPageTools(context: ContractContext) {
         warnings.push(...layoutColumns(created.loaded.blocks));
         const entry = s.entry(id);
         entry.set("contractParent", { workspace_id: s.workspaceId });
-        let recordedSource: string | undefined;
-        if (plan.page.source_id !== undefined) recordedSource = recordSourceId(s, plan.page.source_id, id);
-        if (batchResolveCache) {
-          batchResolveCache.activePages.set(id, entry);
-          batchResolveCache.allPageIds.add(id);
-          if (recordedSource) batchResolveCache.sourceMap[recordedSource] = id;
-        }
+        if (!dbId && plan.page.source_id !== undefined) recordSourceId(s, plan.page.source_id, id);
         if (plan.page.icon !== undefined) entry.set("contractIcon", plan.page.icon);
         if (plan.page.cover !== undefined) entry.set("contractCover", plan.page.cover);
         if (!db)
@@ -295,7 +289,13 @@ export function registerPageTools(context: ContractContext) {
             rowCodecContext(s, warnings, Boolean(plan.page.source_id), batchResolveCache),
           );
           warnUnreferencedAttachments(created.loaded.blocks, columns, finalEncoded, warnings);
-          await linkRow(s, dbId, id, finalEncoded, warnings);
+          await linkRow(s, dbId, id, finalEncoded, warnings, plan.page.source_id);
+          if (batchResolveCache) {
+            batchResolveCache.activePages.set(id, entry);
+            batchResolveCache.allPageIds.add(id);
+            const recordedSource = entry.get(sourceIdProp);
+            if (typeof recordedSource === "string") batchResolveCache.sourceMap[recordedSource] = id;
+          }
         } else if (a.parent.page_id) await linkToPage(s, s.pageRef(a.parent.page_id).docId, id);
         pages.push({
           ...s.format({ kind: "page", docId: id }),
@@ -393,6 +393,14 @@ export function registerPageTools(context: ContractContext) {
         () => readIncomingLinks(s.socket, s.workspaceId, ref.docId, { pageIds: s.pages().map((p) => p.get("id")), open: s.loaded }),
         write,
       );
+    let crossDocUpdateOps:
+      | {
+          dbDocId: string;
+          cells: Y.Map<any>;
+          rowId: string;
+          ops: Array<{ col: ReturnType<typeof columnsOf>[number]; prevIds: string[]; resolvedIds: string[]; removedIds: string[] }>;
+        }
+      | undefined;
     switch (a.command) {
       case "update_properties": {
         if (!a.properties || typeof a.properties !== "object") invalid("properties is required.");
@@ -411,6 +419,7 @@ export function registerPageTools(context: ContractContext) {
               rowCodecContext(s, warnings, Boolean(a.source_id || entry.get(sourceIdProp))),
             );
           warnUnreferencedAttachments(loaded.blocks, columns, encoded, warnings);
+          const pendingCrossOps: Array<{ col: (typeof columns)[number]; prevIds: string[]; resolvedIds: string[]; removedIds: string[] }> = [];
           for (const c of columns)
             if (encoded[c.id] !== undefined) {
               const prevIds =
@@ -427,14 +436,27 @@ export function registerPageTools(context: ContractContext) {
                 const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
                   .map((x: any) => x?.id)
                   .filter((x: any): x is string => typeof x === "string");
-                const synced = await syncDualRelationTargets(s, c, ref.docId, prevIds, resolvedIds, dirtyDocs, warnings);
-                if (!synced) {
-                  const resolvedSet = new Set(resolvedIds);
-                  const removedIds = prevIds.filter((id) => !resolvedSet.has(id));
+                const resolvedSet = new Set(resolvedIds);
+                const removedIds = prevIds.filter((id) => !resolvedSet.has(id));
+                let targetDocId: string | undefined;
+                try {
+                  targetDocId = c.data.relationTarget ? s.ref(c.data.relationTarget).docId : undefined;
+                } catch {
+                  targetDocId = undefined;
+                }
+                if (targetDocId === dbRef.docId) {
+                  const synced = await syncDualRelationTargets(s, c, ref.docId, prevIds, resolvedIds, dirtyDocs, warnings);
+                  if (!synced) setDualSyncPending(cells, rowId, c.id, { add_ids: resolvedIds, remove_ids: removedIds });
+                } else if (resolvedIds.length || removedIds.length) {
+                  // Two-phase WAL for cross-doc dual updates: commit forward db with pending marker first.
                   setDualSyncPending(cells, rowId, c.id, { add_ids: resolvedIds, remove_ids: removedIds });
+                  pendingCrossOps.push({ col: c, prevIds, resolvedIds, removedIds });
                 }
               }
             }
+          if (pendingCrossOps.length) {
+            crossDocUpdateOps = { dbDocId: dbRef.docId, cells, rowId, ops: pendingCrossOps };
+          }
           dirtyDocs.add(dbRef.docId);
         } else {
           const props = { ...(entry.get("contractProperties") ?? {}) };
@@ -562,14 +584,22 @@ export function registerPageTools(context: ContractContext) {
         invalid("Unknown update command.");
     }
     dirtyDocs.add(ref.docId);
-    const parentDbDocId = entry.get("contractParent")?.data_source_id
-      ? s.ref(entry.get("contractParent").data_source_id).docId
-      : undefined;
-    // Save reverse/other docs before the row's parent database and page doc so failed reverse saves
-    // do not persist an unbacked forward link.
-    for (const docId of dirtyDocs) if (docId !== parentDbDocId && docId !== ref.docId) await s.save(docId);
-    if (parentDbDocId && parentDbDocId !== ref.docId && dirtyDocs.has(parentDbDocId)) await s.save(parentDbDocId);
-    if (dirtyDocs.has(ref.docId)) await s.save(ref.docId);
+    for (const docId of dirtyDocs) await s.save(docId);
+    if (crossDocUpdateOps) {
+      const reverseDirtyDocs = new Set<string>();
+      const syncedCols: ReturnType<typeof columnsOf> = [];
+      for (const op of crossDocUpdateOps.ops) {
+        const synced = await syncDualRelationTargets(s, op.col, ref.docId, op.prevIds, op.resolvedIds, reverseDirtyDocs, warnings);
+        if (synced) syncedCols.push(op.col);
+      }
+      for (const revDocId of reverseDirtyDocs) {
+        if (revDocId !== crossDocUpdateOps.dbDocId) await s.save(revDocId);
+      }
+      if (syncedCols.length) {
+        for (const col of syncedCols) setDualSyncPending(crossDocUpdateOps.cells, crossDocUpdateOps.rowId, col.id, undefined);
+        await s.save(crossDocUpdateOps.dbDocId);
+      }
+    }
     return { page_id: ref.docId, ...(repaired ? { repaired } : {}), warnings };
   };
   tools.registerTool(

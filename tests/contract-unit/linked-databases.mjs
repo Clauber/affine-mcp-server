@@ -209,8 +209,8 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.ok(warnings.some((w) => w.code === "file_external_url_not_stored"));
   const stored = propertyCodecs.files.store(encoded);
   assert.deepEqual(stored.value, {
-    "blob-hero": { id: "blob-hero", name: "hero.png", mime: "image/png", order: "a000" },
-    "blob-pdf": { id: "blob-pdf", name: "spec.pdf", mime: "application/pdf", order: "a001" },
+    "blob-hero": { id: "blob-hero", name: "hero.png", mime: "image/png", order: "a0" },
+    "blob-pdf": { id: "blob-pdf", name: "spec.pdf", mime: "application/pdf", order: "a1" },
   });
   assert.deepEqual(stored.contractValue, ["file://blob-hero", "file://blob-pdf", "https://example.com/ext.png"]);
   // Decode directly from native attachment value (as if UI edited it)
@@ -1914,11 +1914,12 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   );
   attach(host.blocks, ensureNote(host.blocks), sepFwdDb);
 
-  // 14.1a: linkRow saves reverse doc BEFORE forward doc, so failing reverse save aborts BEFORE forward doc saves!
+  // 14.1a: Two-phase WAL: failing the FORWARD database save touches NO reverse doc and commits NO metadata!
   const savedDocsOrder = [];
+  const sepRevCells = sepRevDb.get("prop:cells");
   session.save = async (docId) => {
     savedDocsOrder.push(docId);
-    if (docId === sepRevDocId) throw new Error("simulated reverse save failure");
+    if (docId === hostId) throw new Error("simulated forward save failure");
   };
   await assert.rejects(
     () =>
@@ -1935,23 +1936,94 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
         },
         [],
       ),
+    /simulated forward save failure/,
+  );
+  assert.deepEqual(savedDocsOrder, [hostId], "forward doc must be attempted before reverse doc");
+  assert.deepEqual(
+    decodeProperty(readCell(sepRevCells, "sep-rev-row-1", sepRevBackCol), sepRevBackCol).relation,
+    [],
+    "reverse doc must not receive a backlink when forward save fails",
+  );
+
+  // 14.1b: Succeeding forward save then failing reverse save leaves contractDualSyncPending persisted on forward doc,
+  // and repair_relations recovers the missing backlink and is idempotent on repeat run!
+  const sepFwdRowDocId2 = "33333333-cccc-4ccc-8ccc-333333333313";
+  session.addPage(sepFwdRowDocId2, "Separate Forward Row 2");
+  const savedDocsOrder2 = [];
+  session.save = async (docId) => {
+    savedDocsOrder2.push(docId);
+    if (docId === sepRevDocId) throw new Error("simulated reverse save failure");
+  };
+  await assert.rejects(
+    () =>
+      linkRow(
+        session,
+        `${hostId}:sep-fwd-db`,
+        sepFwdRowDocId2,
+        {
+          [sepFwdCol.id]: {
+            resolved: [{ id: sepRevTargetDocId }],
+            slots: [{ kind: "resolved", id: sepRevTargetDocId, direct_doc_id: true }],
+            hasPending: false,
+          },
+        },
+        [],
+      ),
     /simulated reverse save failure/,
   );
-  assert.deepEqual(savedDocsOrder, [sepRevDocId], "reverse doc must save before forward doc");
+  assert.deepEqual(savedDocsOrder2, [hostId, sepRevDocId]);
   session.save = async () => {};
-
-  // 14.1b: Even if forward doc was persisted without its reverse backlink (e.g., crash / reverted reverse doc),
-  // repairDatabaseRelations recovers the missing backlink and is idempotent on repeat run!
-  const sepRevCells = sepRevDb.get("prop:cells");
-  sepRevCells.delete("sep-rev-row-1"); // simulate fresh session where reverse doc save never landed
+  // Simulate reopening fresh session where forward doc saved (row 2 only; drop unsaved row 1) and reverse doc did NOT save:
+  const sepFwdChildren = sepFwdDb.get("sys:children");
+  sepFwdChildren.delete(0, 1); // drop unsaved row 1
+  sepRevCells.delete("sep-rev-row-1"); // reverse doc save had failed
   const recRun1 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
   assert.equal(recRun1.repairedRows, 1);
   assert.deepEqual(
     decodeProperty(readCell(sepRevCells, "sep-rev-row-1", sepRevBackCol), sepRevBackCol).relation,
-    [{ id: sepFwdRowDocId }],
+    [{ id: sepFwdRowDocId2 }],
   );
   const recRun2 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
   assert.equal(recRun2.repairedRows, 0);
+
+  // 14.1c (Sol review Findings 4 & 5):
+  // - Finding 4: Repair resolves a matching still-pending source-ID slot on the reverse side (does not skip it!)
+  const f4SrcId = "eeee1111222233334444555566667777";
+  recordSourceId(session, f4SrcId, sepFwdRowDocId2);
+  setCell(
+    sepRevCells,
+    "sep-rev-row-1",
+    sepRevBackCol,
+    { resolved: [], slots: [{ kind: "pending", source_id: normalizeSourceId(f4SrcId) }], hasPending: true },
+  );
+  const f4Rep = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
+  assert.equal(f4Rep.repairedRows, 1, "repair must resolve still-pending reverse backlink slot");
+  assert.deepEqual(
+    decodeProperty(readCell(sepRevCells, "sep-rev-row-1", sepRevBackCol), sepRevBackCol).relation,
+    [{ id: sepFwdRowDocId2 }],
+  );
+  // - Finding 5: Target row belonging to a DIFFERENT database (even on the SAME host doc!) must NOT trigger repeated repaired_rows: 1!
+  const otherDbTargetDoc = "33333333-cccc-4ccc-8ccc-333333333314";
+  session.addPage(otherDbTargetDoc, "Row In Different DB On Same Host");
+  const siblingOtherDb = newBlock("affine:database", { title: textValue("SiblingDB"), columns: [titleCol], cells: {}, views: [] }, "sep-sibling-db");
+  attach(sepRevLoaded.blocks, ensureNote(sepRevLoaded.blocks), siblingOtherDb);
+  const siblingOtherRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "sep-sibling-row-99");
+  siblingOtherRow.set("prop:contractDocId", otherDbTargetDoc);
+  attach(sepRevLoaded.blocks, siblingOtherDb, siblingOtherRow);
+  session.entry(otherDbTargetDoc).set("contractParent", { data_source_id: `${sepRevDocId}:sep-sibling-db` });
+  session.entry(otherDbTargetDoc).set("contractRowId", "sep-sibling-row-99");
+  const crossDbRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "sep-fwd-cross-row");
+  crossDbRow.set("prop:contractDocId", sepFwdRowDocId);
+  attach(host.blocks, sepFwdDb, crossDbRow);
+  setCell(sepFwdDb.get("prop:cells"), "sep-fwd-cross-row", sepFwdCol, {
+    resolved: [{ id: otherDbTargetDoc }],
+    slots: [{ kind: "resolved", id: otherDbTargetDoc, direct_doc_id: true }],
+    hasPending: false,
+  });
+  const f5Run1 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
+  const f5Run2 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
+  assert.equal(f5Run1.repairedRows, 0, "target row in another DB must not report spurious repair");
+  assert.equal(f5Run2.repairedRows, 0);
 
   // 14.2 (Major 2): Direct relation { id: targetDocId } written while target is trashed restores on repair_relations without source_id!
   const trashedDirectDoc = "33333333-cccc-4ccc-8ccc-333333333304";
@@ -2004,7 +2076,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     update_properties: { State: { options: [{ id: "st-a", name: "A" }] } },
   });
   const fetchedAfterOptDel = await runTool("affine_fetch_view", { view_id: filtViewId });
-  assert.deepEqual(fetchedAfterOptDel.filter, { property: "State", select: { equals: "A" } });
+  assert.deepEqual(fetchedAfterOptDel.filter, { property: "State", select: { is_one_of: ["A"] } });
   await runTool("affine_query_data_source", { view_id: filtViewId });
   await runTool("affine_update_view", { view_id: filtViewId, name: "AOnlyView" });
   // Renaming filtered option A -> A2 keeps the filter referencing A2 by ID!
@@ -2014,13 +2086,334 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   });
   assert.deepEqual((await runTool("affine_fetch_view", { view_id: filtViewId })).filter, {
     property: "State",
-    select: { equals: "A2" },
+    select: { is_one_of: ["A2"] },
   });
   // Restore name A for downstream filter checks below
   await runTool("affine_update_data_source", {
     data_source_id: filtDsId,
     update_properties: { State: { options: [{ id: "st-a", name: "A" }] } },
   });
+
+  // 14.3b (Sol review Finding 2): Before/after row-match verification across schema edits:
+  // - Mixed relation + select: equals delete, is_one_of rename, relation column removal
+  // - Creative Briefs OR(Launch State is_one_of, Brief Status equals Archived) deleting Archived must NOT match Not Launched rows!
+  // - Date equality + select filter deleting an option must keep exact 1-row date match (not widen to 2 rows in 24h window)!
+  const f2MixRel = columnFromInput("Link", { type: "relation", relation: { data_source_id: `${hostId}:target-db` } });
+  const f2MixSel = columnFromInput("Kind", {
+    type: "select",
+    options: [
+      { id: "k-a", name: "Alpha" },
+      { id: "k-b", name: "Beta" },
+      { id: "k-c", name: "Gamma" },
+    ],
+  });
+  const f2MixDate = columnFromInput("Due", { type: "date" });
+  const f2MixDb = newBlock(
+    "affine:database",
+    { title: textValue("MixFiltDB"), columns: [titleCol, f2MixRel, f2MixSel, f2MixDate], cells: {}, views: [] },
+    "mix-filt-db",
+  );
+  attach(host.blocks, ensureNote(host.blocks), f2MixDb);
+  const mixDsId = session.format({ kind: "block", docId: hostId, blockId: "mix-filt-db" }).id;
+  // Seed 3 rows for real before/after affine_query_data_source row-match checks:
+  // Row 1: Alpha, 2026-01-01T00:00:00.000Z (exact midnight match for date.equals "2026-01-01"), linked to r11DocA
+  // Row 2: Alpha, 2026-01-01T12:00:00.000Z (same calendar day, NOT exact midnight — must NOT match date.equals "2026-01-01"!)
+  // Row 3: Gamma, 2026-01-05T00:00:00.000Z (not Alpha, not Beta)
+  const mixCells = f2MixDb.get("prop:cells");
+  const mixRowSpecs = [
+    { id: "mix-r1", docId: "55555555-eeee-4eee-8eee-555555555501", title: "Midnight Alpha", optId: "k-a", date: "2026-01-01", rel: [r11DocA] },
+    { id: "mix-r2", docId: "55555555-eeee-4eee-8eee-555555555502", title: "Noon Alpha", optId: "k-a", date: "2026-01-01T12:00:00.000Z", rel: [r11DocA] },
+    { id: "mix-r3", docId: "55555555-eeee-4eee-8eee-555555555503", title: "Other Gamma", optId: "k-c", date: "2026-01-05", rel: [] },
+  ];
+  for (const spec of mixRowSpecs) {
+    session.addPage(spec.docId, spec.title);
+    const rBlock = newBlock("affine:paragraph", { type: "text", text: textValue("") }, spec.id);
+    attach(host.blocks, f2MixDb, rBlock);
+    rBlock.get("prop:text").applyDelta([{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: spec.docId } } }]);
+    rBlock.set("prop:contractDocId", spec.docId);
+    session.entry(spec.docId).set("contractParent", { data_source_id: mixDsId });
+    session.entry(spec.docId).set("contractRowId", spec.id);
+    setCell(mixCells, spec.id, f2MixSel, spec.optId);
+    setCell(mixCells, spec.id, f2MixDate, { start: spec.date, end: null });
+    setCell(mixCells, spec.id, f2MixRel, {
+      resolved: spec.rel.map((id) => ({ id })),
+      slots: spec.rel.map((id) => ({ kind: "resolved", id, direct_doc_id: true })),
+      hasPending: false,
+    });
+  }
+  // View 1: mixed relation + equals Beta
+  const mixEqView = buildView(f2MixDb, {
+    name: "MixEq",
+    type: "table",
+    filter: {
+      and: [
+        { property: "Link", relation: { contains: r11DocA } },
+        { property: "Kind", select: { equals: "Beta" } },
+      ],
+    },
+  });
+  // View 2: mixed relation + is_one_of [Alpha, Gamma]
+  const mixOneOfView = buildView(f2MixDb, {
+    name: "MixOneOf",
+    type: "table",
+    filter: {
+      and: [
+        { property: "Link", relation: { contains: r11DocA } },
+        { property: "Kind", select: { is_one_of: ["Alpha", "Gamma"] } },
+      ],
+    },
+  });
+  // View 3: native date.equals + select is_one_of [Alpha, Beta]
+  const mixDateView = buildView(f2MixDb, {
+    name: "DateEq",
+    type: "table",
+    filter: {
+      and: [
+        { property: "Kind", select: { is_one_of: ["Alpha", "Beta"] } },
+        { property: "Due", date: { equals: "2026-01-01" } },
+      ],
+    },
+  });
+  // View 4: OR(Kind equals Alpha, Kind equals Beta) — deleting Beta must leave Kind equals Alpha (NOT all 3 rows!)
+  const mixOrView = buildView(f2MixDb, {
+    name: "OrAlphaOrBeta",
+    type: "table",
+    filter: {
+      or: [
+        { property: "Kind", select: { equals: "Alpha" } },
+        { property: "Kind", select: { equals: "Beta" } },
+      ],
+    },
+  });
+  f2MixDb.get("prop:views").push([mixEqView, mixOneOfView, mixDateView, mixOrView]);
+  const mixEqViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixEqView.get("id") }).id;
+  const mixOneOfViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixOneOfView.get("id") }).id;
+  const mixDateViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixDateView.get("id") }).id;
+  const mixOrViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixOrView.get("id") }).id;
+  // Capture BEFORE row matches:
+  const dateBeforeIds = (await runTool("affine_query_data_source", { view_id: mixDateViewId })).results.map((r) => r.id);
+  const orBeforeIds = (await runTool("affine_query_data_source", { view_id: mixOrViewId })).results.map((r) => r.id);
+  assert.deepEqual(dateBeforeIds, ["55555555-eeee-4eee-8eee-555555555501"], "DateEq before must match 1 exact midnight row");
+  assert.deepEqual(orBeforeIds, ["55555555-eeee-4eee-8eee-555555555501", "55555555-eeee-4eee-8eee-555555555502"], "Or before must match 2 Alpha rows");
+  // Delete Beta AND rename Alpha -> Alpha2 in one schema update!
+  await runTool("affine_update_data_source", {
+    data_source_id: mixDsId,
+    update_properties: {
+      Kind: {
+        options: [
+          { id: "k-a", name: "Alpha2" },
+          { id: "k-c", name: "Gamma" },
+        ],
+      },
+    },
+  });
+  // MixEq must drop deleted Beta predicate (leaving only Link)!
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixEqViewId })).filter, {
+    property: "Link",
+    relation: { contains: r11DocA },
+  });
+  // MixOneOf must rename Alpha -> Alpha2 without dropping it!
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixOneOfViewId })).filter, {
+    and: [
+      { property: "Link", relation: { contains: r11DocA } },
+      { property: "Kind", select: { is_one_of: ["Alpha2", "Gamma"] } },
+    ],
+  });
+  // DateEq must preserve date.equals losslessly AND still match the exact same 1 row (NOT 2 rows!)
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixDateViewId })).filter, {
+    and: [
+      { property: "Kind", select: { is_one_of: ["Alpha2"] } },
+      { property: "Due", date: { equals: "2026-01-01" } },
+    ],
+  });
+  const dateAfterIds = (await runTool("affine_query_data_source", { view_id: mixDateViewId })).results.map((r) => r.id);
+  assert.deepEqual(dateAfterIds, dateBeforeIds, "DateEq after deleting Beta must still match exact same 1 midnight row");
+  // OrAlphaOrBeta after deleting Beta must keep Kind equals Alpha2 and match exact same 2 Alpha rows (NEVER Gamma)!
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixOrViewId })).filter, {
+    property: "Kind",
+    select: { equals: "Alpha2" },
+  });
+  const orAfterIds = (await runTool("affine_query_data_source", { view_id: mixOrViewId })).results.map((r) => r.id);
+  assert.deepEqual(orAfterIds, orBeforeIds, "OR view after deleting Beta must keep matching exact same 2 rows, never Gamma");
+  // Removing the relation column from MixOneOf must re-compile native filter so Kind survives on readback and matches all 3 rows!
+  await runTool("affine_update_data_source", {
+    data_source_id: mixDsId,
+    remove_properties: ["Link"],
+    user_confirmed: true,
+  });
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixOneOfViewId })).filter, {
+    property: "Kind",
+    select: { is_one_of: ["Alpha2", "Gamma"] },
+  });
+  assert.equal((await runTool("affine_query_data_source", { view_id: mixOneOfViewId })).results.length, 3);
+
+  // 14.3d: Real persisted-snapshot failure injection for affine_create_pages + linkRow across two separate docs
+  // (verifies ContractSession.save semantics: push doc FIRST, then saveMeta ONLY on push success!).
+  {
+    const persisted = new Map();
+    const snap = (doc) => Y.encodeStateAsUpdate(doc);
+    const makePersistedSession = (failPushDocId) => {
+      const mDoc = new Y.Doc();
+      if (persisted.has(ws)) Y.applyUpdate(mDoc, persisted.get(ws));
+      const mMap = mDoc.getMap("meta");
+      if (!mMap.get("pages")) mMap.set("pages", new Y.Array());
+      const loadedMap = new Map();
+      const s2 = {
+        workspaceId: ws,
+        baseUrl: "http://127.0.0.1:3010",
+        meta: mMap,
+        writeAttempts: 0,
+        warnings: [],
+        ref: (input) => parseContractRef(input, ws),
+        pageRef: (input) => parseContractRef(input, ws),
+        format: (r) => formatContractRef(r, ws, "http://127.0.0.1:3010"),
+        pages: () => mMap.get("pages").toArray(),
+        entry(id) {
+          return mMap.get("pages").toArray().find((p) => p.get("id") === id);
+        },
+        async load(id) {
+          if (!loadedMap.has(id)) {
+            const d = new Y.Doc();
+            if (persisted.has(id)) Y.applyUpdate(d, persisted.get(id));
+            loadedMap.set(id, { doc: d, blocks: d.getMap("blocks") });
+          }
+          return loadedMap.get(id);
+        },
+        async create(title, id = `row-${Math.random().toString(36).slice(2, 10)}`) {
+          const d = new Y.Doc();
+          const blocks = d.getMap("blocks");
+          blocks.set(`root-${id}`, newBlock("affine:page", { title: textValue(title) }, `root-${id}`));
+          const entry = new Y.Map();
+          mMap.get("pages").push([entry]);
+          entry.set("id", id);
+          entry.set("title", title);
+          loadedMap.set(id, { doc: d, blocks });
+          return { id, loaded: loadedMap.get(id) };
+        },
+        async database(input) {
+          const r = parseContractRef(input, ws);
+          const l = await s2.load(r.docId);
+          return { ref: r, loaded: l, block: l.blocks.get(r.blockId) };
+        },
+        async save(docId) {
+          s2.writeAttempts++;
+          if (docId === failPushDocId) throw new Error(`injected transport failure pushing ${docId}`);
+          const l = loadedMap.get(docId);
+          if (l) persisted.set(docId, snap(l.doc));
+          // Match ContractSession.save: saveMeta runs ONLY AFTER doc push succeeds!
+          persisted.set(ws, snap(mDoc));
+        },
+        close() {
+          for (const l of loadedMap.values()) l.doc.destroy();
+          mDoc.destroy();
+        },
+      };
+      return s2;
+    };
+    const fwdHost = "66666666-ffff-4fff-8fff-666666666601";
+    const revHost = "66666666-ffff-4fff-8fff-666666666602";
+    const revTargetDoc = "66666666-ffff-4fff-8fff-666666666603";
+    const seed = makePersistedSession(null);
+    const { loaded: fwdL } = await seed.create("FwdHost", fwdHost);
+    const { loaded: revL } = await seed.create("RevHost", revHost);
+    await seed.create("RevTarget", revTargetDoc);
+    const tCol = columnFromInput("Name", { type: "title" });
+    const fCol = columnFromInput("Target", { type: "relation", relation: { data_source_id: `${revHost}:rdb`, dual_property_name: "Back" } });
+    const bCol = columnFromInput("Back", { type: "relation", relation: { data_source_id: `${fwdHost}:fdb`, dual_property_name: "Target" } });
+    const fDb = newBlock("affine:database", { title: textValue("FDB"), columns: [tCol, fCol], cells: {}, views: [] }, "fdb");
+    const rDb = newBlock("affine:database", { title: textValue("RDB"), columns: [tCol, bCol], cells: {}, views: [] }, "rdb");
+    attach(fwdL.blocks, ensureNote(fwdL.blocks), fDb);
+    attach(revL.blocks, ensureNote(revL.blocks), rDb);
+    const rRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "rrow-1");
+    rRow.set("prop:contractDocId", revTargetDoc);
+    attach(revL.blocks, rDb, rRow);
+    seed.entry(revTargetDoc).set("contractParent", { data_source_id: `${revHost}:rdb` });
+    seed.entry(revTargetDoc).set("contractRowId", "rrow-1");
+    await seed.save(fwdHost);
+    await seed.save(revHost);
+    await seed.save(revTargetDoc);
+    seed.close();
+
+    const runWith = async (sInst, toolName, args) => {
+      const prev = ContractSession.open;
+      ContractSession.open = async () => sInst;
+      try {
+        const res = await registered.get(toolName)(args);
+        return { isError: res.isError === true, payload: res.structuredContent ?? JSON.parse(res.content[0].text) };
+      } finally {
+        ContractSession.open = prev;
+      }
+    };
+
+    const walSrc = "7777777788889999aaaabbbbcccc0001";
+    // Cut 1: Fail FORWARD database save during affine_create_pages -> reopen fresh session!
+    const cut1 = makePersistedSession(fwdHost);
+    const cut1Res = await runWith(cut1, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{ source_id: walSrc, properties: { Name: { title: [{ text: { content: "WAL Row" } }] }, Target: { relation: [{ id: revTargetDoc }] } } }],
+    });
+    assert.equal(cut1Res.isError, false, `cut1 must report partial_write cleanly: ${JSON.stringify(cut1Res.payload)}`);
+    assert.ok(cut1Res.payload.warnings?.some((w) => w.code === "partial_write"));
+    cut1.close();
+    // Reopen fresh session: reverse DB has NO backlink, forward DB has NO row, source_id is NOT mapped, and retry SUCCEEDS!
+    const afterCut1 = makePersistedSession(null);
+    const rDbAfter1 = await afterCut1.database(`${revHost}:rdb`);
+    assert.deepEqual(decodeProperty(readCell(rDbAfter1.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, []);
+    const fDbAfter1 = await afterCut1.database(`${fwdHost}:fdb`);
+    assert.equal(fDbAfter1.block.get("sys:children").length, 0);
+    assert.equal(readSourceIdMap(afterCut1)[normalizeSourceId(walSrc)], undefined);
+    afterCut1.close();
+
+    // Cut 2: Retry same source_id! Now forward save SUCCEEDS, and fail REVERSE database save!
+    const cut2 = makePersistedSession(revHost);
+    const cut2Res = await runWith(cut2, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{ source_id: walSrc, properties: { Name: { title: [{ text: { content: "WAL Row" } }] }, Target: { relation: [{ id: revTargetDoc }] } } }],
+    });
+    assert.equal(cut2Res.isError, false, `retry after forward fail must not validation_error: ${JSON.stringify(cut2Res.payload)}`);
+    assert.ok(cut2Res.payload.warnings?.some((w) => w.code === "partial_write"));
+    const createdWalDocId = cut2Res.payload.pages[0].id;
+    cut2.close();
+    // Reopen fresh session: forward row + link persisted, backlink absent, and repair_relations recovers it cleanly!
+    const afterCut2 = makePersistedSession(null);
+    const rDbBeforeRep = await afterCut2.database(`${revHost}:rdb`);
+    assert.deepEqual(decodeProperty(readCell(rDbBeforeRep.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, []);
+    const rep1 = await runWith(afterCut2, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
+    assert.equal(rep1.isError, false);
+    assert.equal(rep1.payload.repaired_rows, 1);
+    afterCut2.close();
+    // Reopen fresh session again: backlink persisted and repeat repair is idempotent (0)!
+    const verify = makePersistedSession(null);
+    const rDbFinal = await verify.database(`${revHost}:rdb`);
+    assert.deepEqual(decodeProperty(readCell(rDbFinal.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, [{ id: createdWalDocId }]);
+    const rep2 = await runWith(verify, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
+    assert.equal(rep2.payload.repaired_rows, 0);
+    verify.close();
+  }
+
+  // 14.3c (Sol review Finding 3): Attachment order keys must be valid fractional-indexing 3.2.0 keys ("a0", "a1", ..., "az", "b00")
+  // with NO trailing zeros in fractional part, and readback must sort by strict ASCII code-point order ('Z' < 'a')!
+  const { propertyCodecs } = await import("../../dist/contract/properties.js");
+  const manyFiles = Array.from({ length: 65 }, (_, i) => ({ ref: `file://k${i}`, key: `k${i}`, name: `f${i}.png`, mime: "image/png" }));
+  const storedFiles = propertyCodecs.files.store(manyFiles).value;
+  assert.equal(storedFiles.k0.order, "a0");
+  assert.equal(storedFiles.k1.order, "a1");
+  assert.equal(storedFiles.k10.order, "aA");
+  assert.equal(storedFiles.k35.order, "aZ");
+  assert.equal(storedFiles.k36.order, "aa");
+  assert.equal(storedFiles.k61.order, "az");
+  assert.equal(storedFiles.k62.order, "b00");
+  assert.equal(storedFiles.k64.order, "b02");
+  // Verify strict code-point decode ordering ('aZ' precedes 'aa', whereas localeCompare puts 'aa' before 'aZ'!)
+  const decodedFiles = propertyCodecs.files.decode(
+    {
+      second: { id: "second", name: "b.png", order: "aa" },
+      first: { id: "first", name: "a.png", order: "aZ" },
+    },
+    columnFromInput("OrderFiles", { type: "files" }),
+    {},
+  );
+  assert.deepEqual(decodedFiles, ["file://first", "file://second"]);
 
   // 14.4 (Major 4): Native containsAll / doesNotContainAll preserve AND semantics, and empty operand lists match AFFiNE 0.27.5 unrestricted semantics!
   const tagsCol = columnFromInput("Tags", {

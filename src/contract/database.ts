@@ -23,7 +23,7 @@ import {
 } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
 import { droppedState, nativeSnapshot } from "./nativeState.js";
-import { syncDualRelationTargets, setDualSyncPending } from "./relations.js";
+import { recordSourceId, syncDualRelationTargets, setDualSyncPending } from "./relations.js";
 import { isDeepStrictEqual as same } from "node:util";
 export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
   const row = cells?.get(rowId),
@@ -103,6 +103,7 @@ export async function linkRow(
   docId: string,
   encoded: Record<string, any>,
   warnings: Warning[] = [],
+  sourceId?: string,
 ) {
   const { ref, loaded, block } = await session.database(input),
     columns = columnsOf(block),
@@ -116,7 +117,8 @@ export async function linkRow(
   const cells = block.get("prop:cells") as Y.Map<any>;
   const uniqueNumber = Number(block.get("prop:contractUniqueCounter") ?? 0) + 1;
   block.set("prop:contractUniqueCounter", uniqueNumber);
-  const dirtyDocs = new Set<string>([ref.docId]);
+  const sameDocDirty = new Set<string>([ref.docId]);
+  const crossDocDualOps: Array<{ col: Column; resolvedIds: string[] }> = [];
   for (const c of columns) {
     if (columnType(c) === "unique_id") setCell(cells, rowId, c, uniqueNumber);
     else if (encoded[c.id] !== undefined) {
@@ -126,21 +128,51 @@ export async function linkRow(
         const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
           .map((x: any) => x?.id)
           .filter((x: any): x is string => typeof x === "string");
-        const synced = await syncDualRelationTargets(session, c, docId, [], resolvedIds, dirtyDocs, warnings);
-        if (!synced && resolvedIds.length) {
-          setDualSyncPending(cells, rowId, c.id, { add_ids: resolvedIds, remove_ids: [] });
+        if (resolvedIds.length) {
+          let targetDocId: string | undefined;
+          try {
+            targetDocId = c.data.relationTarget ? session.ref(c.data.relationTarget).docId : undefined;
+          } catch {
+            targetDocId = undefined;
+          }
+          if (targetDocId === ref.docId) {
+            const synced = await syncDualRelationTargets(session, c, docId, [], resolvedIds, sameDocDirty, warnings);
+            if (!synced) setDualSyncPending(cells, rowId, c.id, { add_ids: resolvedIds, remove_ids: [] });
+          } else {
+            // Two-phase WAL for cross-doc dual links: persist forward row + pending marker first,
+            // then write and save reverse docs, then clear the pending marker.
+            setDualSyncPending(cells, rowId, c.id, { add_ids: resolvedIds, remove_ids: [] });
+            crossDocDualOps.push({ col: c, resolvedIds });
+          }
         }
       }
     }
   }
+  // Stage metadata mutations immediately before saving ref.docId so ContractSession.save(ref.docId)
+  // only flushes contractParent, contractRowId, and source_id to workspace metadata if the forward
+  // database push itself succeeds.
   if (encoded[title.id]) session.entry(docId).set("title", richText(encoded[title.id]));
   const dbId = session.format({ kind: "block", docId: ref.docId, blockId: ref.blockId }).id;
   session.entry(docId).set("contractParent", { data_source_id: dbId });
   session.entry(docId).set("contractRowId", rowId);
-  // Save reverse/target docs before the forward database doc so a failed reverse save never persists
-  // an unbacked forward link without its reverse entry.
-  for (const dirtyDocId of dirtyDocs) if (dirtyDocId !== ref.docId) await session.save(dirtyDocId);
-  if (dirtyDocs.has(ref.docId)) await session.save(ref.docId);
+  if (sourceId !== undefined) recordSourceId(session, sourceId, docId);
+  await session.save(ref.docId);
+
+  if (crossDocDualOps.length) {
+    const reverseDirtyDocs = new Set<string>();
+    const syncedCols: Column[] = [];
+    for (const op of crossDocDualOps) {
+      const synced = await syncDualRelationTargets(session, op.col, docId, [], op.resolvedIds, reverseDirtyDocs, warnings);
+      if (synced) syncedCols.push(op.col);
+    }
+    for (const revDocId of reverseDirtyDocs) {
+      if (revDocId !== ref.docId) await session.save(revDocId);
+    }
+    if (syncedCols.length) {
+      for (const col of syncedCols) setDualSyncPending(cells, rowId, col.id, undefined);
+      await session.save(ref.docId);
+    }
+  }
 }
 
 const visibleText = (text: string) => text.replace(/[\u200b-\u200d\ufeff]/g, "").trim();
