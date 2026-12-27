@@ -9,6 +9,7 @@ An agent reads a database schema, queries rows with filters and sorts, creates r
 - `C17-create_database`, `C18-update_data_source`, `C19-query_data_source` (two-level and/or filter, sort), `C20-list_views`, `C21-fetch_view`, `C22-create_view`, `C23-update_view` (partial update).
 - `E04-validation_error-unknown-option` never creates a select option implicitly. `E06-validation_error-view-types` rejects list, calendar, gallery and timeline.
 - `P01-option-ids-preserved`, `P02-add-properties-isolated`, `G01-pagination`.
+- `W68-linked-row-reference-title-update` (in `verify.sh regressions`, AEK-427) verifies that writing a linked row's own native `LinkedPage` reference delta back in `cells.Title` succeeds through both `update_database_row` and `update_database_rows` while preserving the reference and linked document title, and that empty/whitespace titles and mismatched `LinkedPage` title references are refused with nothing written.
 
 ## How to get to it (user POV)
 

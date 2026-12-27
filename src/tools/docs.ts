@@ -10520,19 +10520,33 @@ export function registerDocTools(
     }
 
     // A linked row's text is its LinkedPage reference, and AFFiNE shows the linked doc's title there,
-    // so a title write renames that doc instead of replacing the reference with plain text.
+    // so a plain-text title write renames that doc instead of replacing the reference. Writing back
+    // the row's own LinkedPage reference delta keeps the reference without triggering an empty rename,
+    // while retargeting a linked row requires explicit linkedDocId.
+    const normalizedTitleDeltas = Array.isArray(titleValue) ? normalizeLinkedPageReferenceDeltas(titleValue) : null;
+    const titleLinkedDocIds = normalizedTitleDeltas ? readReferencedText(normalizedTitleDeltas).linkedDocIds : [];
     const linkedDocId = row.linkedDocId || readReferencedText(rowBlock.get("prop:text")).linkedDocIds[0] || null;
-    const linkedTitle = titleValue === null
+    const titleHasLinkedPageRef = titleLinkedDocIds.length > 0;
+    if (linkedDocId && titleHasLinkedPageRef) {
+      const matchesLinkedTarget =
+        normalizedTitleDeltas!.length === 1 &&
+        titleLinkedDocIds.length === 1 &&
+        titleLinkedDocIds[0] === linkedDocId;
+      if (!matchesLinkedTarget) {
+        throw new Error(`Row '${row.rowBlockId}' links to document ${linkedDocId}; pass linkedDocId to relink instead of changing the LinkedPage reference in the title cell.`);
+      }
+    }
+    const linkedTitle = titleValue === null || titleHasLinkedPageRef
       ? ""
-      : (typeof titleValue === "string" ? titleValue : titleValue.map(delta => delta.insert).join("")).trim();
-    if (linkedDocId && titleValue !== null && !linkedTitle) {
+      : (typeof titleValue === "string" ? titleValue : normalizedTitleDeltas!.map(delta => delta.insert).join("")).trim();
+    if (linkedDocId && titleValue !== null && !titleHasLinkedPageRef && !linkedTitle) {
       throw new Error(`Row '${row.rowBlockId}' shows the title of document ${linkedDocId}, which cannot be empty; nothing was written. Pass a non-empty title.`);
     }
 
     if (row.linkedDocId) {
       rowBlock.set("prop:text", makeLinkedDocText(row.linkedDocId));
-    } else if (titleValue !== null && !linkedDocId) {
-      rowBlock.set("prop:text", makeText(titleValue));
+    } else if (titleValue !== null && (titleHasLinkedPageRef || !linkedDocId)) {
+      rowBlock.set("prop:text", makeText(normalizedTitleDeltas ?? titleValue));
     }
     return linkedDocId && linkedTitle ? { rowBlockId: row.rowBlockId, linkedDocId, linkedTitle } : null;
   }
