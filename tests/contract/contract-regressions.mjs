@@ -5,6 +5,7 @@
 //
 //   set -a; . /path/to/affine.env; set +a
 //   AFFINE_MCP_ENTRY=dist/index.js RECEIPTS_DIR=/tmp/receipts node tests/contract/contract-regressions.mjs
+import { isDeepStrictEqual } from "node:util";
 import { FILE_REF, SHAPES, collectAll, createRun, freshWorkspaceServer, pngBytes, postMultipart, writeValue } from "./harness.mjs";
 
 const run = createRun("regressions");
@@ -890,12 +891,12 @@ await run.check("W67-table-header-deltas-and-rejected-linkedpage", "append_block
 
   r.output("tables", { beforeRejected, afterRejected, boldDeltas, plainDeltas, rejected: { isError: rejected.isError, payload: rejected.payload } });
   const expectedUnbolded = [[[{ insert: "Reference" }]], [updatedRef]];
-  r.assert(JSON.stringify(beforeRejected) === JSON.stringify(expectedUnbolded), `explicit unbolded header table mismatch: ${JSON.stringify(beforeRejected)}`);
+  r.assert(isDeepStrictEqual(beforeRejected, expectedUnbolded), `explicit unbolded header table mismatch: ${JSON.stringify(beforeRejected)}`);
   r.assert(beforeRejected?.[1]?.[0]?.[0]?.attributes?.reference?.pageId === targetId, `pre-rejection LinkedPage pageId mismatch: ${JSON.stringify(beforeRejected)}`);
-  r.assert(JSON.stringify(boldDeltas) === JSON.stringify([[[{ insert: "Bold Header", attributes: { bold: true } }]], [[{ insert: "Body" }]]]), `explicit bold header mismatch: ${JSON.stringify(boldDeltas)}`);
-  r.assert(JSON.stringify(plainDeltas) === JSON.stringify([[[{ insert: "Plain Header", attributes: { bold: true } }]], [[{ insert: "Body" }]]]), `plain tableData header mismatch: ${JSON.stringify(plainDeltas)}`);
+  r.assert(isDeepStrictEqual(boldDeltas, [[[{ insert: "Bold Header", attributes: { bold: true } }]], [[{ insert: "Body" }]]]), `explicit bold header mismatch: ${JSON.stringify(boldDeltas)}`);
+  r.assert(isDeepStrictEqual(plainDeltas, [[[{ insert: "Plain Header", attributes: { bold: true } }]], [[{ insert: "Body" }]]]), `plain tableData header mismatch: ${JSON.stringify(plainDeltas)}`);
   r.assert(rejected.isError && /native reference sentinel/.test(JSON.stringify(rejected.payload)), `invalid LinkedPage cell update was not rejected: ${JSON.stringify(rejected.payload)}`);
-  r.assert(JSON.stringify(afterRejected) === JSON.stringify(beforeRejected), `rejected LinkedPage update_table_cell mutated table: ${JSON.stringify(afterRejected)}`);
+  r.assert(isDeepStrictEqual(afterRejected, beforeRejected), `rejected LinkedPage update_table_cell mutated table: ${JSON.stringify(afterRejected)}`);
   r.assert(afterRejected?.[1]?.[0]?.[0]?.attributes?.reference?.pageId === targetId, `post-rejection LinkedPage pageId mismatch: ${JSON.stringify(afterRejected)}`);
 });
 
