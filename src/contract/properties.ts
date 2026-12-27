@@ -161,7 +161,7 @@ const optionId = (v: any, c: Column): string | null => {
     );
   return match.id;
 };
-const optionCodec = (multi: boolean): PropertyCodec => ({
+const optionCodec = (multi: boolean, preferId = false): PropertyCodec => ({
   ...writable(
     multi ? "multi-select" : "select",
     (v, c) =>
@@ -179,8 +179,13 @@ const optionCodec = (multi: boolean): PropertyCodec => ({
   schema: (c) => ({ options: optionsFor(c) }),
   compare: (v) => (multi ? (v ?? []).map((o: any) => o.name ?? o) : (v?.name ?? v)),
   filter: (op, v, c) => {
+    const opts = optionsFor(c);
+    // `people` filters key by user ID first; `select`/`status`/`multi_select` key by option name first so
+    // decoded option names round-trip losslessly even when one option's name collides with another option's ID.
     const findOption = (item: any) =>
-      optionsFor(c).find((o) => o.id === item) ?? optionsFor(c).find((o) => o.name === item);
+      preferId
+        ? (opts.find((o) => o.id === item) ?? opts.find((o) => o.name === item))
+        : (opts.find((o) => o.name === item) ?? opts.find((o) => o.id === item));
     if (op === "is_empty" || op === "is_not_empty")
       return nativeLeaf(c, op === "is_empty" ? "isEmpty" : "isNotEmpty");
     if (!multi && (op === "is_one_of" || op === "is_not_one_of")) {
@@ -337,7 +342,7 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
   },
   phone: { ...stringCodec("rich-text", (s) => s === "" || /^\+?[0-9 ()#.-]{3,}$/.test(s)), contractType: "phone" },
   people: {
-    ...optionCodec(true),
+    ...optionCodec(true, true),
     contractType: "people",
     decode: (v) => (plain(v) ?? []).map((id: string) => ({ object: "user", id })),
     schema: (c) => ({ options: optionsFor(c) }),

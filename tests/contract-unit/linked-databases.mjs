@@ -593,6 +593,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   const {
     validateSourceIdAvailable,
     previousRelationIdsForDualSync,
+    writeRelationCell,
   } = await import("../../dist/contract/relations.js");
   const { trashKey } = await import("../../dist/contract/keys.js");
 
@@ -874,6 +875,128 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     new Set(["target-row-life"]),
   );
   assert.deepEqual(decodeProperty(readCell(tCells, "target-row-life", backCol), backCol).relation, []);
+
+  // 7. Regressions for final re-check findings (reassignment restored-before-repair, reverse-side trash/repair/clear, select/status/multi_select option ID/name collision, single-scan repair)
+  // 7a. Source ID reassigned to B, A restored BEFORE repair -> repair still follows source_id to B!
+  const idSrc2 = "cccccccc111122223333444455555501";
+  const rDocA = "bbbbbbbb-1111-4111-8111-111111111101";
+  const rDocB = "bbbbbbbb-1111-4111-8111-111111111102";
+  session.addPage(rDocA, "RestoreFirst A");
+  session.addPage(rDocB, "RestoreFirst B");
+  recordSourceId(session, idSrc2, rDocA);
+  const rowRestoreFirst = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-restore-first");
+  attach(host.blocks, srcDb, rowRestoreFirst);
+  setCell(
+    cells,
+    "src-row-restore-first",
+    relCol,
+    encodeProperty([{ source_id: idSrc2 }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  session.entry(rDocA).set("trash", true);
+  recordSourceId(session, idSrc2, rDocB);
+  session.entry(rDocA, true).set("trash", false);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-restore-first"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-restore-first", relCol), relCol).relation, [{ id: rDocB }]);
+
+  // 7b. Trash source A -> repair reverse B -> restore A -> clear A -> repair reverse B must NOT resurrect links!
+  const revSrcA = "bbbbbbbb-2222-4222-8222-222222222201";
+  const revTgtB = "bbbbbbbb-2222-4222-8222-222222222202";
+  session.addPage(revSrcA, "RevLife A");
+  session.addPage(revTgtB, "RevLife B");
+  const revSRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-revlife");
+  revSRow.set("prop:contractDocId", revSrcA);
+  attach(host.blocks, srcDb, revSRow);
+  session.entry(revSrcA).set("contractParent", { data_source_id: `${hostId}:src-db` });
+  session.entry(revSrcA).set("contractRowId", "src-row-revlife");
+  const revTRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-revlife");
+  revTRow.set("prop:contractDocId", revTgtB);
+  attach(host.blocks, targetDb, revTRow);
+  session.entry(revTgtB).set("contractParent", { data_source_id: `${hostId}:target-db` });
+  session.entry(revTgtB).set("contractRowId", "target-row-revlife");
+  setCell(cells, "src-row-revlife", relCol, {
+    resolved: [{ id: revTgtB }],
+    slots: [{ kind: "resolved", id: revTgtB, direct_doc_id: true }],
+    hasPending: false,
+  });
+  await syncDualRelationTargets(session, relCol, revSrcA, [], [revTgtB], dirtyDocs, []);
+  // Trash A, repair reverse B, restore A, clear A, repair reverse B
+  session.entry(revSrcA).set("trash", true);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
+    new Set(["target-row-revlife"]),
+  );
+  session.entry(revSrcA, true).set("trash", false);
+  const prevRev = previousRelationIdsForDualSync(session, cells, "src-row-revlife", relCol);
+  setCell(cells, "src-row-revlife", relCol, { resolved: [], slots: [], hasPending: false });
+  await syncDualRelationTargets(session, relCol, revSrcA, prevRev, [], dirtyDocs, []);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
+    new Set(["target-row-revlife"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-revlife", relCol), relCol).relation, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-revlife", backCol), backCol).relation, []);
+
+  // 7c. Native select/status/multi_select option ID/name collision round-trips option A cleanly!
+  for (const kind of ["select", "status", "multi_select"]) {
+    const collideCol = columnFromInput("Col", {
+      type: kind,
+      options: [
+        { id: "opt-a", name: "opt-b" },
+        { id: "opt-b", name: "Beta" },
+      ],
+    });
+    const nativeA = {
+      type: "filter",
+      left: { type: "ref", name: collideCol.id },
+      function: kind === "multi_select" ? "containsOneOf" : "isOneOf",
+      args: [{ type: "literal", value: ["opt-a"] }],
+    };
+    const decodedA = decodeNativeFilter(nativeA, [collideCol]);
+    const recompiledA = compileFilter(decodedA, [collideCol]);
+    assert.deepEqual(recompiledA.native(), nativeA, `${kind} option A collision changed selected option`);
+    const nativeB = {
+      type: "filter",
+      left: { type: "ref", name: collideCol.id },
+      function: kind === "multi_select" ? "containsOneOf" : "isOneOf",
+      args: [{ type: "literal", value: ["opt-b"] }],
+    };
+    const decodedB = decodeNativeFilter(nativeB, [collideCol]);
+    const recompiledB = compileFilter(decodedB, [collideCol]);
+    assert.deepEqual(recompiledB.native(), nativeB, `${kind} option B collision changed selected option`);
+  }
+
+  // 7d. Single-scan repair: repairing 64 pending links calls session.pages() once (O(N), not O(N^2))!
+  let pageScans = 0;
+  const origPages = session.pages;
+  session.pages = () => {
+    pageScans++;
+    return origPages();
+  };
+  const batchRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-batch64");
+  attach(host.blocks, srcDb, batchRow);
+  const pending64 = Array.from({ length: 64 }, (_, i) => ({
+    kind: "pending",
+    source_id: `dddddddd-0000-4000-8000-${String(i).padStart(12, "0")}`,
+  }));
+  writeRelationCell(cells, "src-row-batch64", relCol, pending64);
+  pageScans = 0;
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-batch64"]),
+  );
+  session.pages = origPages;
+  assert.equal(pageScans, 1, `expected 1 workspace page scan for 64 pending links, got ${pageScans}`);
   metaDoc.destroy();
 }
 

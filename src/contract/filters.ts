@@ -41,10 +41,13 @@ function comparable(value: any, type: string): any {
 function optionOperand(column: Column, want: any, type: ContractPropertyType): any {
   const options = optionsFor(column);
   const resolve = (item: any) => {
-    // Prefer exact ID match before display-name match to avoid ID/name collisions.
-    const match = options.find((o) => o.id === item) ?? options.find((o) => o.name === item);
+    // `people` filters key by user ID first; `select`/`status`/`multi_select` key by option name first
+    // so decoded option names round-trip cleanly even if an option's name matches another option's ID.
+    const match =
+      type === "people"
+        ? (options.find((o) => o.id === item) ?? options.find((o) => o.name === item))
+        : (options.find((o) => o.name === item) ?? options.find((o) => o.id === item));
     if (!match) return item;
-    // `people` cells decode as `{ object: "user", id }`, so predicates match user IDs rather than display names.
     return type === "people" ? match.id : match.name;
   };
   return Array.isArray(want) ? want.map(resolve) : resolve(want);
