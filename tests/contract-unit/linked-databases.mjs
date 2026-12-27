@@ -1743,6 +1743,130 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.deepEqual(abcFetched.group_by, { property: abcCol.id, hide_empty: true, sort: "manual", order: ["opt-c", null] });
   await runTool("affine_update_view", { view_id: abcViewId, group_by: abcFetched.group_by });
 
+  // Sol Review Finding 1: stale key appended to stateful-ascending groupProperties + adding option D must stay ascending!
+  const f1Col = columnFromInput("Phase", {
+    type: "select",
+    options: [
+      { id: "p-a", name: "A" },
+      { id: "p-b", name: "B" },
+      { id: "p-c", name: "C" },
+    ],
+  });
+  const f1Db = newBlock("affine:database", { title: textValue("F1"), columns: [titleCol, f1Col], cells: {}, views: [] }, "f1-db");
+  attach(host.blocks, ensureNote(host.blocks), f1Db);
+  const f1View = buildView(f1Db, { name: "Phases", type: "table", group_by: { property: "Phase", sort: "ascending" } });
+  f1Db.get("prop:views").push([f1View]);
+  const f1ViewId = session.format({ kind: "view", docId: hostId, blockId: "f1-db", viewId: f1View.get("id") }).id;
+  const f1DsId = session.format({ kind: "block", docId: hostId, blockId: "f1-db" }).id;
+  f1View.set("groupProperties", yValue([{ key: "p-c", hide: false, manuallyCardSort: ["r1"] }]));
+  await runTool("affine_update_view", { view_id: f1ViewId, group_by: { property: "Phase", sort: "ascending" } });
+  f1View.set("groupProperties", yValue([...plain(f1View.get("groupProperties")), { key: "stale-ghost", hide: false, manuallyCardSort: [] }]));
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: f1ViewId })).group_by, { property: f1Col.id, hide_empty: true, sort: "ascending" });
+  await runTool("affine_update_data_source", {
+    data_source_id: f1DsId,
+    update_properties: { Phase: { options: [{ id: "p-a", name: "A" }, { id: "p-b", name: "B" }, { id: "p-c", name: "C" }, { name: "D" }] } },
+  });
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: f1ViewId })).group_by, { property: f1Col.id, hide_empty: true, sort: "ascending" });
+
+  // Sol Review Finding 2: checkbox defaultKeys ["true", "false"] and numeric option IDs ("20", "1", "c") keep exact AFFiNE 0.27.5 native order!
+  const chkCol = columnFromInput("Done", { type: "checkbox" });
+  const numIdCol = columnFromInput("Rank", {
+    type: "select",
+    options: [
+      { id: "20", name: "Twenty" },
+      { id: "1", name: "One" },
+      { id: "c", name: "See" },
+    ],
+  });
+  const f2Db = newBlock("affine:database", { title: textValue("F2"), columns: [titleCol, chkCol, numIdCol], cells: {}, views: [] }, "f2-db");
+  attach(host.blocks, ensureNote(host.blocks), f2Db);
+  const chkView = buildView(f2Db, { name: "Check", type: "table", group_by: { property: "Done", sort: "ascending" } });
+  const numView = buildView(f2Db, { name: "Rank", type: "table", group_by: { property: "Rank", sort: "ascending" } });
+  f2Db.get("prop:views").push([chkView, numView]);
+  const chkViewId = session.format({ kind: "view", docId: hostId, blockId: "f2-db", viewId: chkView.get("id") }).id;
+  const numViewId = session.format({ kind: "view", docId: hostId, blockId: "f2-db", viewId: numView.get("id") }).id;
+  chkView.set("groupProperties", yValue([{ key: "false", hide: false, manuallyCardSort: ["r1"] }]));
+  await runTool("affine_update_view", { view_id: chkViewId, group_by: { property: "Done", sort: "ascending" } });
+  assert.deepEqual(affineSortGroup(["true", "false"], plain(chkView.get("groupProperties")), false), ["true", "false"]);
+  assert.deepEqual(plain(chkView.get("groupProperties")).find((g) => g.key === "false")?.manuallyCardSort, ["r1"]);
+  await runTool("affine_update_view", { view_id: chkViewId, group_by: { property: "Done", sort: "descending" } });
+  assert.deepEqual(affineSortGroup(["true", "false"], plain(chkView.get("groupProperties")), true), ["false", "true"]);
+  const affineNumericDefaultKeys = Object.keys(Object.fromEntries(["Ungroups", "20", "1", "c"].map((k) => [k, true])));
+  assert.deepEqual(affineNumericDefaultKeys, ["1", "20", "Ungroups", "c"]);
+  numView.set("groupProperties", yValue([{ key: "c", hide: false, manuallyCardSort: ["r2"] }]));
+  await runTool("affine_update_view", { view_id: numViewId, group_by: { property: "Rank", sort: "ascending" } });
+  assert.deepEqual(affineSortGroup(affineNumericDefaultKeys, plain(numView.get("groupProperties")), false), ["1", "20", "Ungroups", "c"]);
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: numViewId })).group_by, { property: numIdCol.id, hide_empty: true, sort: "ascending" });
+
+  // Sol Review Finding 3: explicit manual order [null, "A", "B", "C"] stays manual and survives schema reorder to C/A/B, and 0-option select keeps sort:"manual"!
+  const emptyOptCol = columnFromInput("EmptySel", { type: "select", options: [] });
+  const f3Col = columnFromInput("Lane", {
+    type: "select",
+    options: [
+      { id: "l-a", name: "A" },
+      { id: "l-b", name: "B" },
+      { id: "l-c", name: "C" },
+    ],
+  });
+  const f3Db = newBlock("affine:database", { title: textValue("F3"), columns: [titleCol, f3Col, emptyOptCol], cells: {}, views: [] }, "f3-db");
+  attach(host.blocks, ensureNote(host.blocks), f3Db);
+  const f3View = buildView(f3Db, {
+    name: "ExplicitDefaultManual",
+    type: "table",
+    group_by: { property: "Lane", sort: "manual", order: [null, "A", "B", "C"] },
+  });
+  const emptyManView = buildView(f3Db, {
+    name: "ZeroOptionManual",
+    type: "table",
+    group_by: { property: "EmptySel", sort: "manual" },
+  });
+  f3Db.get("prop:views").push([f3View, emptyManView]);
+  const f3ViewId = session.format({ kind: "view", docId: hostId, blockId: "f3-db", viewId: f3View.get("id") }).id;
+  const f3DsId = session.format({ kind: "block", docId: hostId, blockId: "f3-db" }).id;
+  const emptyManViewId = session.format({ kind: "view", docId: hostId, blockId: "f3-db", viewId: emptyManView.get("id") }).id;
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: f3ViewId })).group_by, {
+    property: f3Col.id,
+    hide_empty: true,
+    sort: "manual",
+    order: [null, "A", "B", "C"],
+  });
+  await runTool("affine_update_data_source", {
+    data_source_id: f3DsId,
+    update_properties: { Lane: { options: [{ id: "l-c", name: "C" }, { id: "l-a", name: "A" }, { id: "l-b", name: "B" }] } },
+  });
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: f3ViewId })).group_by, {
+    property: f3Col.id,
+    hide_empty: true,
+    sort: "manual",
+    order: [null, "A", "B", "C"],
+  });
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: emptyManViewId })).group_by, {
+    property: emptyOptCol.id,
+    hide_empty: true,
+    sort: "manual",
+    order: [null],
+  });
+  await runTool("affine_update_view", { view_id: emptyManViewId, group_by: (await runTool("affine_fetch_view", { view_id: emptyManViewId })).group_by });
+
+  // Sol Review Finding 4 & Minor 1: duplicate option IDs rejected; duplicate external groupProperties deduped; malformed groupProperties: {} repairs cleanly!
+  assert.throws(
+    () => columnFromInput("DupIds", { type: "select", options: [{ id: "dup", name: "A" }, { id: "dup", name: "B" }] }),
+    (e) => e.code === "validation_error",
+  );
+  f3View.set("groupProperties", yValue([
+    { key: "l-a", hide: false, manuallyCardSort: [] },
+    { key: "l-a", hide: false, manuallyCardSort: [] },
+    { key: "Ungroups", hide: false, manuallyCardSort: [] },
+  ]));
+  const dedupedFetch = await runTool("affine_fetch_view", { view_id: f3ViewId });
+  assert.deepEqual(dedupedFetch.group_by.order, ["A", null]);
+  await runTool("affine_update_view", { view_id: f3ViewId, group_by: dedupedFetch.group_by });
+  f3View.set("groupProperties", yValue({}));
+  const malformedFetch = await runTool("affine_fetch_view", { view_id: f3ViewId });
+  assert.deepEqual(malformedFetch.group_by, { property: f3Col.id, hide_empty: true, sort: "ascending" });
+  await runTool("affine_update_view", { view_id: f3ViewId, group_by: malformedFetch.group_by });
+  assert.deepEqual(plain(f3View.get("groupProperties")), []);
+
   // child_page entries in affine_get_block_children expose block_id alongside page id
   const childDocId = "99999999-9999-4999-8999-999999999998";
   session.addPage(childDocId, "Child Subpage");

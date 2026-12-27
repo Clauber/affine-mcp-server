@@ -66,6 +66,7 @@ export function columnFromInput(name: string, spec: any, existing?: Column, warn
       return { id: kept?.id ?? o.id ?? randomUUID(), value: label, color };
     });
     if (new Set(data.options.map((o: any) => o.value)).size !== data.options.length) invalid("Duplicate option names.");
+    if (new Set(data.options.map((o: any) => o.id)).size !== data.options.length) invalid("Duplicate option IDs.");
   }
   if (codec.acceptsOptions) data.options ??= [];
   const target = spec.relation_target ?? spec.relation?.data_source_id ?? spec.relation?.database_id;

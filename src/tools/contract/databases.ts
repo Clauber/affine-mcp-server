@@ -18,6 +18,8 @@ import {
   mergeGroupProperties,
   resetGroupPropertiesOrder,
   isDefaultGroupOrder,
+  liveOptionGroupEntries,
+  hasExplicitManualOrder,
 } from "../../contract/views.js";
 import { paginate } from "../../contract/pagination.js";
 import { invalid, type Warning } from "../../contract/errors.js";
@@ -205,19 +207,27 @@ export function registerDatabaseTools(context: ContractContext) {
           if (!groupedCol) {
             view.set("groupBy", null);
             view.set("groupProperties", yValue([]));
+            view.set("contractGroupOrder", null);
           } else if (propertyCodecs[columnType(groupedCol)!]?.acceptsOptions) {
             const rawGroups = plain(view.get("groupProperties"));
-            if (Array.isArray(rawGroups) && rawGroups.length > 0) {
-              if (isDefaultGroupOrder(rawGroups, prevCol)) {
-                const updated = resetGroupPropertiesOrder(rawGroups, columns, gb.columnId);
-                if (!same(updated, rawGroups)) view.set("groupProperties", yValue(updated));
-              } else {
+            const livePrevGroups = liveOptionGroupEntries(rawGroups, prevCol);
+            const rawContractOrder = plain(view.get("contractGroupOrder"));
+            const explicitManual = hasExplicitManualOrder(rawContractOrder, livePrevGroups, prevCol);
+            if (!explicitManual && livePrevGroups.length > 0 && isDefaultGroupOrder(livePrevGroups, prevCol)) {
+              const updated = resetGroupPropertiesOrder(livePrevGroups, columns, gb.columnId);
+              if (!same(updated, rawGroups)) view.set("groupProperties", yValue(updated));
+              if (rawContractOrder != null) view.set("contractGroupOrder", null);
+            } else {
+              const nextLiveGroups = liveOptionGroupEntries(rawGroups, groupedCol);
+              if (Array.isArray(rawGroups) && !same(nextLiveGroups, rawGroups)) {
+                view.set("groupProperties", yValue(nextLiveGroups));
+              }
+              if (Array.isArray(rawContractOrder)) {
                 const validIds = new Set(optionsFor(groupedCol).map((o) => o.id));
-                const filtered = rawGroups.filter(
-                  (entry: any) => entry?.key === "Ungroups" || validIds.has(entry?.key),
-                );
-                if (filtered.length !== rawGroups.length) {
-                  view.set("groupProperties", yValue(filtered));
+                const nextOrder = rawContractOrder.filter((k: any) => k === "Ungroups" || validIds.has(k));
+                const normalized = nextOrder.length > 0 ? nextOrder : null;
+                if (!same(normalized, rawContractOrder)) {
+                  view.set("contractGroupOrder", normalized ? yValue(normalized) : null);
                 }
               }
             }
@@ -391,7 +401,7 @@ export function registerDatabaseTools(context: ContractContext) {
         name: ["name"],
         filter: ["filter", "contractFilter"],
         sorts: ["sort", "contractSorts"],
-        group_by: regrouped ? ["groupBy", "groupProperties"] : ["groupBy"],
+        group_by: regrouped ? ["groupBy", "groupProperties", "contractGroupOrder"] : ["groupBy"],
       };
       for (const [key, nativeKeys] of Object.entries(fields))
         if (Object.hasOwn(a, key))
@@ -401,27 +411,27 @@ export function registerDatabaseTools(context: ContractContext) {
         const cols = columnsOf(block);
         const colId = plain(next.get("groupBy"))?.columnId;
         const groupedCol = cols.find((c) => c.id === colId);
-        const rawExisting = plain(view.get("groupProperties")) ?? [];
-        const validOptionKeys =
-          groupedCol && propertyCodecs[columnType(groupedCol)!]?.acceptsOptions
-            ? new Set(["Ungroups", ...optionsFor(groupedCol).map((o) => o.id)])
-            : null;
-        const existingGroups = validOptionKeys
-          ? rawExisting.filter((entry: any) => entry && validOptionKeys.has(entry.key))
-          : rawExisting;
-        const nextGroups = plain(next.get("groupProperties")) ?? [];
+        const existingGroups = liveOptionGroupEntries(plain(view.get("groupProperties")), groupedCol);
+        const nextGroups = Array.isArray(plain(next.get("groupProperties"))) ? plain(next.get("groupProperties")) : [];
         if (groupSpec.order !== undefined) {
-          view.set("groupProperties", yValue(mergeGroupProperties(existingGroups, nextGroups)));
+          const mergedGroups = mergeGroupProperties(existingGroups, nextGroups);
+          view.set("groupProperties", yValue(mergedGroups));
+          view.set("contractGroupOrder", yValue(mergedGroups.map((e: any) => e.key)));
         } else if (groupSpec.sort === "manual") {
-          if (existingGroups.length === 0 || isDefaultGroupOrder(existingGroups, groupedCol)) {
-            view.set("groupProperties", yValue(mergeGroupProperties(existingGroups, nextGroups)));
-          }
+          const alreadyManual =
+            hasExplicitManualOrder(plain(view.get("contractGroupOrder")), existingGroups, groupedCol) ||
+            (existingGroups.length > 0 && !isDefaultGroupOrder(existingGroups, groupedCol));
+          const finalGroups = alreadyManual ? existingGroups : mergeGroupProperties(existingGroups, nextGroups);
+          view.set("groupProperties", yValue(finalGroups));
+          view.set("contractGroupOrder", yValue(finalGroups.map((e: any) => e.key)));
         } else if (groupSpec.sort === "ascending" || groupSpec.sort === "descending") {
           view.set("groupProperties", yValue(resetGroupPropertiesOrder(existingGroups, cols, colId)));
+          view.set("contractGroupOrder", null);
         }
       }
-      // Repairs a board an older version wrote without groupProperties, which AFFiNE cannot render.
-      if (!view.has("groupProperties")) view.set("groupProperties", next.get("groupProperties").clone());
+      // Repairs a board an older version wrote without (or with a non-array) groupProperties, which AFFiNE cannot render.
+      if (!Array.isArray(plain(view.get("groupProperties"))))
+        view.set("groupProperties", next.get("groupProperties").clone());
       // Versions before AEK-415 kept group_by in contractGroupBy; groupBy is now the only source.
       view.delete("contractGroupBy");
       if (a.properties !== undefined) {

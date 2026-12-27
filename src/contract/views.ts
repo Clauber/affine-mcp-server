@@ -33,10 +33,40 @@ function effectiveSorts(raw: any, columns?: Column[]) {
   return decodeNativeSorts(storedNative, columns);
 }
 
-function defaultGroupKeys(col?: Column): string[] {
+function asArray(value: any): any[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function dedupeByKey<T extends { key?: any }>(entries: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.key !== "string" || seen.has(entry.key)) continue;
+    seen.add(entry.key);
+    out.push(entry);
+  }
+  return out;
+}
+
+function dedupeStrings(values: any[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of values) {
+    if (typeof value !== "string" || seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+/** Returns AFFiNE 0.27.5's exact default group key order (matching Object.keys(Object.fromEntries(defaultKeys))). */
+export function defaultGroupKeys(col?: Column): string[] {
   const type = col ? columnType(col) : undefined;
-  if (!col || !type || !propertyCodecs[type]?.acceptsOptions) return [];
-  return ["Ungroups", ...optionsFor(col).map((o) => o.id)];
+  if (!col || !type) return [];
+  if (type === "checkbox") return ["true", "false"];
+  if (!propertyCodecs[type]?.acceptsOptions) return [];
+  const raw = ["Ungroups", ...optionsFor(col).map((o) => o.id)];
+  return Object.keys(Object.fromEntries(raw.map((k) => [k, true])));
 }
 
 export function isDefaultGroupOrder(entries: any[], col?: Column): boolean {
@@ -45,22 +75,41 @@ export function isDefaultGroupOrder(entries: any[], col?: Column): boolean {
   return entries.every((entry, i) => entry?.key === defaults[i]);
 }
 
+export function liveOptionGroupEntries(rawEntries: any, col?: Column): any[] {
+  const entries = dedupeByKey(asArray(rawEntries));
+  const type = col ? columnType(col) : undefined;
+  if (!col || !type || !propertyCodecs[type]?.acceptsOptions) return entries;
+  const validIds = new Set(optionsFor(col).map((o) => o.id));
+  return entries.filter((entry) => entry.key === "Ungroups" || validIds.has(entry.key));
+}
+
+export function hasExplicitManualOrder(rawContractOrder: any, liveEntries: any[], col?: Column): boolean {
+  if (!Array.isArray(rawContractOrder) || rawContractOrder.length === 0 || liveEntries.length === 0) return false;
+  const type = col ? columnType(col) : undefined;
+  if (!col || !type || !propertyCodecs[type]?.acceptsOptions) return false;
+  const validIds = new Set(optionsFor(col).map((o) => o.id));
+  const expectedKeys = dedupeStrings(rawContractOrder).filter((k) => k === "Ungroups" || validIds.has(k));
+  if (expectedKeys.length === 0) return false;
+  return same(
+    liveEntries.map((e: any) => e.key),
+    expectedKeys,
+  );
+}
+
 function decodeGroupBy(raw: any, columns?: Column[]) {
   if (!raw.groupBy) return null;
   const colId = raw.groupBy.columnId;
   const hideEmpty = raw.groupBy.hideEmpty ?? true;
   const desc = raw.groupBy.sort?.desc === true;
-  const rawProps = Array.isArray(raw.groupProperties) ? raw.groupProperties : [];
   const col = columns?.find((c) => c.id === colId);
   const type = col ? columnType(col) : undefined;
   const isOptionCol = Boolean(type && propertyCodecs[type]?.acceptsOptions);
   const opts = col ? optionsFor(col) : [];
-  const liveProps = isOptionCol
-    ? rawProps.filter((entry: any) => entry?.key === "Ungroups" || opts.some((o) => o.id === entry?.key))
-    : [];
+  const liveProps = isOptionCol ? liveOptionGroupEntries(raw.groupProperties, col) : [];
+  const explicitManual = isOptionCol && hasExplicitManualOrder(raw.contractGroupOrder, liveProps, col);
   const sort = desc
     ? "descending"
-    : isOptionCol && liveProps.length > 0 && !isDefaultGroupOrder(liveProps, col)
+    : isOptionCol && liveProps.length > 0 && (explicitManual || !isDefaultGroupOrder(liveProps, col))
       ? "manual"
       : "ascending";
   const order =
@@ -165,6 +214,7 @@ export function buildView(block: Y.Map<any>, input: any, id: string = crypto.ran
     // AFFiNE KanbanSingleView maps groupProperties with no fallback; a missing list hides the database.
     // Manual group order uses AFFiNE's native groupProperties key sequence.
     groupProperties: group?.groupProperties ?? [],
+    contractGroupOrder: group?.contractGroupOrder ?? null,
     header: { titleColumn: columns.find((c) => columnType(c) === "title")?.id ?? null, iconColumn: "type" },
     contractFilter: input.filter ?? null,
     contractSorts: input.sorts ?? [],
@@ -177,20 +227,20 @@ function hasGroupState(entry: any) {
 }
 
 /** Merges requested manual groupProperties order with existing entries so hidden groups and manual card sort survive. */
-export function mergeGroupProperties(existing: any[] = [], requested: any[] = []) {
+export function mergeGroupProperties(existing: any = [], requested: any = []) {
+  const existingList = dedupeByKey(asArray(existing));
+  const requestedList = dedupeByKey(asArray(requested));
   const byKey = new Map<string, any>();
-  for (const entry of existing) {
-    if (entry && typeof entry.key === "string") byKey.set(entry.key, entry);
-  }
+  for (const entry of existingList) byKey.set(entry.key, entry);
   const merged: any[] = [];
   const seen = new Set<string>();
-  for (const entry of requested) {
+  for (const entry of requestedList) {
     const prior = byKey.get(entry.key);
     merged.push(prior ? { ...prior } : entry);
     seen.add(entry.key);
   }
-  for (const entry of existing) {
-    if (entry && typeof entry.key === "string" && !seen.has(entry.key) && hasGroupState(entry)) {
+  for (const entry of existingList) {
+    if (!seen.has(entry.key) && hasGroupState(entry)) {
       merged.push({ ...entry });
     }
   }
@@ -198,12 +248,12 @@ export function mergeGroupProperties(existing: any[] = [], requested: any[] = []
 }
 
 /** Resets manual group ordering when switching to ascending/descending sort while preserving hidden groups and card sort in AFFiNE's default order. */
-export function resetGroupPropertiesOrder(existing: any[] = [], columns: Column[] = [], columnId?: string) {
+export function resetGroupPropertiesOrder(existing: any = [], columns: Column[] = [], columnId?: string) {
   const col = columns.find((c) => c.id === columnId);
   const defaults = defaultGroupKeys(col);
   const validKeys = defaults.length ? new Set(defaults) : null;
-  const retained = existing
-    .filter((entry) => entry && typeof entry.key === "string" && hasGroupState(entry) && (!validKeys || validKeys.has(entry.key)))
+  const retained = dedupeByKey(asArray(existing))
+    .filter((entry) => hasGroupState(entry) && (!validKeys || validKeys.has(entry.key)))
     .map((e) => ({ ...e }));
   if (retained.length === 0) return [];
   if (!defaults.length) return retained;
@@ -265,5 +315,6 @@ function groupByOf(columns: Column[], input: any) {
     hideEmpty: spec.hide_empty ?? true,
     desc: spec.sort === "descending",
     groupProperties,
+    contractGroupOrder: groupProperties.length > 0 ? groupProperties.map((g) => g.key) : null,
   };
 }
