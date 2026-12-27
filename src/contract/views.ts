@@ -72,6 +72,7 @@ export function defaultGroupKeys(col?: Column): string[] {
 }
 
 export function isDefaultGroupOrder(entries: any[], col?: Column): boolean {
+  if (entries.length > 0 && entries.every((entry) => entry?.hide === true)) return true;
   const defaults = defaultGroupKeys(col);
   if (!defaults.length || entries.length !== defaults.length) return false;
   return entries.every((entry, i) => entry?.key === defaults[i]);
@@ -259,6 +260,10 @@ export function resetGroupPropertiesOrder(existing: any = [], columns: Column[] 
     .map((e) => ({ ...e }));
   if (retained.length === 0) return [];
   if (!defaults.length) return retained;
+  // When every retained entry is hidden (hide: true), AFFiNE's sortByManually puts only hidden
+  // buckets ahead of default keys, so visible buckets stay in exact default order (both ascending
+  // and descending) without padding groupProperties (matching native changeGroupHide and W44).
+  if (retained.every((entry) => entry.hide === true)) return retained;
   const byKey = new Map(retained.map((entry) => [entry.key, entry]));
   return defaults.map((key) => byKey.get(key) ?? { key, hide: false, manuallyCardSort: [] });
 }
