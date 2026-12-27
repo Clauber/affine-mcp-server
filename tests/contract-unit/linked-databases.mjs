@@ -997,6 +997,109 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   );
   session.pages = origPages;
   assert.equal(pageScans, 1, `expected 1 workspace page scan for 64 pending links, got ${pageScans}`);
+
+  // 8a. Reassignment after temporary deferral removes the old target's backlink (no stale backlink on A)!
+  const defSrcX = "eeeeeeee111122223333444455555501";
+  const defDocS = "cccccccc-1111-4111-8111-111111111101";
+  const defDocA = "cccccccc-1111-4111-8111-111111111102";
+  const defDocB = "cccccccc-1111-4111-8111-111111111103";
+  session.addPage(defDocS, "Defer S");
+  session.addPage(defDocA, "Defer A");
+  session.addPage(defDocB, "Defer B");
+  recordSourceId(session, defSrcX, defDocA);
+  const defSRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-defer");
+  defSRow.set("prop:contractDocId", defDocS);
+  attach(host.blocks, srcDb, defSRow);
+  session.entry(defDocS).set("contractParent", { data_source_id: `${hostId}:src-db` });
+  session.entry(defDocS).set("contractRowId", "src-row-defer");
+  for (const [docId, rowId] of [[defDocA, "target-row-def-a"], [defDocB, "target-row-def-b"]]) {
+    const r = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
+    r.set("prop:contractDocId", docId);
+    attach(host.blocks, targetDb, r);
+    session.entry(docId).set("contractParent", { data_source_id: `${hostId}:target-db` });
+    session.entry(docId).set("contractRowId", rowId);
+  }
+  setCell(
+    cells,
+    "src-row-defer",
+    relCol,
+    encodeProperty([{ source_id: defSrcX }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  await syncDualRelationTargets(session, relCol, defDocS, [], [defDocA], dirtyDocs, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-a", backCol), backCol).relation, [{ id: defDocS }]);
+  // Trash A -> repair S -> reassign X to B -> restore A -> repair both -> clear S -> repair again!
+  session.entry(defDocA).set("trash", true);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-defer"]),
+  );
+  recordSourceId(session, defSrcX, defDocB);
+  session.entry(defDocA, true).set("trash", false);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-defer"]),
+  );
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
+    new Set(["target-row-def-a", "target-row-def-b"]),
+  );
+  // After reassignment repair: S -> B, B -> S, and A has NO backlink to S!
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-defer", relCol), relCol).relation, [{ id: defDocB }]);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-b", backCol), backCol).relation, [{ id: defDocS }]);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-a", backCol), backCol).relation, []);
+  // Explicitly clear S and repair again: A, B, and S must all stay empty!
+  const prevDef = previousRelationIdsForDualSync(session, cells, "src-row-defer", relCol);
+  setCell(cells, "src-row-defer", relCol, { resolved: [], slots: [], hasPending: false });
+  await syncDualRelationTargets(session, relCol, defDocS, prevDef, [], dirtyDocs, []);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
+    new Set(["target-row-def-a", "target-row-def-b"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-a", backCol), backCol).relation, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-b", backCol), backCol).relation, []);
+
+  // 8b. Resolving 64 pending targets WITH dual backlinks performs 1 single workspace page scan!
+  const dualBatchRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-dual64");
+  const dualSrcDoc = "cccccccc-2222-4222-8222-000000000000";
+  session.addPage(dualSrcDoc, "Dual Batch Src");
+  dualBatchRow.set("prop:contractDocId", dualSrcDoc);
+  attach(host.blocks, srcDb, dualBatchRow);
+  const dualPending64 = [];
+  for (let i = 0; i < 64; i++) {
+    const tDocId = `cccccccc-3333-4333-8333-${String(i).padStart(12, "0")}`;
+    const tSrcId = `ffffffff-0000-4000-8000-${String(i).padStart(12, "0")}`;
+    const tRowId = `target-row-dual64-${i}`;
+    session.addPage(tDocId, `Dual Target ${i}`);
+    recordSourceId(session, tSrcId, tDocId);
+    const tr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, tRowId);
+    tr.set("prop:contractDocId", tDocId);
+    attach(host.blocks, targetDb, tr);
+    session.entry(tDocId).set("contractParent", { data_source_id: `${hostId}:target-db` });
+    session.entry(tDocId).set("contractRowId", tRowId);
+    dualPending64.push({ kind: "pending", source_id: tSrcId });
+  }
+  writeRelationCell(cells, "src-row-dual64", relCol, dualPending64);
+  let dualScans = 0;
+  session.pages = () => {
+    dualScans++;
+    return origPages();
+  };
+  const dualRep64 = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-dual64"]),
+  );
+  session.pages = origPages;
+  assert.equal(dualRep64.resolvedLinks, 64);
+  assert.equal(dualScans, 1, `expected 1 workspace page scan for 64 dual-synced targets, got ${dualScans}`);
   metaDoc.destroy();
 }
 
