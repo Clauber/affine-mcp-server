@@ -2247,6 +2247,28 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   });
   assert.equal((await runTool("affine_query_data_source", { view_id: mixOneOfViewId })).results.length, 3);
 
+  // Sol review Finding 2 (bd87dd7): OR(AND(Kind is_one_of []), Kind equals Alpha2) must stay unrestricted (3 rows)
+  // across an unrelated schema edit (AND(TAUTOLOGY) stays TAUTOLOGY, not OMIT)!
+  const nestedEmptyView = buildView(f2MixDb, {
+    name: "NestedEmptyTautology",
+    type: "table",
+    filter: {
+      or: [
+        { and: [{ property: "Kind", select: { is_one_of: [] } }] },
+        { property: "Kind", select: { equals: "Alpha2" } },
+      ],
+    },
+  });
+  f2MixDb.get("prop:views").push([nestedEmptyView]);
+  const nestedEmptyViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: nestedEmptyView.get("id") }).id;
+  assert.equal((await runTool("affine_query_data_source", { view_id: nestedEmptyViewId })).results.length, 3);
+  await runTool("affine_update_data_source", {
+    data_source_id: mixDsId,
+    add_properties: { ExtraNote: { type: "rich_text" } },
+  });
+  assert.equal((await runTool("affine_fetch_view", { view_id: nestedEmptyViewId })).filter, null);
+  assert.equal((await runTool("affine_query_data_source", { view_id: nestedEmptyViewId })).results.length, 3);
+
   // 14.3d: Real persisted-snapshot failure injection for affine_create_pages + linkRow across two separate docs
   // (verifies ContractSession.save semantics: push doc FIRST, then saveMeta ONLY on push success!).
   {
@@ -2355,12 +2377,15 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     assert.equal(cut1Res.isError, false, `cut1 must report partial_write cleanly: ${JSON.stringify(cut1Res.payload)}`);
     assert.ok(cut1Res.payload.warnings?.some((w) => w.code === "partial_write"));
     cut1.close();
-    // Reopen fresh session: reverse DB has NO backlink, forward DB has NO row, source_id is NOT mapped, and retry SUCCEEDS!
+    // Reopen fresh session: reverse DB has NO backlink, forward DB has NO row, contractParent/contractRowId/source_id are ALL absent, and retry SUCCEEDS!
+    const cut1DocId = cut1Res.payload.pages[0].id;
     const afterCut1 = makePersistedSession(null);
     const rDbAfter1 = await afterCut1.database(`${revHost}:rdb`);
     assert.deepEqual(decodeProperty(readCell(rDbAfter1.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, []);
     const fDbAfter1 = await afterCut1.database(`${fwdHost}:fdb`);
     assert.equal(fDbAfter1.block.get("sys:children").length, 0);
+    assert.equal(afterCut1.entry(cut1DocId)?.get("contractParent"), undefined, "failed row create must not persist contractParent");
+    assert.equal(afterCut1.entry(cut1DocId)?.get("contractRowId"), undefined, "failed row create must not persist contractRowId");
     assert.equal(readSourceIdMap(afterCut1)[normalizeSourceId(walSrc)], undefined);
     afterCut1.close();
 
@@ -2388,7 +2413,55 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     assert.deepEqual(decodeProperty(readCell(rDbFinal.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, [{ id: createdWalDocId }]);
     const rep2 = await runWith(verify, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
     assert.equal(rep2.payload.repaired_rows, 0);
+
+    // Sol review Finding 1 (bd87dd7): Change forward relation A -> B, reject reverse push, reopen snapshots,
+    // run repair_relations on REVERSE database FIRST -> must NOT resurrect A on forward row!
+    // Then run repair_relations on FORWARD database -> final state is forward=[B], A=[], B=[S]!
+    const revTargetDocB = "66666666-ffff-4fff-8fff-666666666604";
+    await verify.create("RevTargetB", revTargetDocB);
+    const rDbAddB = await verify.database(`${revHost}:rdb`);
+    const rRowB = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "rrow-2");
+    rRowB.set("prop:contractDocId", revTargetDocB);
+    attach(rDbAddB.loaded.blocks, rDbAddB.block, rRowB);
+    verify.entry(revTargetDocB).set("contractParent", { data_source_id: `${revHost}:rdb` });
+    verify.entry(revTargetDocB).set("contractRowId", "rrow-2");
+    await verify.save(revHost);
+    await verify.save(revTargetDocB);
     verify.close();
+
+    const cut3 = makePersistedSession(revHost);
+    const cut3Res = await runWith(cut3, "affine_update_page", {
+      page_id: createdWalDocId,
+      command: "update_properties",
+      properties: { Target: { relation: [{ id: revTargetDocB }] } },
+    });
+    assert.equal(cut3Res.isError, true); // reverse push rejected
+    cut3.close();
+
+    // Repair REVERSE DB first -> must NOT resurrect A onto createdWalDocId!
+    const revFirst = makePersistedSession(null);
+    const revFirstRep = await runWith(revFirst, "affine_update_data_source", { data_source_id: `${revHost}:rdb`, repair_relations: true });
+    assert.equal(revFirstRep.isError, false);
+    assert.equal(revFirstRep.payload.repaired_rows, 0, "reverse repair must not resurrect pending removal");
+    const fDbAfterRevFirst = await revFirst.database(`${fwdHost}:fdb`);
+    const fwdRowId = revFirst.entry(createdWalDocId).get("contractRowId");
+    assert.deepEqual(
+      decodeProperty(readCell(fDbAfterRevFirst.block.get("prop:cells"), fwdRowId, fCol), fCol).relation,
+      [{ id: revTargetDocB }],
+      "forward row must remain [B] after reverse-first repair",
+    );
+    // Now repair FORWARD DB -> A is unlinked, B receives backlink, forward stays [B]!
+    const fwdNextRep = await runWith(revFirst, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
+    assert.equal(fwdNextRep.isError, false);
+    assert.equal(fwdNextRep.payload.repaired_rows, 1);
+    const rDbAfterBoth = await revFirst.database(`${revHost}:rdb`);
+    assert.deepEqual(decodeProperty(readCell(rDbAfterBoth.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, []);
+    assert.deepEqual(decodeProperty(readCell(rDbAfterBoth.block.get("prop:cells"), "rrow-2", bCol), bCol).relation, [{ id: createdWalDocId }]);
+    assert.deepEqual(
+      decodeProperty(readCell(fDbAfterRevFirst.block.get("prop:cells"), fwdRowId, fCol), fCol).relation,
+      [{ id: revTargetDocB }],
+    );
+    revFirst.close();
   }
 
   // 14.3c (Sol review Finding 3): Attachment order keys must be valid fractional-indexing 3.2.0 keys ("a0", "a1", ..., "az", "b00")

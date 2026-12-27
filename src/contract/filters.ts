@@ -169,17 +169,19 @@ function decodeNativeFilterInternal(rawNode: any, columns: Column[]): DecodedNod
     const rawConditions = Array.isArray(node.conditions) ? node.conditions : [];
     if (!rawConditions.length) return TAUTOLOGY;
     const conditions: Filter[] = [];
+    let sawTautology = false;
     for (const rawChild of rawConditions) {
       const child = decodeNativeFilterInternal(rawChild, columns);
       if (child === TAUTOLOGY) {
         if (groupKey === "or") return TAUTOLOGY;
+        sawTautology = true;
         continue;
       }
       if (child === OMIT || child === null) continue;
       if (Array.isArray(child[groupKey])) conditions.push(...child[groupKey]!);
       else conditions.push(child);
     }
-    if (!conditions.length) return OMIT;
+    if (!conditions.length) return sawTautology ? TAUTOLOGY : OMIT;
     if (conditions.length === 1) return conditions[0];
     return { [groupKey]: conditions };
   }
@@ -290,16 +292,18 @@ export function pruneNativeFilter(rawNode: any, columns: Column[]): any {
       const rawConds = Array.isArray(p.conditions) ? p.conditions : [];
       if (!rawConds.length) return { type: "group", op, conditions: [] };
       const kept: any[] = [];
+      let sawTautology = false;
       for (const child of rawConds) {
         const next = pruneNode(child);
         if (next === TAUTOLOGY) {
           if (op === "or") return TAUTOLOGY;
+          sawTautology = true;
           continue;
         }
         if (next === OMIT) continue;
         kept.push(next);
       }
-      if (!kept.length) return OMIT;
+      if (!kept.length) return sawTautology ? TAUTOLOGY : OMIT;
       return { type: "group", op, conditions: kept };
     }
     if (p.type !== "filter") return p;
@@ -337,16 +341,18 @@ export function migrateContractFilter(rawFilter: any, prevColumns: Column[], nex
       const groupKey = Array.isArray(p.and) ? "and" : "or";
       const parts = (p[groupKey] as any[]) ?? [];
       const kept: Filter[] = [];
+      let sawTautology = false;
       for (const child of parts) {
         const next = migrate(child);
         if (next === TAUTOLOGY) {
           if (groupKey === "or") return TAUTOLOGY;
+          sawTautology = true;
           continue;
         }
         if (next === OMIT || !next) continue;
         kept.push(next);
       }
-      if (!kept.length) return OMIT;
+      if (!kept.length) return sawTautology ? TAUTOLOGY : OMIT;
       return kept.length === 1 ? kept[0] : { [groupKey]: kept };
     }
     const prevCol = prevColumns.find((c) => c.id === p.property || c.name === p.property);

@@ -650,8 +650,11 @@ async function missingDualBacklinkIds(
     if (targetEntry.get("contractParent")?.data_source_id !== targetDbFormattedId) continue;
     const targetRowId = targetEntry.get("contractRowId");
     if (typeof targetRowId !== "string" || !targetDbRowIds.has(targetRowId)) continue;
-    // Never overwrite a target cell that a user edited natively in AFFiNE.
+    // Never overwrite a target cell that a user edited natively in AFFiNE, and never resurrect
+    // a link that the target cell has already queued for removal in contractDualSyncPending.
     if (cellHasNativeEdits(tCells, targetRowId, reverseCol.id)) continue;
+    const targetPending = readDualSyncPending(tCells, targetRowId, reverseCol.id);
+    if (targetPending?.remove_ids.includes(sourceDocId)) continue;
     const existingSlots = readPendingSlots(tCells, targetRowId, reverseCol.id);
     if (existingSlots) {
       // Only treat the backlink as satisfied when a resolved slot links sourceDocId;

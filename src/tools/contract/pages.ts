@@ -269,7 +269,7 @@ export function registerPageTools(context: ContractContext) {
         insertContractBlocks(s, created.loaded.blocks, ensureNote(created.loaded.blocks), plan.parsed);
         warnings.push(...layoutColumns(created.loaded.blocks));
         const entry = s.entry(id);
-        entry.set("contractParent", { workspace_id: s.workspaceId });
+        if (!dbId) entry.set("contractParent", { workspace_id: s.workspaceId });
         if (!dbId && plan.page.source_id !== undefined) recordSourceId(s, plan.page.source_id, id);
         if (plan.page.icon !== undefined) entry.set("contractIcon", plan.page.icon);
         if (plan.page.cover !== undefined) entry.set("contractCover", plan.page.cover);
