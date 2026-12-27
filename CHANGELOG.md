@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Allow `update_database_row` and `update_database_rows` to write back a linked row's own native `LinkedPage` reference delta in `cells.title` without triggering the empty-title guard or renaming the linked document, while refusing empty titles and mismatched `LinkedPage` references before any write.
+
 ## [3.21.0] - 2026-12-21
 
 ### Added
