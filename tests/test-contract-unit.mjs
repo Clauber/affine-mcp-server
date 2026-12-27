@@ -15,3 +15,4 @@ await import("./contract-unit/nested-constructs.mjs");
 await import("./contract-unit/paragraph-boundaries.mjs");
 await import("./contract-unit/tag-prose.mjs");
 await import("./contract-unit/column-gaps.mjs");
+await import("./contract-unit/linked-databases.mjs");

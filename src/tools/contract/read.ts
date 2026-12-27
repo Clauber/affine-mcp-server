@@ -9,7 +9,9 @@ import { plain } from "../../contract/properties.js";
 import { viewResult, findView } from "../../contract/views.js";
 import { paginate } from "../../contract/pagination.js";
 import { missing, invalid } from "../../contract/errors.js";
-import { exportWarnings } from "../../contract/attachments.js";
+import { databaseAttachmentCount, exportWarnings } from "../../contract/attachments.js";
+import { sourceIdProp } from "../../contract/keys.js";
+import { databaseSourceIdSummary } from "../../contract/relations.js";
 function pageChildren(blocks: import("yjs").Map<any>): string[] {
   return children(pageFor(blocks)).flatMap((id) => {
     const block = blocks.get(id);
@@ -21,8 +23,10 @@ export async function fetchPage(s: ContractSession, docId: string) {
   const entry = s.entry(docId),
     { doc, blocks } = await s.load(docId),
     content = markdownOf(s, doc, docId);
+  const sourceId = entry.get(sourceIdProp);
   return {
     ...s.format({ kind: "page", docId }),
+    ...(typeof sourceId === "string" ? { source_id: sourceId } : {}),
     title: entry.get("title") ?? pageFor(blocks).get("prop:title")?.toString() ?? "",
     icon: entry.get("contractIcon") ?? null,
     cover: entry.get("contractCover") ?? null,
@@ -42,8 +46,8 @@ export function registerReadTools(context: ContractContext) {
     const ref = s.ref(a.id);
     if (ref.kind === "page") return fetchPage(s, ref.docId);
     if (ref.kind === "view") {
-      const { view } = await findView(s, a.id);
-      return viewResult(s, ref.docId, ref.blockId, view);
+      const { block, view } = await findView(s, a.id);
+      return viewResult(s, ref.docId, ref.blockId, view, block);
     }
     const row = await nativeRow(s, a.id);
     if (row)
@@ -60,19 +64,32 @@ export function registerReadTools(context: ContractContext) {
         last_edited_time: new Date(s.entry(row.ref.docId).get("updatedDate") ?? 0).toISOString(),
         truncated: false,
       };
-    const { block } = await s.database(a.id),
+    const { loaded, block } = await s.database(a.id),
       id = s.format(ref),
       schema = schemaOf(block),
-      title = block.get("prop:title")?.toString() ?? "";
+      title = block.get("prop:title")?.toString() ?? "",
+      relSummary = databaseSourceIdSummary(s, block, loaded.blocks),
+      attachCount = databaseAttachmentCount(block),
+      warnings = attachCount
+        ? [
+            {
+              code: "ui_export_drops_database_attachments",
+              message: `This database holds ${attachCount} Attachment column file(s). affine_fetch keeps file:// references in row properties, but AFFiNE UI Markdown export omits database attachment binaries; keep a doc block reference on the row page for AFFiNE 0.27.5 /blobs/v1/ access.`,
+            },
+          ]
+        : [];
     return {
       ...id,
       database_id: id.id,
       data_source_id: id.id,
       title,
       data_sources: [{ data_source_id: id.id, name: title }],
-      views: (block.get("prop:views")?.toArray() ?? []).map((v: any) => viewResult(s, ref.docId, ref.blockId, v)),
+      views: (block.get("prop:views")?.toArray() ?? []).map((v: any) => viewResult(s, ref.docId, ref.blockId, v, block)),
       schema,
       properties: schema,
+      ...(Object.keys(relSummary.source_id_map).length ? { source_id_map: relSummary.source_id_map } : {}),
+      ...(relSummary.pending_relations.length ? { pending_relations: relSummary.pending_relations } : {}),
+      ...(warnings.length ? { warnings } : {}),
     };
   });
   tools.registerTool(
@@ -108,6 +125,7 @@ export function registerReadTools(context: ContractContext) {
           const childIds = child ? pageChildren(child.blocks) : [];
           results.push({
             ...s.format(isChild ? { kind: "page", docId: pageId } : { kind: "block", docId, blockId: id }),
+            ...(isChild ? { block_id: s.format({ kind: "block", docId, blockId: id }).id } : {}),
             type: isChild ? "child_page" : "link_to_page",
             has_children: childIds.length > 0,
             content: { title: entry.get("title") ?? "", page_id: pageId },

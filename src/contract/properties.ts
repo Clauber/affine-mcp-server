@@ -1,6 +1,7 @@
 import * as Y from "yjs";
-import { invalid } from "./errors.js";
+import { invalid, type Warning } from "./errors.js";
 import { notionOptionColor } from "./colors.js";
+import { pendingRelationsKey } from "./keys.js";
 export type ContractPropertyType =
   | "title"
   | "rich_text"
@@ -32,12 +33,34 @@ export type Column = {
   type: string;
   data: Record<string, any>;
 };
+export type RelationSlot =
+  | { kind: "resolved"; id: string; source_id?: string; direct_doc_id?: boolean }
+  | { kind: "pending"; source_id: string; direct_doc_id?: boolean };
+export type EncodedRelation = {
+  resolved: Array<{ id: string }>;
+  slots: RelationSlot[];
+  hasPending: boolean;
+};
+export type EncodedFileEntry = {
+  ref: string;
+  key?: string;
+  name: string;
+  mime?: string;
+};
 export type CodecContext = {
   title?: string;
   created_time?: string;
   last_edited_time?: string;
   unique_id?: number;
   resolveFile?: (reference: string) => string;
+  resolveFileInfo?: (reference: string) => { key: string; name?: string; mime?: string };
+  resolveRelationTarget?: (
+    input: string | { id?: string; source_id?: string },
+  ) =>
+    | { kind: "resolved"; id: string; source_id?: string; via_map: boolean }
+    | { kind: "pending"; source_id: string; direct_doc_id?: true };
+  warnings?: Warning[];
+  isMigrationWrite?: boolean;
 };
 export type PropertyCodec = {
   affineType: string;
@@ -140,7 +163,7 @@ const optionId = (v: any, c: Column): string | null => {
     );
   return match.id;
 };
-const optionCodec = (multi: boolean): PropertyCodec => ({
+const optionCodec = (multi: boolean, preferId = false): PropertyCodec => ({
   ...writable(
     multi ? "multi-select" : "select",
     (v, c) =>
@@ -158,8 +181,48 @@ const optionCodec = (multi: boolean): PropertyCodec => ({
   schema: (c) => ({ options: optionsFor(c) }),
   compare: (v) => (multi ? (v ?? []).map((o: any) => o.name ?? o) : (v?.name ?? v)),
   filter: (op, v, c) => {
-    if (op.startsWith("is_")) return nativeLeaf(c, op === "is_empty" ? "isEmpty" : "isNotEmpty");
-    const option = optionsFor(c).find((o) => o.id === v || o.name === v);
+    const opts = optionsFor(c);
+    // `people` filters key by user ID first; `select`/`status`/`multi_select` key by option name first so
+    // decoded option names round-trip losslessly even when one option's name collides with another option's ID.
+    const findOption = (item: any) =>
+      preferId
+        ? (opts.find((o) => o.id === item) ?? opts.find((o) => o.name === item))
+        : (opts.find((o) => o.name === item) ?? opts.find((o) => o.id === item));
+    if (op === "is_empty" || op === "is_not_empty")
+      return nativeLeaf(c, op === "is_empty" ? "isEmpty" : "isNotEmpty");
+    if (!multi && (op === "is_one_of" || op === "is_not_one_of")) {
+      if (!Array.isArray(v)) invalid(`Filter "${op}" on "${c.name}" requires an array.`);
+      const ids = v.map((item) => {
+        const opt = findOption(item);
+        if (!opt) invalid(`Unknown option "${item}" in filter on "${c.name}".`);
+        return opt.id;
+      });
+      return nativeLeaf(c, op === "is_one_of" ? "isOneOf" : "isNotOneOf", [ids]);
+    }
+    if (
+      multi &&
+      (op === "contains_one_of" ||
+        op === "does_not_contain_one_of" ||
+        op === "contains_all" ||
+        op === "does_not_contain_all")
+    ) {
+      if (!Array.isArray(v)) invalid(`Filter "${op}" on "${c.name}" requires an array.`);
+      const ids = v.map((item) => {
+        const opt = findOption(item);
+        if (!opt) invalid(`Unknown option "${item}" in filter on "${c.name}".`);
+        return opt.id;
+      });
+      const nativeFn =
+        op === "contains_one_of"
+          ? "containsOneOf"
+          : op === "does_not_contain_one_of"
+            ? "doesNotContainOneOf"
+            : op === "contains_all"
+              ? "containsAll"
+              : "doesNotContainAll";
+      return nativeLeaf(c, nativeFn, [ids]);
+    }
+    const option = findOption(v);
     return nativeLeaf(
       c,
       multi
@@ -295,7 +358,7 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
   },
   phone: { ...stringCodec("rich-text", (s) => s === "" || /^\+?[0-9 ()#.-]{3,}$/.test(s)), contractType: "phone" },
   people: {
-    ...optionCodec(true),
+    ...optionCodec(true, true),
     contractType: "people",
     decode: (v) => (plain(v) ?? []).map((id: string) => ({ object: "user", id })),
     schema: (c) => ({ options: optionsFor(c) }),
@@ -303,23 +366,87 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
   relation: {
     ...writable(
       "rich-text",
-      (v, c) =>
-        Array.isArray(v)
-          ? v.map((x) =>
-              typeof x === "string"
-                ? { id: x }
-                : typeof x?.id === "string"
-                  ? { id: x.id }
-                  : invalid(`Property "${c.name}" requires page IDs.`),
-            )
-          : invalid(`Property "${c.name}" requires an array.`),
+      (v, c, ctx): EncodedRelation => {
+        if (!Array.isArray(v)) invalid(`Property "${c.name}" requires an array.`);
+        const slots: RelationSlot[] = [];
+        let usedSourceMapping = false;
+        for (const item of v) {
+          const explicitSource =
+            typeof item === "object" && item !== null && typeof item.source_id === "string";
+          const rawId =
+            typeof item === "string"
+              ? item
+              : explicitSource
+                ? item.source_id
+                : typeof item?.id === "string"
+                  ? item.id
+                  : invalid(`Property "${c.name}" requires page IDs.`);
+          if (ctx.resolveRelationTarget) {
+            const target = ctx.resolveRelationTarget(
+              explicitSource ? { source_id: rawId } : typeof item === "string" ? item : { id: rawId },
+            );
+            if (target.kind === "pending") {
+              usedSourceMapping = !target.direct_doc_id;
+              slots.push(
+                target.direct_doc_id
+                  ? { kind: "pending", source_id: target.source_id, direct_doc_id: true }
+                  : { kind: "pending", source_id: target.source_id },
+              );
+              ctx.warnings?.push({
+                code: "relation_target_missing",
+                message: `Property "${c.name}" references unmigrated target "${target.source_id}". Link is deferred until the target is migrated and repaired.`,
+              });
+            } else {
+              const bySourceId = Boolean(target.via_map || explicitSource);
+              if (bySourceId) usedSourceMapping = true;
+              slots.push(
+                bySourceId && target.source_id
+                  ? { kind: "resolved", id: target.id, source_id: target.source_id }
+                  : { kind: "resolved", id: target.id, direct_doc_id: true },
+              );
+            }
+          } else {
+            slots.push({ kind: "resolved", id: rawId, direct_doc_id: true });
+          }
+        }
+        const resolvedIds = [
+          ...new Set(
+            slots
+              .filter((slot): slot is Extract<RelationSlot, { kind: "resolved" }> => slot.kind === "resolved")
+              .map((slot) => slot.id),
+          ),
+        ];
+        const resolved = resolvedIds.map((id) => ({ id }));
+        const hasPending = slots.some((slot) => slot.kind === "pending");
+        if (
+          ctx.warnings &&
+          slots.length > 0 &&
+          (ctx.isMigrationWrite || usedSourceMapping || Boolean(c.data?.dualPropertyName))
+        ) {
+          const msg = `Property "${c.name}" is stored as ordered page links in a rich-text column because AFFiNE has no native relation column; links do not auto-sync.`;
+          if (!ctx.warnings.some((w) => w.code === "relation_not_native" && w.message === msg)) {
+            ctx.warnings.push({ code: "relation_not_native", message: msg });
+          }
+        }
+        return { resolved, slots, hasPending };
+      },
       (v) => {
         if (v instanceof Y.Text) {
           const delta = v.toDelta();
-          if (delta.every((d: any) => d.attributes?.reference?.type === "LinkedPage"))
-            return delta.map((d: any) => ({ id: d.attributes.reference.pageId }));
+          const valid = delta.every(
+            (d: any) =>
+              d.attributes?.reference?.type === "LinkedPage" ||
+              (typeof d.insert === "string" && /^[\s,;]*$/.test(d.insert) && !d.attributes),
+          );
+          if (valid)
+            return delta
+              .filter((d: any) => d.attributes?.reference?.type === "LinkedPage")
+              .map((d: any) => ({ id: d.attributes.reference.pageId }));
         }
         const value = plain(v);
+        if (value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.resolved)) {
+          return value.resolved;
+        }
         try {
           const decoded = typeof value === "string" ? JSON.parse(value || "[]") : (value ?? []);
           return Array.isArray(decoded) ? decoded : value;
@@ -329,37 +456,104 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
       },
     ),
     contractType: "relation",
-    schema: (c) => ({ relation_target: c.data.relationTarget }),
-    store: (v) => {
+    schema: (c) => ({
+      relation_target: c.data.relationTarget,
+      ...(c.data.dualPropertyName ? { dual_property_name: c.data.dualPropertyName } : {}),
+    }),
+    store: (v: EncodedRelation | Array<{ id: string }>) => {
+      const rawResolved = Array.isArray(v) ? v : (v?.resolved ?? []);
+      const resolvedIds = [...new Set(rawResolved.map((x: any) => x?.id).filter((id: any): id is string => typeof id === "string"))];
+      const resolved = resolvedIds.map((id) => ({ id }));
+      const slots: RelationSlot[] = Array.isArray(v)
+        ? resolved.map((x) => ({ kind: "resolved" as const, id: x.id, direct_doc_id: true }))
+        : (v?.slots ?? []);
       const text = new Y.Text();
-      text.applyDelta(
-        (v ?? []).map((x: any) => ({ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: x.id } } })),
-      );
-      return { value: text, contractValue: v };
+      const deltas: any[] = [];
+      resolvedIds.forEach((id: string, idx: number) => {
+        if (idx > 0) deltas.push({ insert: ", " });
+        deltas.push({ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: id } } });
+      });
+      if (deltas.length) text.applyDelta(deltas);
+      return {
+        value: text,
+        contractValue: resolved,
+        ...(slots.length ? { [pendingRelationsKey]: slots } : {}),
+      };
     },
   },
   files: {
     ...writable(
-      "rich-text",
-      (v, c, ctx) =>
-        Array.isArray(v)
-          ? v.map((x) => {
-              const source =
-                typeof x === "string"
-                  ? x
-                  : x.type === "file_upload" && x.file_upload?.id
-                    ? `file://${x.file_upload.id}`
-                    : (x.file?.url ?? x.external?.url ?? x.url);
-              if (typeof source !== "string" || !/^(file|https?):\/\//.test(source))
-                invalid(`Property "${c.name}" requires file references.`);
-              return source.startsWith("file://") ? `file://${ctx.resolveFile?.(source) ?? source.slice(7)}` : source;
-            })
-          : invalid(`Property "${c.name}" requires files.`),
+      "attachment",
+      (v, c, ctx): EncodedFileEntry[] => {
+        if (!Array.isArray(v)) invalid(`Property "${c.name}" requires files.`);
+        const inferMime = (name: string) => {
+          const ext = name.split(".").pop()?.toLowerCase() ?? "";
+          const map: Record<string, string> = {
+            png: "image/png",
+            jpg: "image/jpeg",
+            jpeg: "image/jpeg",
+            gif: "image/gif",
+            webp: "image/webp",
+            svg: "image/svg+xml",
+            avif: "image/avif",
+            bmp: "image/bmp",
+            pdf: "application/pdf",
+            txt: "text/plain",
+            md: "text/markdown",
+            csv: "text/csv",
+            json: "application/json",
+            mp4: "video/mp4",
+            webm: "video/webm",
+          };
+          return map[ext];
+        };
+        return v.map((x) => {
+          const source =
+            typeof x === "string"
+              ? x
+              : x?.type === "file_upload" && x.file_upload?.id
+                ? `file://${x.file_upload.id}`
+                : (x?.file?.url ?? x?.external?.url ?? x?.url);
+          if (typeof source !== "string" || !/^(file|https?):\/\//.test(source))
+            invalid(`Property "${c.name}" requires file references.`);
+          const explicitName = typeof x === "object" && x !== null && typeof x.name === "string" ? x.name.trim() : "";
+          const explicitMime = typeof x === "object" && x !== null && typeof x.mime === "string" ? x.mime.trim() : "";
+          if (source.startsWith("file://")) {
+            const info = ctx.resolveFileInfo
+              ? ctx.resolveFileInfo(source)
+              : { key: ctx.resolveFile?.(source) ?? source.slice(7) };
+            const name = explicitName || info.name || info.key;
+            const mime = explicitMime || info.mime || inferMime(name);
+            return { ref: `file://${info.key}`, key: info.key, name, ...(mime ? { mime } : {}) };
+          }
+          if (c.type !== "rich-text") {
+            ctx.warnings?.push({
+              code: "file_external_url_not_stored",
+              message: `Property "${c.name}" has external URL "${source}", which AFFiNE's Attachment column cannot store as a workspace blob. Upload the file first to store it natively.`,
+            });
+          }
+          const urlName = explicitName || source.split("/").pop()?.split("?")[0] || "file";
+          return { ref: source, name: urlName, ...(explicitMime ? { mime: explicitMime } : {}) };
+        });
+      },
       (v) => {
         const value = plain(v);
-        if (typeof value !== "string") {
-          return value ?? [];
+        if (Array.isArray(value)) {
+          return value.map((item) => (typeof item === "string" ? item : item?.ref ?? `file://${item?.id}`));
         }
+        if (value && typeof value === "object") {
+          const entries = Object.values(value).filter(
+            (e: any) => e && typeof e === "object" && typeof e.id === "string",
+          ) as Array<{ id: string; order?: string }>;
+          // Match fractional-indexing 3.2.0 strict ASCII code-point order ('0'<'9'<'A'<'Z'<'a'<'z'), not localeCompare.
+          entries.sort((a, b) => {
+            const ao = String(a.order ?? "");
+            const bo = String(b.order ?? "");
+            return ao < bo ? -1 : ao > bo ? 1 : 0;
+          });
+          return entries.map((e) => `file://${e.id}`);
+        }
+        if (typeof value !== "string") return value ?? [];
         if (!value) return [];
         const files = value.split("\n");
         if (files.every((file) => /^(file|https?):\/\//.test(file))) return files;
@@ -372,7 +566,49 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
       },
     ),
     contractType: "files",
-    store: (v) => ({ value: nativeText((v ?? []).join("\n")), contractValue: v }),
+    store: (v: EncodedFileEntry[] | string[]) => {
+      const entries: EncodedFileEntry[] = (v ?? []).map((item) =>
+        typeof item === "string"
+          ? item.startsWith("file://")
+            ? { ref: item, key: item.slice(7), name: item.slice(7) }
+            : { ref: item, name: item }
+          : item,
+      );
+      // Generate valid fractional-indexing 3.2.0 base-62 order keys ("a0", "a1", ..., "az", "b00", ...)
+      // with no trailing zeros in the fractional part so AFFiNE 0.27.5 can append attachments natively.
+      const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+      const orderKey = (index: number) => {
+        let rem = index;
+        let width = 1;
+        let capacity = 62;
+        while (rem >= capacity) {
+          rem -= capacity;
+          width++;
+          capacity *= 62;
+        }
+        let digits = "";
+        for (let i = 0; i < width; i++) {
+          digits = BASE62[rem % 62] + digits;
+          rem = Math.floor(rem / 62);
+        }
+        return String.fromCharCode(96 + width) + digits;
+      };
+      const nativeValue: Record<string, { id: string; name: string; mime?: string; order: string }> = {};
+      let orderIndex = 0;
+      for (const entry of entries) {
+        if (!entry.key) continue;
+        nativeValue[entry.key] = {
+          id: entry.key,
+          name: entry.name || entry.key,
+          ...(entry.mime ? { mime: entry.mime } : {}),
+          order: orderKey(orderIndex++),
+        };
+      }
+      return {
+        value: nativeValue,
+        contractValue: entries.map((e) => e.ref),
+      };
+    },
   },
   created_time: { ...readonly("rich-text", (_v, _c, ctx) => ctx.created_time ?? null), contractType: "created_time" },
   last_edited_time: {

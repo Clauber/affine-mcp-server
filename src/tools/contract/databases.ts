@@ -5,10 +5,28 @@ import * as Y from "yjs";
 import { ContractTools, str, any, object, parent, paging, type ContractContext } from "./context.js";
 import { attach, children, newBlock, pageEndNote, textValue } from "../../affine/contractSession.js";
 import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from "../../contract/schema.js";
-import { columnType, optionsFor, plain, type Column } from "../../contract/properties.js";
+import { columnType, optionsFor, plain, propertyCodecs, type Column } from "../../contract/properties.js";
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
-import { compileFilter, compileSorts } from "../../contract/filters.js";
-import { buildView, viewResult, findView, orderViewColumns, setTitleColumn } from "../../contract/views.js";
+import { repairDatabaseRelations } from "../../contract/relations.js";
+import {
+  collectFilterReferences,
+  collectNativeFilterReferences,
+  compileFilter,
+  compileSorts,
+  contractFilterMatchesNative,
+} from "../../contract/filters.js";
+import {
+  buildView,
+  viewResult,
+  findView,
+  orderViewColumns,
+  setTitleColumn,
+  mergeGroupProperties,
+  resetGroupPropertiesOrder,
+  isDefaultGroupOrder,
+  liveOptionGroupEntries,
+  hasExplicitManualOrder,
+} from "../../contract/views.js";
 import { paginate } from "../../contract/pagination.js";
 import { invalid, type Warning } from "../../contract/errors.js";
 import { confirmed, checkParent } from "./pages.js";
@@ -27,7 +45,19 @@ export function registerDatabaseTools(context: ContractContext) {
   const tools = new ContractTools(context);
   tools.registerTool(
     "affine_create_database",
-    { parent, title: str, is_inline: z.boolean(), properties: object, initial_view: any.optional() },
+    {
+      parent,
+      title: str,
+      is_inline: z.boolean(),
+      properties: object,
+      initial_view: any.optional(),
+      position: z
+        .object({
+          after_block_id: str.optional(),
+          before_block_id: str.optional(),
+        })
+        .optional(),
+    },
     async (s, a) => {
       if (a.is_inline !== true || !a.parent.page_id) invalid("Databases must be inline in a parent page.");
       await checkParent(s, a.parent);
@@ -37,10 +67,52 @@ export function registerDatabaseTools(context: ContractContext) {
         columns.push(columnFromInput(name, await withPeopleOptions(s, spec), undefined, warnings));
       validateColumns(columns);
       const docId = s.pageRef(a.parent.page_id).docId,
-        { blocks } = await s.load(docId),
-        block = newBlock("affine:database", { title: textValue(a.title), columns: columns, cells: {}, views: [] });
-      const blockId = attach(blocks, pageEndNote(blocks), block),
-        view = buildView(block, { name: "Default view", type: "table", ...(a.initial_view ?? {}) });
+        { blocks } = await s.load(docId);
+      let container: Y.Map<any> = pageEndNote(blocks);
+      let insertIndex: number | undefined;
+      if (a.position !== undefined) {
+        const hasAfter = a.position.after_block_id !== undefined;
+        const hasBefore = a.position.before_block_id !== undefined;
+        if (hasAfter === hasBefore) invalid("position requires exactly one of after_block_id or before_block_id.");
+        const rawAnchor = (hasAfter ? a.position.after_block_id : a.position.before_block_id)!;
+        let anchorBlockId = rawAnchor;
+        if (!blocks.has(anchorBlockId)) {
+          const anchorRef = s.ref(rawAnchor);
+          if (anchorRef.kind !== "block" || anchorRef.docId !== docId)
+            invalid(`Anchor block "${rawAnchor}" is not on the parent page.`);
+          anchorBlockId = anchorRef.blockId;
+        }
+        // AFFiNE 0.27.5 database-model.ts declares `affine:note` as the sole valid parent of `affine:database`.
+        const ALLOWED_DB_PARENTS = new Set(["affine:note"]);
+        const hostParent = [...blocks.values()].find(
+          (b) => b.get("sys:flavour") !== "affine:page" && children(b).includes(anchorBlockId),
+        );
+        if (!hostParent) invalid(`Anchor block "${rawAnchor}" was not found in a page container.`);
+        if (!ALLOWED_DB_PARENTS.has(String(hostParent.get("sys:flavour") ?? ""))) {
+          invalid(
+            `Anchor block "${rawAnchor}" sits inside "${hostParent.get("sys:flavour")}", which cannot host an inline database.`,
+          );
+        }
+        // Reject anchors nested anywhere inside another database or edgeless surface.
+        let cursorId = String(hostParent.get("sys:id") ?? "");
+        const visited = new Set<string>();
+        while (cursorId && !visited.has(cursorId)) {
+          visited.add(cursorId);
+          const parentBlock = [...blocks.values()].find((b) => children(b).includes(cursorId));
+          if (!parentBlock) break;
+          const parentFlavour = String(parentBlock.get("sys:flavour") ?? "");
+          if (parentFlavour === "affine:database" || parentFlavour === "affine:surface") {
+            invalid(`Anchor block "${rawAnchor}" is nested inside "${parentFlavour}", which cannot host an inline database.`);
+          }
+          cursorId = String(parentBlock.get("sys:id") ?? "");
+        }
+        const idx = children(hostParent).indexOf(anchorBlockId);
+        container = hostParent;
+        insertIndex = hasAfter ? idx + 1 : idx;
+      }
+      const block = newBlock("affine:database", { title: textValue(a.title), columns: columns, cells: {}, views: [] });
+      const blockId = attach(blocks, container, block, insertIndex),
+        view = buildView(block, { name: "Default view", type: "table", ...(a.initial_view ?? {}) }, undefined, warnings);
       (block.get("prop:views") as Y.Array<any>).push([view]);
       await s.save(docId);
       const ref = s.format({ kind: "block", docId, blockId });
@@ -55,6 +127,7 @@ export function registerDatabaseTools(context: ContractContext) {
       add_properties: object.optional(),
       update_properties: object.optional(),
       remove_properties: z.array(str).optional(),
+      repair_relations: z.boolean().optional(),
       user_confirmed: z.boolean().optional(),
     },
     async (s, a) => {
@@ -76,7 +149,23 @@ export function registerDatabaseTools(context: ContractContext) {
         const index = columns.findIndex((c) => c.id === key || c.name === key);
         if (index < 0) invalid(`Property "${key}" not found.`);
         const prev = columns[index],
-          promote = (patch as any)?.type === "title" && columnType(prev) !== "title";
+          requestedType = (patch as any)?.type,
+          promote = requestedType === "title" && columnType(prev) !== "title";
+        // Check saved view filters before columnFromInput rejects a type change so any refusal on a filtered
+        // property always names the saved view.
+        if (requestedType !== undefined && requestedType !== columnType(prev)) {
+          for (const view of (block.get("prop:views") as Y.Array<any>).toArray()) {
+            if (!(view instanceof Y.Map)) continue;
+            const viewName = String(view.get("name") ?? view.get("id") ?? "unnamed view");
+            const rawFilter = plain(view.get("filter"));
+            const rawContractFilter = plain(view.get("contractFilter"));
+            const active = contractFilterMatchesNative(rawContractFilter, rawFilter, old);
+            const refs = active ? collectFilterReferences(rawContractFilter, old) : collectNativeFilterReferences(rawFilter);
+            if (refs.colIds.has(prev.id)) {
+              invalid(`Cannot change the type of property "${prev.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+        }
         // Repair of a database the old tools built without a title: its rich-text column becomes the title in place.
         if (promote && columnType(prev) !== "rich_text")
           invalid(`Only a rich_text property can become the title. "${prev.name}" is ${columnType(prev) ?? prev.type}.`);
@@ -104,6 +193,71 @@ export function registerDatabaseTools(context: ContractContext) {
         columns.splice(i, 1);
       }
       validateColumns(columns, old.some((c) => columnType(c) === "title"));
+      // Refuse removing or renaming any column or option referenced by a saved view filter instead of
+      // rewriting filters; leave native filters not written by this tool untouched with a warning.
+      const removedCols = old.filter((prev) => !columns.some((next) => next.id === prev.id));
+      const renamedOrRetypedCols = old
+        .map((prev) => ({ prev, next: columns.find((next) => next.id === prev.id) }))
+        .filter((pair): pair is { prev: Column; next: Column } =>
+          Boolean(pair.next && (pair.prev.name !== pair.next.name || columnType(pair.prev) !== columnType(pair.next))),
+        );
+      const removedOptsByCol: Array<{ col: Column; opt: { id: string; name: string } }> = [];
+      const renamedOptsByCol: Array<{ col: Column; prevOpt: { id: string; name: string }; nextOpt: { id: string; name: string } }> = [];
+      for (const prev of old) {
+        const next = columns.find((c) => c.id === prev.id);
+        if (!next) continue;
+        const prevOpts = optionsFor(prev);
+        const nextOpts = optionsFor(next);
+        for (const prevOpt of prevOpts) {
+          const nextOpt = nextOpts.find((o) => o.id === prevOpt.id);
+          if (!nextOpt) removedOptsByCol.push({ col: prev, opt: prevOpt });
+          else if (nextOpt.name !== prevOpt.name) renamedOptsByCol.push({ col: prev, prevOpt, nextOpt });
+        }
+      }
+      const schemaPropsChanged = Boolean(a.add_properties || a.update_properties || a.remove_properties);
+      const untouchedFilterWarnings: Warning[] = [];
+      for (const view of (block.get("prop:views") as Y.Array<any>).toArray()) {
+        if (!(view instanceof Y.Map)) continue;
+        const viewName = String(view.get("name") ?? view.get("id") ?? "unnamed view");
+        const rawFilter = plain(view.get("filter"));
+        const rawContractFilter = plain(view.get("contractFilter"));
+        const contractFilterActive = contractFilterMatchesNative(rawContractFilter, rawFilter, old);
+        const refs = contractFilterActive
+          ? collectFilterReferences(rawContractFilter, old)
+          : rawFilter
+            ? collectNativeFilterReferences(rawFilter)
+            : null;
+        if (refs) {
+          for (const col of removedCols) {
+            if (refs.colIds.has(col.id)) {
+              invalid(`Cannot remove property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          for (const { prev, next } of renamedOrRetypedCols) {
+            if (refs.colIds.has(prev.id)) {
+              const verb = prev.name !== next.name ? "rename" : "change the type of";
+              invalid(`Cannot ${verb} property "${prev.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          for (const { col, opt } of removedOptsByCol) {
+            if (refs.optIdsByCol.get(col.id)?.has(opt.id)) {
+              invalid(`Cannot remove option "${opt.name}" from property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          for (const { col, prevOpt } of renamedOptsByCol) {
+            if (refs.optIdsByCol.get(col.id)?.has(prevOpt.id)) {
+              invalid(`Cannot rename option "${prevOpt.name}" of property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          if (!contractFilterActive && schemaPropsChanged && "hasConditions" in refs && refs.hasConditions) {
+            untouchedFilterWarnings.push({
+              code: "view_filter_untouched",
+              message: `Saved view "${viewName}" has a filter not written by this tool; left untouched during schema update.`,
+            });
+          }
+        }
+      }
+      warnings.push(...untouchedFilterWarnings);
       const raw = block.get("prop:columns") as Y.Array<any>;
       for (let i = raw.length - 1; i >= 0; i--) {
         const previous = plain(raw.get(i)),
@@ -134,13 +288,82 @@ export function registerDatabaseTools(context: ContractContext) {
           for (let i = cols.length - 1; i >= 0; i--) if (stray(plain(cols.get(i))?.id)) cols.delete(i, 1);
           for (const c of added) cols.push([yValue({ id: c.id, width: 200, hide: false })]);
         }
+        const gb = plain(view.get("groupBy"));
+        if (gb?.columnId) {
+          const prevCol = old.find((c) => c.id === gb.columnId);
+          const groupedCol = columns.find((c) => c.id === gb.columnId);
+          if (!groupedCol) {
+            view.set("groupBy", null);
+            view.set("groupProperties", yValue([]));
+            view.set("contractGroupOrder", null);
+          } else if (propertyCodecs[columnType(groupedCol)!]?.acceptsOptions) {
+            const rawGroups = plain(view.get("groupProperties"));
+            const livePrevGroups = liveOptionGroupEntries(rawGroups, prevCol);
+            const rawContractOrder = plain(view.get("contractGroupOrder"));
+            const explicitManual = hasExplicitManualOrder(rawContractOrder, livePrevGroups, prevCol);
+            if (!explicitManual && livePrevGroups.length > 0 && isDefaultGroupOrder(livePrevGroups, prevCol)) {
+              const updated = resetGroupPropertiesOrder(livePrevGroups, columns, gb.columnId);
+              if (!same(updated, rawGroups)) view.set("groupProperties", yValue(updated));
+              if (rawContractOrder != null) view.set("contractGroupOrder", null);
+            } else {
+              const nextLiveGroups = liveOptionGroupEntries(rawGroups, groupedCol);
+              if (Array.isArray(rawGroups) && !same(nextLiveGroups, rawGroups)) {
+                view.set("groupProperties", yValue(nextLiveGroups));
+              }
+              if (Array.isArray(rawContractOrder)) {
+                const validIds = new Set(optionsFor(groupedCol).map((o) => o.id));
+                const nextOrder = rawContractOrder.filter((k: any) => k === "Ungroups" || validIds.has(k));
+                const normalized = nextOrder.length > 0 ? nextOrder : null;
+                if (!same(normalized, rawContractOrder)) {
+                  view.set("contractGroupOrder", normalized ? yValue(normalized) : null);
+                }
+              }
+            }
+          }
+        }
+        const rawSort = plain(view.get("sort"));
+        if (Array.isArray(rawSort?.sortBy)) {
+          const validColIds = new Set(columns.map((c) => c.id));
+          const liveSortBy = rawSort.sortBy.filter(
+            (s: any) =>
+              s?.ref?.name === "created_time" ||
+              s?.ref?.name === "last_edited_time" ||
+              validColIds.has(s?.ref?.name),
+          );
+          if (liveSortBy.length !== rawSort.sortBy.length) {
+            view.set("sort", yValue({ ...rawSort, sortBy: liveSortBy }));
+            view.set("contractSorts", yValue([]));
+          }
+        }
       }
       const titleColumn = columns.find((c) => columnType(c) === "title");
       if (titleColumn) setTitleColumn(block.get("prop:views"), titleColumn.id);
       if (promoted) warnings.push(...(await promoteTitleRows(s, db, promoted)));
       if (a.title !== undefined && String(block.get("prop:title") ?? "") !== a.title) block.set("prop:title", textValue(a.title));
-      await s.save(ref.docId);
-      return { data_source_id: s.format({ ...ref, kind: "block" }).id, properties: schemaOf(block), warnings };
+      const schemaTouched = Boolean(
+        a.title !== undefined || a.add_properties || a.update_properties || a.remove_properties || promoted,
+      );
+      let docChanged = schemaTouched || !a.repair_relations;
+      let repairStats:
+        | { repaired_rows: number; resolved_links: number; remaining_missing: Array<{ row_id: string; property: string; source_id: string }> }
+        | undefined;
+      if (a.repair_relations === true) {
+        const rep = await repairDatabaseRelations(s, db);
+        warnings.push(...rep.warnings);
+        if (rep.docChanged) docChanged = true;
+        repairStats = {
+          repaired_rows: rep.repairedRows,
+          resolved_links: rep.resolvedLinks,
+          remaining_missing: rep.remainingMissing,
+        };
+      }
+      if (docChanged) await s.save(ref.docId);
+      return {
+        data_source_id: s.format({ ...ref, kind: "block" }).id,
+        properties: schemaOf(block),
+        ...(repairStats ?? {}),
+        warnings,
+      };
     },
   );
   tools.registerTool(
@@ -158,7 +381,7 @@ export function registerDatabaseTools(context: ContractContext) {
       const view = a.view_id ? await findView(s, a.view_id) : null;
       const db = view ?? (await s.database(a.data_source_id));
       const columns = columnsOf(db.block);
-      const v = view ? viewResult(s, view.ref.docId, view.ref.blockId, view.view) : null;
+      const v = view ? viewResult(s, view.ref.docId, view.ref.blockId, view.view, view.block) : null;
       const filter = a.filter ?? v?.filter,
         sorts = a.sorts ?? v?.sorts;
       const compiledFilter = compileFilter(filter, columns);
@@ -203,7 +426,7 @@ export function registerDatabaseTools(context: ContractContext) {
   tools.registerTool("affine_list_views", { database_id: str, ...paging }, async (s, a) => {
     const { ref, block } = await s.database(a.database_id);
     return paginate(
-      (block.get("prop:views")?.toArray() ?? []).map((v: any) => viewResult(s, ref.docId, ref.blockId, v)),
+      (block.get("prop:views")?.toArray() ?? []).map((v: any) => viewResult(s, ref.docId, ref.blockId, v, block)),
       a.page_size,
       a.start_cursor,
       100,
@@ -211,8 +434,8 @@ export function registerDatabaseTools(context: ContractContext) {
     );
   });
   tools.registerTool("affine_fetch_view", { view_id: str }, async (s, a) => {
-    const { ref, view } = await findView(s, a.view_id);
-    return viewResult(s, ref.docId, ref.blockId, view);
+    const { ref, block, view } = await findView(s, a.view_id);
+    return viewResult(s, ref.docId, ref.blockId, view, block);
   });
   tools.registerTool(
     "affine_create_view",
@@ -231,11 +454,12 @@ export function registerDatabaseTools(context: ContractContext) {
         source = await s.database(a.data_source_id);
       if (s.format({ ...db.ref, kind: "block" }).id !== s.format({ ...source.ref, kind: "block" }).id)
         invalid("database_id and data_source_id must identify the same database.");
-      const view = buildView(db.block, a);
+      const warnings: Warning[] = [];
+      const view = buildView(db.block, a, undefined, warnings);
       (db.block.get("prop:views") as Y.Array<any>).push([view]);
       await s.save(db.ref.docId);
       const ref = s.format({ kind: "view", docId: db.ref.docId, blockId: db.ref.blockId, viewId: view.get("id") });
-      return { ...ref, view_id: ref.id, warnings: [] };
+      return { ...ref, view_id: ref.id, warnings };
     },
   );
   tools.registerTool(
@@ -250,32 +474,64 @@ export function registerDatabaseTools(context: ContractContext) {
     },
     async (s, a) => {
       const { ref, block, view, views } = await findView(s, a.view_id),
-        current = viewResult(s, ref.docId, ref.blockId, view),
+        current = viewResult(s, ref.docId, ref.blockId, view, block),
+        preservedGroupBy =
+          current.group_by && !Object.hasOwn(a, "group_by")
+            ? { property: current.group_by.property, hide_empty: current.group_by.hide_empty, sort: current.group_by.sort }
+            : current.group_by,
         merged = {
           ...current,
+          group_by: preservedGroupBy,
           ...Object.fromEntries(
             Object.entries(a).filter(([k, v]) => k !== "workspace_id" && k !== "view_id" && v !== undefined),
           ),
           properties: a.properties,
         };
-      const next = buildView(block, merged, ref.viewId);
+      const warnings: Warning[] = [];
+      const next = buildView(block, merged, ref.viewId, warnings);
       const preview = new Y.Doc();
       preview.getArray("view").push([next]);
       // Hidden groups and manual card order are keyed by the grouping property's options, so they
-      // reset only when the grouping moves to another property.
+      // reset only when the grouping moves to another property. When explicit manual order is given
+      // on the same property, reorder while preserving existing hidden flags and card sort.
       const regrouped = plain(view.get("groupBy"))?.columnId !== plain(next.get("groupBy"))?.columnId;
+      const groupSpec =
+        Object.hasOwn(a, "group_by") && typeof a.group_by === "object" && a.group_by !== null ? a.group_by : null;
       const fields: Record<string, string[]> = {
         name: ["name"],
         filter: ["filter", "contractFilter"],
         sorts: ["sort", "contractSorts"],
-        group_by: regrouped ? ["groupBy", "groupProperties"] : ["groupBy"],
+        group_by: regrouped ? ["groupBy", "groupProperties", "contractGroupOrder"] : ["groupBy"],
       };
       for (const [key, nativeKeys] of Object.entries(fields))
         if (Object.hasOwn(a, key))
           for (const nativeKey of nativeKeys)
             view.set(nativeKey, next.get(nativeKey)?.clone?.() ?? next.get(nativeKey));
-      // Repairs a board an older version wrote without groupProperties, which AFFiNE cannot render.
-      if (!view.has("groupProperties")) view.set("groupProperties", next.get("groupProperties").clone());
+      if (!regrouped && groupSpec) {
+        const cols = columnsOf(block);
+        const colId = plain(next.get("groupBy"))?.columnId;
+        const groupedCol = cols.find((c) => c.id === colId);
+        const existingGroups = liveOptionGroupEntries(plain(view.get("groupProperties")), groupedCol);
+        const nextGroups = Array.isArray(plain(next.get("groupProperties"))) ? plain(next.get("groupProperties")) : [];
+        if (groupSpec.order !== undefined) {
+          const mergedGroups = mergeGroupProperties(existingGroups, nextGroups);
+          view.set("groupProperties", yValue(mergedGroups));
+          view.set("contractGroupOrder", yValue(mergedGroups.map((e: any) => e.key)));
+        } else if (groupSpec.sort === "manual") {
+          const alreadyManual =
+            hasExplicitManualOrder(plain(view.get("contractGroupOrder")), existingGroups, groupedCol) ||
+            (existingGroups.length > 0 && !isDefaultGroupOrder(existingGroups, groupedCol));
+          const finalGroups = alreadyManual ? existingGroups : mergeGroupProperties(existingGroups, nextGroups);
+          view.set("groupProperties", yValue(finalGroups));
+          view.set("contractGroupOrder", yValue(finalGroups.map((e: any) => e.key)));
+        } else if (groupSpec.sort === "ascending" || groupSpec.sort === "descending") {
+          view.set("groupProperties", yValue(resetGroupPropertiesOrder(existingGroups, cols, colId)));
+          view.set("contractGroupOrder", null);
+        }
+      }
+      // Repairs a board an older version wrote without (or with a non-array) groupProperties, which AFFiNE cannot render.
+      if (!Array.isArray(plain(view.get("groupProperties"))))
+        view.set("groupProperties", next.get("groupProperties").clone());
       // Versions before AEK-415 kept group_by in contractGroupBy; groupBy is now the only source.
       view.delete("contractGroupBy");
       if (a.properties !== undefined) {
@@ -289,7 +545,7 @@ export function registerDatabaseTools(context: ContractContext) {
       }
       await s.save(ref.docId);
       preview.destroy();
-      return { view_id: s.format(ref).id, warnings: [] };
+      return { view_id: s.format(ref).id, warnings };
     },
   );
   tools.registerTool(

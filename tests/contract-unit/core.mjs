@@ -301,7 +301,18 @@ assert.deepEqual(
 const fileCellDoc = new Y.Doc();
 const fileCell = fileCellDoc.getMap("cell");
 fileCell.set("value", propertyCodecs.files.store(["file://one", "file://two"]).value);
-assert.equal(fileCell.get("value").toString(), "file://one\nfile://two");
+assert.deepEqual(fileCell.get("value"), {
+  one: { id: "one", name: "one", order: "a0" },
+  two: { id: "two", name: "two", order: "a1" },
+});
+assert.deepEqual(
+  decodeProperty(fileCell.get("value"), columnFromInput("Files", { type: "files" })).files,
+  ["file://one", "file://two"],
+);
+assert.deepEqual(
+  decodeProperty("file://one\nfile://two", columnFromInput("Files", { type: "files" })).files,
+  ["file://one", "file://two"],
+);
 assert.throws(
   () => compileSorts([{ property: "No", direction: "ascending" }], cols),
   (e) => e.code === "validation_error",
@@ -546,16 +557,23 @@ try {
       type === "rich_text" ? [{ text: { content: "Old" } }] : type === "relation" ? [{ id: docId }] : ["file://old"];
     setCell(cells, "r", column, original);
     assert.deepEqual(readCell(cells, "r", column), original);
-    const value = cells.get("r").get(column.id).get("value");
-    value.delete(0, value.length);
-    value.insert(0, "Edited in UI");
+    const cell = cells.get("r").get(column.id);
+    const value = cell.get("value");
+    if (type === "files") {
+      cell.set("value", { uiBlob: { id: "uiBlob", name: "ui.png", order: "a0" } });
+      assert.deepEqual(decodeProperty(readCell(cells, "r", column), column).files, ["file://uiBlob"]);
+      cell.set("value", "Edited in UI");
+    } else {
+      value.delete(0, value.length);
+      value.insert(0, "Edited in UI");
+    }
     const result = decodeProperty(readCell(cells, "r", column), column);
     if (type === "rich_text") assert.equal(result.rich_text[0].plain_text, "Edited in UI");
     else {
       assert.equal(result.read_only, true);
       assert.equal(result.raw_text, "Edited in UI");
     }
-    cells.get("r").get(column.id).delete("contractValue");
+    cell.delete("contractValue");
     assert.doesNotThrow(() => decodeProperty(readCell(cells, "r", column), column));
   }
   const number = columnFromInput("Money", { type: "number" });

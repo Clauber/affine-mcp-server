@@ -86,6 +86,7 @@ export class ContractTools {
         workspaceId = parseContractRef(workspaceId, workspaceId).docId;
         const session = await ContractSession.open(c.gql, workspaceId);
         session.resolveFile = (reference: string) => c.uploads.resolve(reference, session.workspaceId, session.meta);
+        session.resolveFileInfo = (reference: string) => c.uploads.resolveInfo(reference, session.workspaceId, session.meta);
         try {
           const result = await handler(session, args);
           // Test stand-ins for ContractSession may carry no save warnings.

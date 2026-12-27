@@ -281,6 +281,7 @@ export async function handleContractUpload(req: IncomingMessage, res: ServerResp
     const session = await ContractSession.open(item.gql, item.workspaceId);
     try {
       session.meta.set(fileKey(item.id), item.blobKey);
+      session.meta.set(`${fileKey(item.blobKey)}:meta`, { name: item.filename, mime: item.content_type });
       await session.saveMeta();
     } finally {
       session.close();
@@ -396,5 +397,17 @@ export class UploadStore {
       return live.blobKey;
     }
     return key;
+  }
+  resolveInfo(ref: string, workspaceId: string, meta?: import("yjs").Map<any>): { key: string; name?: string; mime?: string } {
+    const rawKey = ref.startsWith("file://") ? ref.slice(7) : ref;
+    const key = this.resolve(ref, workspaceId, meta);
+    const pendingItem = pending.get(rawKey) ?? [...pending.values()].find((p) => p.workspaceId === workspaceId && p.blobKey === key);
+    const storedMeta = meta?.get(`${fileKey(key)}:meta`);
+    const metaObj = storedMeta && typeof storedMeta.toJSON === "function" ? storedMeta.toJSON() : storedMeta;
+    return {
+      key,
+      name: pendingItem?.filename ?? (typeof metaObj?.name === "string" ? metaObj.name : undefined),
+      mime: pendingItem?.content_type ?? (typeof metaObj?.mime === "string" ? metaObj.mime : undefined),
+    };
   }
 }

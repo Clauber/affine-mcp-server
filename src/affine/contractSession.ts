@@ -32,7 +32,7 @@ export function textValue(value: string) {
 }
 // Detached Y.Maps cannot read sys:id until attach integrates them into the document.
 const blockIds = new WeakMap<Y.Map<any>, string>();
-export function newBlock(flavour: string, props: Record<string, any> = {}, id = randomUUID()): Y.Map<any> {
+export function newBlock(flavour: string, props: Record<string, any> = {}, id: string = randomUUID()): Y.Map<any> {
   const b = new Y.Map<any>();
   blockIds.set(b, id);
   b.set("sys:id", id);
@@ -146,6 +146,7 @@ export class ContractSession {
   writeAttempts = 0;
   readonly loaded = new Map<string, LoadedDoc>();
   resolveFile: (reference: string) => string = (reference) => reference.replace(/^file:\/\//, "");
+  resolveFileInfo?: (reference: string) => { key: string; name?: string; mime?: string };
   blobs?: BlobLookup;
   /** Per page, the blocks other pages link to, read once per call when a write needs them. */
   linkedFrom?: Map<string, IncomingLinks>;

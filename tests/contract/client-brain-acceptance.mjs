@@ -191,7 +191,10 @@ await run.check("step-3", "Read schema, query recent rows, create a typed Sales 
     parent: { data_source_id: dsId },
     pages: [{ properties: writeProperties(types, row.values), content_markdown: row.markdown }],
   }, SHAPES.create_pages, "create Sales Call row");
-  r.assert(created.warnings.length === 0, `row write returned warnings ${JSON.stringify(created.warnings)}`);
+  r.assert(
+    JSON.stringify(created.warnings.map((w) => w.code)) === JSON.stringify(["attachment_blob_unreferenced"]),
+    `row write expected only attachment_blob_unreferenced on 0.27.5 (Attachments cell without row-page embed), got ${JSON.stringify(created.warnings)}`,
+  );
   s.salesRow = created.pages[0];
 
   const page = await fetchOk(r, s.salesRow.id, "Sales Call row");
