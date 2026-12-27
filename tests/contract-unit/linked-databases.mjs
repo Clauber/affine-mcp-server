@@ -637,7 +637,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   // User deletes the forward link natively in UI, then calls update_properties to clear it
   const m1FwdText = cells.get("src-row-m1").get(relCol.id).get("value");
   m1FwdText.delete(0, m1FwdText.length);
-  const prevUnion = previousRelationIdsForDualSync(cells, "src-row-m1", relCol);
+  const prevUnion = previousRelationIdsForDualSync(session, cells, "src-row-m1", relCol);
   assert.deepEqual(prevUnion, [docM1Target]);
   setCell(cells, "src-row-m1", relCol, { resolved: [], slots: [], hasPending: false });
   await syncDualRelationTargets(session, relCol, docM1Src, prevUnion, [], dirtyDocs, []);
@@ -751,6 +751,129 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   const decodedPeople = decodeNativeFilter(nativePeople, [peopleCol]);
   assert.deepEqual(decodedPeople, { property: "Owner", people: { contains_one_of: ["user-alice", "user-bob"] } });
   assert.equal(compileFilter(decodedPeople, [peopleCol]).test(peopleRowProps), true);
+
+  // Minor 1 (people ID/name collision): exact ID always wins over another user's display name
+  const collidePeopleCol = columnFromInput("Owner", {
+    type: "people",
+    options: [
+      { id: "user-a", name: "user-b" },
+      { id: "user-b", name: "Bob" },
+    ],
+  });
+  const nativeUserB = {
+    type: "filter",
+    left: { type: "ref", name: collidePeopleCol.id },
+    function: "containsOneOf",
+    args: [{ type: "literal", value: ["user-b"] }],
+  };
+  assert.deepEqual(decodeNativeFilter(nativeUserB, [collidePeopleCol]), {
+    property: "Owner",
+    people: { contains: "user-b" },
+  });
+  assert.equal(
+    compileFilter({ property: "Owner", people: { contains: "user-b" } }, [collidePeopleCol]).test({
+      Owner: { people: [{ object: "user", id: "user-b" }] },
+    }),
+    true,
+  );
+  assert.equal(
+    compileFilter({ property: "Owner", people: { contains: "user-b" } }, [collidePeopleCol]).test({
+      Owner: { people: [{ object: "user", id: "user-a" }] },
+    }),
+    false,
+  );
+
+  // Major 1 (re-check): repair preserves target identity (source_id vs direct_doc_id) across trash + reassignment + restore!
+  const idSrc = "bbbbbbbb111122223333444455555501";
+  const idDocA = "aaaaaaaa-1111-4111-8111-111111111101";
+  const idDocB = "aaaaaaaa-1111-4111-8111-111111111102";
+  session.addPage(idDocA, "Identity A");
+  session.addPage(idDocB, "Identity B");
+  recordSourceId(session, idSrc, idDocA);
+  // Row linked via explicit source_id -> A, then trash A, reassign idSrc -> B, repair -> must follow idSrc to B!
+  const rowBySource = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-by-source");
+  attach(host.blocks, srcDb, rowBySource);
+  setCell(
+    cells,
+    "src-row-by-source",
+    relCol,
+    encodeProperty([{ source_id: idSrc }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  // Row linked via direct AFFiNE doc ID -> A (no source_id), then trash A, repair, reassign idSrc -> B, restore A -> must stay bound to A!
+  const rowByDirect = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-by-direct");
+  attach(host.blocks, srcDb, rowByDirect);
+  setCell(
+    cells,
+    "src-row-by-direct",
+    relCol,
+    encodeProperty([{ id: idDocA }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: false,
+    }),
+  );
+  session.entry(idDocA).set("trash", true);
+  recordSourceId(session, idSrc, idDocB);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-by-source", "src-row-by-direct"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-by-source", relCol), relCol).relation, [{ id: idDocB }]);
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-by-direct", relCol), relCol).relation, []);
+  // Restore A and repair again: source_id row stays on B, direct row re-links back to A!
+  session.entry(idDocA, true).set("trash", false);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-by-source", "src-row-by-direct"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-by-source", relCol), relCol).relation, [{ id: idDocB }]);
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-by-direct", relCol), relCol).relation, [{ id: idDocA }]);
+
+  // Major 2 (re-check): dual link A -> B, trash B, repair A, restore B, clear A -> B must have NO stale backlink to A!
+  const lifeDocA = "aaaaaaaa-2222-4222-8222-222222222201";
+  const lifeDocB = "aaaaaaaa-2222-4222-8222-222222222202";
+  session.addPage(lifeDocA, "Lifecycle A");
+  session.addPage(lifeDocB, "Lifecycle B");
+  const lifeSRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-life");
+  lifeSRow.set("prop:contractDocId", lifeDocA);
+  attach(host.blocks, srcDb, lifeSRow);
+  const lifeTRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-life");
+  lifeTRow.set("prop:contractDocId", lifeDocB);
+  attach(host.blocks, targetDb, lifeTRow);
+  session.entry(lifeDocB).set("contractParent", { data_source_id: `${hostId}:target-db` });
+  session.entry(lifeDocB).set("contractRowId", "target-row-life");
+  setCell(cells, "src-row-life", relCol, {
+    resolved: [{ id: lifeDocB }],
+    slots: [{ kind: "resolved", id: lifeDocB, direct_doc_id: true }],
+    hasPending: false,
+  });
+  await syncDualRelationTargets(session, relCol, lifeDocA, [], [lifeDocB], dirtyDocs, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-life", backCol), backCol).relation, [{ id: lifeDocA }]);
+  // Trash B -> repair A -> restore B -> clear A
+  session.entry(lifeDocB).set("trash", true);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-life"]),
+  );
+  session.entry(lifeDocB, true).set("trash", false);
+  const prevLife = previousRelationIdsForDualSync(session, cells, "src-row-life", relCol);
+  setCell(cells, "src-row-life", relCol, { resolved: [], slots: [], hasPending: false });
+  await syncDualRelationTargets(session, relCol, lifeDocA, prevLife, [], dirtyDocs, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-life", backCol), backCol).relation, []);
+  // Another repair on targetDb must also keep B's backlinks empty!
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
+    new Set(["target-row-life"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-life", backCol), backCol).relation, []);
   metaDoc.destroy();
 }
 

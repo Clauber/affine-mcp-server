@@ -34,7 +34,7 @@ export type Column = {
   data: Record<string, any>;
 };
 export type RelationSlot =
-  | { kind: "resolved"; id: string; source_id?: string }
+  | { kind: "resolved"; id: string; source_id?: string; direct_doc_id?: boolean }
   | { kind: "pending"; source_id: string; direct_doc_id?: boolean };
 export type EncodedRelation = {
   resolved: Array<{ id: string }>;
@@ -179,12 +179,14 @@ const optionCodec = (multi: boolean): PropertyCodec => ({
   schema: (c) => ({ options: optionsFor(c) }),
   compare: (v) => (multi ? (v ?? []).map((o: any) => o.name ?? o) : (v?.name ?? v)),
   filter: (op, v, c) => {
+    const findOption = (item: any) =>
+      optionsFor(c).find((o) => o.id === item) ?? optionsFor(c).find((o) => o.name === item);
     if (op === "is_empty" || op === "is_not_empty")
       return nativeLeaf(c, op === "is_empty" ? "isEmpty" : "isNotEmpty");
     if (!multi && (op === "is_one_of" || op === "is_not_one_of")) {
       if (!Array.isArray(v)) invalid(`Filter "${op}" on "${c.name}" requires an array.`);
       const ids = v.map((item) => {
-        const opt = optionsFor(c).find((o) => o.id === item || o.name === item);
+        const opt = findOption(item);
         if (!opt) invalid(`Unknown option "${item}" in filter on "${c.name}".`);
         return opt.id;
       });
@@ -193,13 +195,13 @@ const optionCodec = (multi: boolean): PropertyCodec => ({
     if (multi && (op === "contains_one_of" || op === "does_not_contain_one_of")) {
       if (!Array.isArray(v)) invalid(`Filter "${op}" on "${c.name}" requires an array.`);
       const ids = v.map((item) => {
-        const opt = optionsFor(c).find((o) => o.id === item || o.name === item);
+        const opt = findOption(item);
         if (!opt) invalid(`Unknown option "${item}" in filter on "${c.name}".`);
         return opt.id;
       });
       return nativeLeaf(c, op === "contains_one_of" ? "containsOneOf" : "doesNotContainOneOf", [ids]);
     }
-    const option = optionsFor(c).find((o) => o.id === v || o.name === v);
+    const option = findOption(v);
     return nativeLeaf(
       c,
       multi
@@ -370,15 +372,16 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
                 message: `Property "${c.name}" references unmigrated target "${target.source_id}". Link is deferred until the target is migrated and repaired.`,
               });
             } else {
-              if (target.via_map || explicitSource) usedSourceMapping = true;
-              slots.push({
-                kind: "resolved",
-                id: target.id,
-                ...(target.source_id ? { source_id: target.source_id } : {}),
-              });
+              const bySourceId = Boolean(target.via_map || explicitSource);
+              if (bySourceId) usedSourceMapping = true;
+              slots.push(
+                bySourceId && target.source_id
+                  ? { kind: "resolved", id: target.id, source_id: target.source_id }
+                  : { kind: "resolved", id: target.id, direct_doc_id: true },
+              );
             }
           } else {
-            slots.push({ kind: "resolved", id: rawId });
+            slots.push({ kind: "resolved", id: rawId, direct_doc_id: true });
           }
         }
         const resolved = slots
@@ -429,8 +432,9 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
     }),
     store: (v: EncodedRelation | Array<{ id: string }>) => {
       const resolved = Array.isArray(v) ? v : (v?.resolved ?? []);
-      const slots = Array.isArray(v) ? resolved.map((x) => ({ kind: "resolved" as const, id: x.id })) : (v?.slots ?? []);
-      const hasPending = !Array.isArray(v) && Boolean(v?.hasPending);
+      const slots: RelationSlot[] = Array.isArray(v)
+        ? resolved.map((x) => ({ kind: "resolved" as const, id: x.id, direct_doc_id: true }))
+        : (v?.slots ?? []);
       const text = new Y.Text();
       const deltas: any[] = [];
       resolved.forEach((x: any, idx: number) => {
@@ -441,7 +445,7 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
       return {
         value: text,
         contractValue: resolved,
-        ...(hasPending ? { [pendingRelationsKey]: slots } : {}),
+        ...(slots.length ? { [pendingRelationsKey]: slots } : {}),
       };
     },
   },

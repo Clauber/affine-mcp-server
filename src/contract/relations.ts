@@ -34,30 +34,28 @@ export function normalizeSourceId(raw: string): string {
   return candidate;
 }
 
-function isPageActive(session: ContractSession, page: Y.Map<any>): boolean {
-  if (pageIsTrashed(page) || page.get("contractHolding")) return false;
-  const parent = page.get("contractParent");
-  if (parent?.data_source_id) {
-    const dsId = String(parent.data_source_id);
-    if (session.meta.get(trashKey(dsId))) return false;
-    try {
-      const hostDocId = session.ref(dsId).docId;
-      const host = session.pages().find((p) => p.get("id") === hostDocId);
-      if (host && pageIsTrashed(host)) return false;
-    } catch {
-      // Ignore unparseable parent ref.
-    }
-  }
-  return true;
-}
-
 function activePageMap(session: ContractSession): Map<string, Y.Map<any>> {
-  return new Map(
-    session
-      .pages()
-      .filter((p) => isPageActive(session, p))
-      .map((p) => [String(p.get("id")), p]),
-  );
+  const allPages = session.pages();
+  const byId = new Map<string, Y.Map<any>>();
+  for (const p of allPages) byId.set(String(p.get("id")), p);
+  const active = new Map<string, Y.Map<any>>();
+  for (const p of allPages) {
+    if (pageIsTrashed(p) || p.get("contractHolding")) continue;
+    const parent = p.get("contractParent");
+    if (parent?.data_source_id) {
+      const dsId = String(parent.data_source_id);
+      if (session.meta.get(trashKey(dsId))) continue;
+      try {
+        const hostDocId = session.ref(dsId).docId;
+        const host = byId.get(hostDocId);
+        if (host && pageIsTrashed(host)) continue;
+      } catch {
+        // Ignore unparseable parent ref.
+      }
+    }
+    active.set(String(p.get("id")), p);
+  }
+  return active;
 }
 
 /** Returns an attached Y.Map for the Notion-to-AFFiNE ID map (attaching plain-object fallback only on create). */
@@ -220,10 +218,12 @@ export function decodeLiveRelationIds(
 }
 
 /**
- * Returns the union of live cell target IDs and the last contract-synchronized target IDs so
- * clearing or updating a forward dual relation cleans up backlinks even after native UI edits.
+ * Returns the union of live cell target IDs, last contract-synchronized target IDs, and
+ * any pending slot targets that resolve to a page, so clearing or updating a forward dual
+ * relation cleans up backlinks even after native edits or trash/repair/restore cycles.
  */
 export function previousRelationIdsForDualSync(
+  session: ContractSession,
   cells: Y.Map<any> | undefined,
   rowId: string,
   column: Column,
@@ -238,10 +238,18 @@ export function previousRelationIdsForDualSync(
       if (typeof item?.id === "string") ids.add(item.id);
     }
   }
-  const pending = readPendingSlots(cells as Y.Map<any>, rowId, column.id);
+  const pending = readPendingSlots(cells, rowId, column.id);
   if (pending) {
+    const map = readSourceIdMap(session);
     for (const slot of pending) {
-      if (slot.kind === "resolved") ids.add(slot.id);
+      if (slot.kind === "resolved") {
+        ids.add(slot.id);
+      } else if (slot.direct_doc_id) {
+        ids.add(slot.source_id);
+      } else {
+        const mapped = map[slot.source_id];
+        if (mapped) ids.add(mapped);
+      }
     }
   }
   return [...ids];
@@ -288,7 +296,6 @@ export function writeRelationCell(
   const resolved = uniqueSlots
     .filter((slot): slot is Extract<RelationSlot, { kind: "resolved" }> => slot.kind === "resolved")
     .map((slot) => ({ id: slot.id }));
-  const hasPending = uniqueSlots.some((slot) => slot.kind === "pending");
   const deltas = relationDeltas(resolved.map((x) => x.id));
   const cell = new Y.Map<any>();
   cell.set("columnId", column.id);
@@ -298,7 +305,7 @@ export function writeRelationCell(
   if (deltas.length) text.applyDelta(deltas);
   cell.set("contractValue", resolved);
   cell.set("contractNativeValue", deltas);
-  if (hasPending) cell.set(pendingRelationsKey, uniqueSlots);
+  if (uniqueSlots.length) cell.set(pendingRelationsKey, uniqueSlots);
 }
 
 export function databaseSourceIdSummary(session: ContractSession, block: Y.Map<any>, loadedBlocks: Y.Map<any>) {
@@ -382,9 +389,9 @@ export async function syncDualRelationTargets(
   const sourceEntry = session.pages().find((p) => p.get("id") === sourceDocId);
   const sourceRowSourceId = typeof sourceEntry?.get(sourceIdProp) === "string" ? String(sourceEntry.get(sourceIdProp)) : undefined;
 
-  const rowIdForTarget = (targetDocId: string): string | undefined => {
+  const rowIdForTarget = (targetDocId: string, includeTrashed = false): string | undefined => {
     try {
-      const entry = session.entry(targetDocId);
+      const entry = session.entry(targetDocId, includeTrashed);
       if (entry.get("contractParent")?.data_source_id === targetDbFormattedId) {
         return entry.get("contractRowId");
       }
@@ -419,11 +426,11 @@ export async function syncDualRelationTargets(
         return slot;
       });
       if (!resolvedInPlace) {
-        updated.push({
-          kind: "resolved",
-          id: sourceDocId,
-          ...(sourceRowSourceId ? { source_id: sourceRowSourceId } : {}),
-        });
+        updated.push(
+          sourceRowSourceId
+            ? { kind: "resolved", id: sourceDocId, source_id: sourceRowSourceId }
+            : { kind: "resolved", id: sourceDocId, direct_doc_id: true },
+        );
       }
       writeRelationCell(cells, targetRowId, reverseCol, updated);
       changed = true;
@@ -442,14 +449,15 @@ export async function syncDualRelationTargets(
       cells,
       targetRowId,
       reverseCol,
-      [...live.ids, sourceDocId].map((id) => ({ kind: "resolved" as const, id })),
+      [...live.ids, sourceDocId].map((id) => ({ kind: "resolved" as const, id, direct_doc_id: true })),
     );
     changed = true;
   }
 
-  // 2. Remove stale reverse links for targets removed from the forward relation.
+  // 2. Remove stale reverse links for targets removed from the forward relation (including currently trashed targets
+  // so restoring them later never resurrects an unlinked backlink).
   for (const removedDocId of removedUnique) {
-    const targetRowId = rowIdForTarget(removedDocId);
+    const targetRowId = rowIdForTarget(removedDocId, true);
     if (!targetRowId) continue;
     const existingSlots = readPendingSlots(cells, targetRowId, reverseCol.id);
     if (cellHasNativeEdits(cells, targetRowId, reverseCol.id)) {
@@ -522,12 +530,11 @@ export async function repairDatabaseRelations(
       if (!slots) {
         const live = decodeLiveRelationIds(cells, rowId, col);
         if (!live.ok || !live.ids.length) continue;
-        // Fully resolved cell whose targets are all active requires no changes.
+        // Fully resolved legacy cell without stored slot metadata: treat links as direct AFFiNE targets.
         if (live.ids.every((id) => activePages.has(id))) continue;
-        slots = live.ids.map((id) => {
-          const mappedSource = reverseSourceByDoc.get(id);
-          return mappedSource ? { kind: "resolved" as const, id, source_id: mappedSource } : { kind: "resolved" as const, id };
-        });
+        slots = live.ids.map((id) => ({ kind: "resolved" as const, id, direct_doc_id: true }));
+      } else if (slots.every((s) => s.kind === "resolved" && activePages.has(s.id))) {
+        continue;
       }
       if (cellHasNativeEdits(cells, rowId, col.id)) {
         warnings.push({
@@ -543,28 +550,34 @@ export async function repairDatabaseRelations(
         if (slot.kind === "resolved") {
           if (activePages.has(slot.id)) return slot;
           // Target (or its parent database) was trashed or deleted since initial write.
-          const currentMappedSource = reverseSourceByDoc.get(slot.id) ?? slot.source_id;
-          if (currentMappedSource) {
-            const reResolved = resolveRelationTarget(session, { source_id: currentMappedSource });
+          // Preserve original link identity: source_id links re-resolve strictly via workspace ID map;
+          // direct AFFiNE doc links stay bound to their exact AFFiNE doc ID.
+          if (!slot.direct_doc_id && slot.source_id) {
+            const reResolved = resolveRelationTarget(session, { source_id: slot.source_id });
             if (reResolved.kind === "resolved") {
               cellChanged = true;
               resolvedLinks++;
               removedResolvedIds.push(slot.id);
               newlyResolvedIds.push(reResolved.id);
-              return { kind: "resolved", id: reResolved.id, source_id: currentMappedSource };
+              return { kind: "resolved", id: reResolved.id, source_id: slot.source_id };
             }
+            cellChanged = true;
+            removedResolvedIds.push(slot.id);
+            remainingMissing.push({ row_id: rowLabel, property: col.name, source_id: slot.source_id });
+            warnings.push({
+              code: "relation_target_missing",
+              message: `Property "${col.name}" on row "${rowLabel}" previously linked to trashed or missing target "${slot.source_id}"; link was deferred until an active target is available.`,
+            });
+            return { kind: "pending", source_id: slot.source_id };
           }
           cellChanged = true;
           removedResolvedIds.push(slot.id);
-          const missingId = currentMappedSource ?? slot.id;
-          remainingMissing.push({ row_id: rowLabel, property: col.name, source_id: missingId });
+          remainingMissing.push({ row_id: rowLabel, property: col.name, source_id: slot.id });
           warnings.push({
             code: "relation_target_missing",
-            message: `Property "${col.name}" on row "${rowLabel}" previously linked to trashed or missing target "${missingId}"; link was deferred until an active target is available.`,
+            message: `Property "${col.name}" on row "${rowLabel}" previously linked to trashed or missing target "${slot.id}"; link was deferred until an active target is available.`,
           });
-          return currentMappedSource
-            ? { kind: "pending", source_id: currentMappedSource }
-            : { kind: "pending", source_id: slot.id, direct_doc_id: true };
+          return { kind: "pending", source_id: slot.id, direct_doc_id: true };
         }
         // Pending slot: only match direct AFFiNE doc IDs when explicitly downgraded from a direct AFFiNE link.
         if (slot.direct_doc_id) {

@@ -376,7 +376,7 @@ export function registerPageTools(context: ContractContext) {
             if (encoded[c.id] !== undefined) {
               const prevIds =
                 columnType(c) === "relation" && c.data?.dualPropertyName
-                  ? previousRelationIdsForDualSync(cells, rowId, c)
+                  ? previousRelationIdsForDualSync(s, cells, rowId, c)
                   : [];
               setCell(cells, rowId, c, encoded[c.id]);
               if (columnType(c) === "title") {

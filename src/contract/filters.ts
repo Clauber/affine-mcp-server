@@ -41,7 +41,8 @@ function comparable(value: any, type: string): any {
 function optionOperand(column: Column, want: any, type: ContractPropertyType): any {
   const options = optionsFor(column);
   const resolve = (item: any) => {
-    const match = options.find((o) => o.id === item || o.name === item);
+    // Prefer exact ID match before display-name match to avoid ID/name collisions.
+    const match = options.find((o) => o.id === item) ?? options.find((o) => o.name === item);
     if (!match) return item;
     // `people` cells decode as `{ object: "user", id }`, so predicates match user IDs rather than display names.
     return type === "people" ? match.id : match.name;
@@ -169,10 +170,11 @@ export function decodeNativeFilter(rawNode: any, columns: Column[]): Filter | nu
   }
   if (type === "multi_select" || type === "people") {
     const ids = Array.isArray(arg) ? arg : [arg];
+    const opts = optionsFor(column);
     const values =
       type === "people"
-        ? ids.map((id) => optionsFor(column).find((o) => o.id === id || o.name === id)?.id ?? String(id))
-        : ids.map((id) => optionsFor(column).find((o) => o.id === id)?.name ?? String(id));
+        ? ids.map((id) => (opts.find((o) => o.id === id) ?? opts.find((o) => o.name === id))?.id ?? String(id))
+        : ids.map((id) => opts.find((o) => o.id === id)?.name ?? String(id));
     if (fn === "doesNotContainOneOf") {
       return {
         property: column.name,
