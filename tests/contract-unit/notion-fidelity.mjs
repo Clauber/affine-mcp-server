@@ -678,6 +678,7 @@ const snapshot = (db) => JSON.stringify(db.toJSON());
   const board = ok(await call("affine_create_view", { database_id: created.database_id, data_source_id: created.data_source_id, name: "Board", type: "board", group_by: "Stage" }));
   const view = (await s.database(created.database_id)).block.get("prop:views").toArray().find((v) => v.get("id") === s.ref(board.view_id).viewId);
   const open = created.properties.Stage.options[0].id,
+    done = created.properties.Stage.options[1].id,
     entry = new Y.Map(),
     groups = new Y.Array();
   entry.set("key", open);
@@ -686,10 +687,14 @@ const snapshot = (db) => JSON.stringify(db.toJSON());
   groups.push([entry]);
   view.set("groupProperties", groups);
   ok(await call("affine_update_view", { view_id: board.view_id, group_by: { property: "Stage", hide_empty: false, sort: "descending" } }));
-  assert.deepEqual(view.get("groupProperties").toJSON(), [{ key: open, hide: true, manuallyCardSort: ["row-1"] }]);
+  assert.deepEqual(view.get("groupProperties").toJSON(), [
+    { key: "Ungroups", hide: false, manuallyCardSort: [] },
+    { key: open, hide: true, manuallyCardSort: ["row-1"] },
+    { key: done, hide: false, manuallyCardSort: [] },
+  ]);
   assert.deepEqual(view.get("groupBy").toJSON(), { type: "groupBy", columnId: created.properties.Stage.id, name: "select", sort: { desc: true }, hideEmpty: false });
   ok(await call("affine_update_view", { view_id: board.view_id, name: "Renamed board" }));
-  assert.equal(view.get("groupProperties").length, 1);
+  assert.equal(view.get("groupProperties").length, 3);
   ok(await call("affine_update_view", { view_id: board.view_id, group_by: "Area" }));
   assert.deepEqual(view.get("groupProperties").toJSON(), []);
   assert.equal(ok(await call("affine_fetch_view", { view_id: board.view_id })).group_by.property, created.properties.Area.id);

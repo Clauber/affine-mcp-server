@@ -5,8 +5,8 @@
 //   - KU01: Exact Notion placement on BOTH mirrored hubs (callout, headings, linked-doc cards, inline DBs, trailing blocks) after reload
 //   - KU02: Real 18-column Persona Library Default view column order, repaired relation order in Persona Two's cell, and click navigation to Evidence X
 //   - KU03: Real 21-column VibeGate Creative Reference Library Default view column order, row-page media, and Attachment column thumbnail
-//   - KU04: Real 19-column Creative Briefs 3 views (Default view, In Progress [hide_empty:true + manual Brief Status order], Completed [4-way OR]),
-//           exact visible/hidden columns, exact row sets, and option colors before and after reload
+//   - KU04: Real 19-column Creative Briefs 3 views (Default view, In Progress [hide_empty:true + manual Brief Status order], Completed [4-way OR via is_one_of]),
+//           exact Creative hub DOM order, visible columns, manual groups, and matching rows before and after reload
 import { mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -111,7 +111,7 @@ await run.check("KU01-inline-placement", "Mirrored Client & Persona Brain and Cr
     "CALLOUT:Client & Persona Brain hub overview.",
     "Evidence standard",
     "Offer boundary",
-    `CARD:${blockOf(ids.cards.offerTruthCardId)}`,
+    "Client, Services & Offer Truth",
     `DB:${blockOf(ids.databases.persona.database_id)}`,
     `DB:${blockOf(ids.databases.evidence.database_id)}`,
     `DB:${blockOf(ids.databases.reference.database_id)}`,
@@ -300,6 +300,12 @@ await run.check("KU04-creative-briefs-three-views-reload", "Mirrored Creative Br
   await p.locator(dbSel(ids.databases.briefs.database_id)).first().waitFor({ timeout: 60000 });
   await p.waitForTimeout(2500);
   await dismissAppBanner();
+  const creativeDomAfter = await readHubDomOrder();
+  r.output("creative_dom_order_after_reload", creativeDomAfter);
+  r.assert(
+    same(creativeDomAfter, wantCreative),
+    `Creative hub DOM order mismatch after reload: got ${JSON.stringify(creativeDomAfter)}, want ${JSON.stringify(wantCreative)}`,
+  );
   const afterReload = await readAllViews("after-reload");
   r.output("before_reload", first);
   r.output("after_reload", afterReload);

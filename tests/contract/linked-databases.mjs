@@ -13,6 +13,21 @@ import path from "node:path";
 import {
   SHAPES, collectAll, createRun, freshWorkspaceServer, pngBytes, postMultipart, startServer, writeValue,
 } from "./harness.mjs";
+import {
+  PERSONA_DEFAULT_ORDER,
+  REFERENCE_DEFAULT_ORDER,
+  BRIEFS_ALL_COLUMNS,
+  BRIEFS_DEFAULT_VISIBLE,
+  BRIEFS_IN_PROGRESS_VISIBLE,
+  BRIEFS_COMPLETED_VISIBLE,
+  BRIEF_STATUS_MANUAL_ORDER,
+  viewPropertiesFor,
+  expectedViewLayout,
+  personaBaseProperties,
+  referenceBaseProperties,
+  briefsProperties,
+  assertSchemaParity,
+} from "./fixtures/client-brain-linked-databases.mjs";
 
 const run = createRun("linked-databases");
 let workspaceId = null;
@@ -46,126 +61,6 @@ const SRC = {
 };
 const dashed = (h) => `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 
-// Exact Notion column orders and visible subsets.
-const PERSONA_DEFAULT_ORDER = [
-  "Persona",
-  "Ad-Entry Moment",
-  "Argument Status",
-  "Awareness",
-  "Core Argument",
-  "Core Problem",
-  "Creative Patterns & Concepts",
-  "Customer State",
-  "Evidence Status",
-  "Last Reviewed",
-  "Offer / Scope",
-  "Primary Desire",
-  "Research Evidence & Signals",
-  "Sophistication",
-  "Source Count",
-  "Status",
-  "Ad Concepts",
-  "Market Research Plans",
-];
-
-const REFERENCE_DEFAULT_ORDER = [
-  "Creative Pattern / Reference",
-  "One-Frame Argument",
-  "Destination",
-  "Test Hypothesis",
-  "Reference Image",
-  "Confidence",
-  "Reference URL",
-  "Record Type",
-  "Priority",
-  "Persona",
-  "Creative Briefs",
-  "Why It Fits",
-  "Format",
-  "Pain Point",
-  "Pattern Type",
-  "Research Evidence",
-  "Last Reviewed",
-  "Result / Learning",
-  "Performance Evidence",
-  "Status",
-  "Source / Creator",
-];
-
-const BRIEFS_ALL_COLUMNS = [
-  "Creative Brief",
-  "Originating Concept",
-  "Approval Decision",
-  "Status",
-  "Primary Text & Headlines",
-  "VibeGate References",
-  "Destination",
-  "Asset Link",
-  "Brief Status",
-  "Launch State",
-  "Stable Creative ID",
-  "Verified Learnings",
-  "Learning",
-  "Format",
-  "Brief Objective",
-  "Performance Result",
-  "Next Action",
-  "Market Research Plans",
-  "Write the Script",
-];
-
-const BRIEFS_DEFAULT_VISIBLE = [
-  "Creative Brief",
-  "Brief Objective",
-  "Format",
-  "Market Research Plans",
-  "Next Action",
-  "Originating Concept",
-  "Status",
-  "VibeGate References",
-  "Write the Script",
-];
-
-const BRIEFS_IN_PROGRESS_VISIBLE = [
-  "Creative Brief",
-  "Stable Creative ID",
-  "Brief Status",
-  "Approval Decision",
-  "Format",
-  "Asset Link",
-  "Destination",
-  "Launch State",
-];
-
-const BRIEFS_COMPLETED_VISIBLE = [
-  "Creative Brief",
-  "Stable Creative ID",
-  "Format",
-  "Asset Link",
-  "Launch State",
-  "Performance Result",
-  "Learning",
-];
-
-const BRIEF_STATUS_MANUAL_ORDER = [
-  "Idea",
-  "Upcoming",
-  "Briefing Shared",
-  "Creatives Made",
-  "Needs Review",
-  "Approved",
-  "Archived",
-  null,
-];
-
-function viewPropertiesFor(allColumns, visibleOrder) {
-  const visSet = new Set(visibleOrder);
-  return [
-    ...visibleOrder.map((name) => ({ property_id: name, visible: true })),
-    ...allColumns.filter((name) => !visSet.has(name)).map((name) => ({ property_id: name, visible: false })),
-  ];
-}
-
 await run.check("K00-workspace", "Create a fresh workspace on AFFiNE 0.27.5", async (r) => {
   ({ server: run.server, workspaceId } = await freshWorkspaceServer(r, "linked-databases"));
   ids.workspace_id = workspaceId;
@@ -181,10 +76,6 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
   const evidenceDoc = r.ok(await r.call("create_doc", { workspaceId, title: "Research Evidence & Signals" }), "create Research Evidence skeleton doc");
   const emptyRefDoc = r.ok(await r.call("create_doc", { workspaceId, title: "VibeGate Creative Reference Library" }), "create empty Creative Reference skeleton doc");
   const emptyBriefsDoc = r.ok(await r.call("create_doc", { workspaceId, title: "Creative Briefs" }), "create empty Creative Briefs skeleton doc");
-  const offerTruthDoc = (await r.tool("affine_create_pages", {
-    parent: { workspace_id: workspaceId },
-    pages: [{ properties: { title: "Client, Services & Offer Truth" }, content_markdown: "Canonical offer truth.\n" }],
-  }, SHAPES.create_pages, "create Offer Truth doc")).pages[0];
   const nurtureDoc = (await r.tool("affine_create_pages", {
     parent: { workspace_id: workspaceId },
     pages: [{ properties: { title: "Nurture emails" }, content_markdown: "Nurture email drafts.\n" }],
@@ -193,16 +84,6 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
     parent: { workspace_id: workspaceId },
     pages: [{ properties: { title: "Supporting Linked Targets" }, content_markdown: "Supporting target tables.\n" }],
   }, SHAPES.create_pages, "create Supporting Targets doc")).pages[0];
-
-  ids.skeletonDocs = {
-    personaDocId: emptyPersonaDoc.docId,
-    evidenceDocId: evidenceDoc.docId,
-    referenceDocId: emptyRefDoc.docId,
-    briefsDocId: emptyBriefsDoc.docId,
-    offerTruthDocId: offerTruthDoc.id,
-    nurtureDocId: nurtureDoc.id,
-    supportingHostId: supportingHost.id,
-  };
 
   // Confirm the three mirrored skeleton database docs start with one empty paragraph and no database.
   for (const [label, docId] of [
@@ -218,7 +99,8 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
   }
 
   // 2. Create the two hubs mirroring live GxdeKQ6Pgq ('Client & Persona Brain') and 8UhH9CaMq5 ('Creative Briefs & Outputs'),
-  //    starting with callouts, headings/paragraphs, and native affine:embed-linked-doc cards pointing to the skeleton docs.
+  //    starting with callouts, headings/paragraphs, a contract child_page ('Client, Services & Offer Truth'), and
+  //    native affine:embed-linked-doc cards pointing to the skeleton docs.
   const hubs = await r.tool("affine_create_pages", {
     parent: { workspace_id: workspaceId },
     pages: [
@@ -249,11 +131,23 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
   const creativeHub = hubs.pages[1];
   ids.hubs = { personaHubId: personaHub.id, creativeHubId: creativeHub.id };
 
+  // Create 'Client, Services & Offer Truth' as a child_page of Client & Persona Brain so K01 exercises child_page.block_id live.
+  const offerTruthDoc = (await r.tool("affine_create_pages", {
+    parent: { page_id: personaHub.id },
+    pages: [{ properties: { title: "Client, Services & Offer Truth" }, content_markdown: "Canonical offer truth.\n" }],
+  }, SHAPES.create_pages, "create Offer Truth child page")).pages[0];
+
+  ids.skeletonDocs = {
+    personaDocId: emptyPersonaDoc.docId,
+    evidenceDocId: evidenceDoc.docId,
+    referenceDocId: emptyRefDoc.docId,
+    briefsDocId: emptyBriefsDoc.docId,
+    offerTruthDocId: offerTruthDoc.id,
+    nurtureDocId: nurtureDoc.id,
+    supportingHostId: supportingHost.id,
+  };
+
   // Attach native affine:embed-linked-doc cards mirroring GxdeKQ6Pgq and 8UhH9CaMq5.
-  const offerTruthCard = r.ok(
-    await r.call("append_block", { workspaceId, docId: personaHub.id, type: "embed_linked_doc", pageId: offerTruthDoc.id }),
-    "append Offer Truth linked card",
-  );
   const personaCard = r.ok(
     await r.call("append_block", { workspaceId, docId: personaHub.id, type: "embed_linked_doc", pageId: emptyPersonaDoc.docId }),
     "append Persona Library linked card",
@@ -280,7 +174,6 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
     "append Nurture emails linked card",
   );
   ids.cards = {
-    offerTruthCardId: `${personaHub.id}:${offerTruthCard.blockId}`,
     personaCardId: `${personaHub.id}:${personaCard.blockId}`,
     evidenceCardId: `${personaHub.id}:${evidenceCard.blockId}`,
     referenceCardId: `${personaHub.id}:${referenceCard.blockId}`,
@@ -292,6 +185,8 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
   const creativeBefore = await collectAll(r, "affine_get_block_children", { block_id: creativeHub.id });
   const blockByText = (list, text) => r.need(list.find((b) => (b.content?.text ?? "").trim() === text), `block "${text}"`);
   const cardByTitle = (list, title) => r.need(list.find((b) => b.type === "link_to_page" && b.content?.title === title), `card "${title}"`);
+  const childPageByTitle = (list, title) =>
+    r.need(list.find((b) => b.type === "child_page" && b.content?.title === title), `child_page "${title}"`);
 
   // Position validation guards: reject cross-page anchor and dual anchor before mutating.
   r.error(
@@ -353,12 +248,16 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
   }, SHAPES.create_database, "create inline Ad Concepts");
 
   // 5. Convert Client & Persona Brain in place at exact Notion order:
-  //    callout, 'Evidence standard', 'Offer boundary', page 'Client, Services & Offer Truth',
+  //    callout, 'Evidence standard', 'Offer boundary', child_page 'Client, Services & Offer Truth',
   //    then inline Persona Library, Research Evidence & Signals, VibeGate Creative Reference Library, then the rest.
-  const offerTruthCardBlock = cardByTitle(personaBefore, "Client, Services & Offer Truth");
+  const offerTruthChild = childPageByTitle(personaBefore, "Client, Services & Offer Truth");
+  r.assert(
+    typeof offerTruthChild.block_id === "string" && offerTruthChild.block_id.startsWith(`${personaHub.id}:`),
+    `child_page missing host block_id: ${JSON.stringify(offerTruthChild)}`,
+  );
 
-  // Create Research Evidence & Signals first (positioned after Offer Truth card), then insert Persona Library before it
-  // and VibeGate Creative Reference Library after it (exercising BOTH after_block_id and before_block_id!).
+  // Place Research Evidence & Signals after the child_page's block_id, then Persona Library before it
+  // and VibeGate Creative Reference Library after it (exercising both after_block_id and before_block_id).
   const evidenceDb = await r.tool("affine_create_database", {
     parent: { page_id: personaHub.id },
     title: "Research Evidence & Signals",
@@ -367,197 +266,51 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
       Signal: { type: "title" },
       Kind: { type: "select", options: option("Sales Call", "Interview", "Review Mining") },
     },
-    position: { after_block_id: offerTruthCardBlock.id },
+    position: { after_block_id: offerTruthChild.block_id },
   }, SHAPES.create_database, "create inline Research Evidence & Signals");
 
-  // Create VibeGate Creative Reference Library (exact 21-column Notion schema + brown 'Learning Captured' fallback!)
-  // Start with self-standing properties, then add dual Persona & Creative Briefs relation columns once those DBs exist
-  // while preserving exact 21-column Default view order via update_view!
-  // Better: create Persona Library first (18 columns, pointing Creative Patterns & Concepts later or directly), wait:
-  // We want exact schema column order on create_database! Since Persona Library references Creative Reference Library
-  // and Creative Reference Library references Persona Library AND Creative Briefs, create Persona Library & Creative Reference Library
-  // with their non-cyclic targets and add the mutual relation target via update_data_source, OR pass placeholder then update!
-  // Let's create Persona Library BEFORE Research Evidence & Signals (with exact 18 columns; Creative Patterns & Concepts targets
-  // evidenceDb temporarily? No — never use fake targets! Instead create the 3 databases in topological order or add the 2 mutual
-  // reverse columns cleanly with update_data_source and set exact Default view column order via initial_view / update_view!).
-  // Even cleaner: Persona Library has 17 columns + add `Creative Patterns & Concepts` after Reference DB exists,
-  // Creative Reference Library has 20 columns + add `Creative Briefs` after Briefs DB exists,
-  // Creative Briefs has ALL 19 columns at creation time because Persona, Ad Concepts, Reference, Plans, Primary Text, Learnings ALL exist!
-  // Then update Default view on Persona Library and Creative Reference Library to the EXACT 18-column and 21-column Notion order!
-
+  const personaBase = personaBaseProperties({
+    plansId: plansDb.data_source_id,
+    conceptsId: conceptsDb.data_source_id,
+    evidenceId: evidenceDb.data_source_id,
+  });
   const personaDb = await r.tool("affine_create_database", {
     parent: { page_id: personaHub.id },
     title: "Persona Library",
     is_inline: true,
-    properties: {
-      Persona: { type: "title" },
-      "Last Reviewed": { type: "date" },
-      "Source Count": { type: "number" },
-      "Primary Desire": { type: "rich_text" },
-      "Customer State": { type: "rich_text" },
-      "Ad-Entry Moment": { type: "rich_text" },
-      "Core Problem": { type: "rich_text" },
-      "Offer / Scope": { type: "rich_text" },
-      "Core Argument": { type: "rich_text" },
-      "Market Research Plans": { type: "relation", relation: { data_source_id: plansDb.data_source_id } },
-      "Ad Concepts": { type: "relation", relation: { data_source_id: conceptsDb.data_source_id } },
-      "Research Evidence & Signals": {
-        type: "relation",
-        relation: { data_source_id: evidenceDb.data_source_id, dual_property_name: "Personas" },
-      },
-      Sophistication: { type: "select", options: option("Stage 1", "Stage 2", "Stage 3", "Stage 4", "Stage 5") },
-      "Argument Status": { type: "select", options: option("Not Started", "Under Review", "Approved", "Needs Work") },
-      Status: { type: "select", options: option("Draft", "Active", "Retired") },
-      "Evidence Status": { type: "select", options: option("Insufficient", "Signal-backed", "Validated") },
-      Awareness: {
-        type: "select",
-        options: option("Problem Unaware", "Problem Aware", "Solution Aware", "Product Aware", "Most Aware"),
-      },
-    },
+    properties: personaBase,
     position: { before_block_id: evidenceDb.database_id },
   }, SHAPES.create_database, "create inline Persona Library");
 
+  const referenceBase = referenceBaseProperties({
+    personaId: personaDb.data_source_id,
+    evidenceId: evidenceDb.data_source_id,
+  });
   const referenceDb = await r.tool("affine_create_database", {
     parent: { page_id: personaHub.id },
     title: "VibeGate Creative Reference Library",
     is_inline: true,
-    properties: {
-      "Creative Pattern / Reference": { type: "title" },
-      "One-Frame Argument": { type: "rich_text" },
-      Destination: { type: "url" },
-      "Test Hypothesis": { type: "rich_text" },
-      "Reference Image": { type: "files" },
-      Confidence: { type: "select", options: option("Low", "Medium", "High") },
-      "Reference URL": { type: "url" },
-      "Record Type": { type: "select", options: option("Ad", "Pattern", "Landing Page") },
-      Priority: { type: "select", options: option("High", "Medium", "Low") },
-      Persona: {
-        type: "relation",
-        relation: { data_source_id: personaDb.data_source_id, dual_property_name: "Creative Patterns & Concepts" },
-      },
-      "Why It Fits": { type: "rich_text" },
-      Format: {
-        type: "select",
-        options: [
-          { name: "Video", color: "purple" },
-          { name: "Static", color: "blue" },
-          { name: "Copy", color: "green" },
-        ],
-      },
-      "Pain Point": { type: "rich_text" },
-      "Pattern Type": { type: "multi_select", options: option("Hook", "Social Proof", "UGC") },
-      "Research Evidence": { type: "relation", relation: { data_source_id: evidenceDb.data_source_id } },
-      "Last Reviewed": { type: "date" },
-      "Result / Learning": { type: "rich_text" },
-      "Performance Evidence": { type: "select", options: option("Strong", "Moderate", "Early") },
-      Status: {
-        type: "select",
-        options: [
-          { name: "Active", color: "green" },
-          { name: "Testing", color: "yellow" },
-          { name: "Learning Captured", color: "brown" },
-        ],
-      },
-      "Source / Creator": { type: "rich_text" },
-    },
+    properties: referenceBase,
     position: { after_block_id: evidenceDb.database_id },
   }, SHAPES.create_database, "create inline VibeGate Creative Reference Library");
 
-  // Confirm brown 'Learning Captured' triggered color_fallback warning!
   r.assert(
     referenceDb.warnings?.some((w) => w.code === "color_fallback" && w.message.includes("Learning Captured")),
     `Creative Reference Library brown 'Learning Captured' expected color_fallback warning: ${JSON.stringify(referenceDb.warnings)}`,
   );
 
-  // Create Creative Briefs with ALL 19 real Notion columns and exact Default view (9 visible, 10 hidden, no sort)!
+  const briefsSpec = briefsProperties({
+    conceptsId: conceptsDb.data_source_id,
+    primaryTextId: primaryTextDb.data_source_id,
+    referenceId: referenceDb.data_source_id,
+    learningsId: learningsDb.data_source_id,
+    plansId: plansDb.data_source_id,
+  });
   const briefsDb = await r.tool("affine_create_database", {
     parent: { page_id: creativeHub.id },
     title: "Creative Briefs",
     is_inline: true,
-    properties: {
-      "Creative Brief": { type: "title" },
-      "Originating Concept": { type: "relation", relation: { data_source_id: conceptsDb.data_source_id } },
-      "Approval Decision": {
-        type: "select",
-        options: [
-          { name: "Not Submitted", color: "gray" },
-          { name: "Awaiting Review", color: "yellow" },
-          { name: "Approved", color: "green" },
-          { name: "Approved with Changes", color: "blue" },
-          { name: "Hold", color: "orange" },
-          { name: "Rejected", color: "red" },
-        ],
-      },
-      Status: {
-        type: "select",
-        options: [
-          { name: "Draft", color: "gray" },
-          { name: "Ready for Script", color: "blue" },
-          { name: "Script in Progress", color: "yellow" },
-          { name: "Complete", color: "green" },
-        ],
-      },
-      "Primary Text & Headlines": { type: "relation", relation: { data_source_id: primaryTextDb.data_source_id } },
-      "VibeGate References": {
-        type: "relation",
-        relation: { data_source_id: referenceDb.data_source_id, dual_property_name: "Creative Briefs" },
-      },
-      Destination: { type: "url" },
-      "Asset Link": { type: "url" },
-      "Brief Status": {
-        type: "select",
-        options: [
-          { name: "Idea", color: "red" },
-          { name: "Upcoming", color: "blue" },
-          { name: "Briefing Shared", color: "yellow" },
-          { name: "Creatives Made", color: "purple" },
-          { name: "Needs Review", color: "orange" },
-          { name: "Approved", color: "green" },
-          { name: "Archived", color: "pink" },
-        ],
-      },
-      "Launch State": {
-        type: "select",
-        options: [
-          { name: "Not Launched", color: "gray" },
-          { name: "Live", color: "green" },
-          { name: "Paused", color: "yellow" },
-          { name: "Complete", color: "blue" },
-        ],
-      },
-      "Stable Creative ID": { type: "rich_text" },
-      "Verified Learnings": { type: "relation", relation: { data_source_id: learningsDb.data_source_id } },
-      Learning: { type: "rich_text" },
-      Format: {
-        type: "select",
-        options: [
-          { name: "Video", color: "purple" },
-          { name: "Static", color: "blue" },
-          { name: "Copy", color: "green" },
-        ],
-      },
-      "Brief Objective": { type: "rich_text" },
-      "Performance Result": {
-        type: "select",
-        options: [
-          { name: "Untested", color: "gray" },
-          { name: "Testing", color: "yellow" },
-          { name: "Winner", color: "green" },
-          { name: "Loser", color: "red" },
-          { name: "Inconclusive", color: "blue" },
-        ],
-      },
-      "Next Action": {
-        type: "select",
-        options: [
-          { name: "Write the Script", color: "blue" },
-          { name: "Review Brief", color: "yellow" },
-          { name: "Complete", color: "green" },
-        ],
-      },
-      "Market Research Plans": { type: "relation", relation: { data_source_id: plansDb.data_source_id } },
-      "Write the Script": { type: "rich_text" },
-    },
+    properties: briefsSpec,
     initial_view: {
       name: "Default view",
       type: "table",
@@ -566,7 +319,7 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
     position: { before_block_id: briefsCardBlock.id },
   }, SHAPES.create_database, "create inline Creative Briefs");
 
-  // Complete mutual dual relations and set exact Notion Default view orders on Persona Library (18) & Creative Reference Library (21).
+  // Complete mutual dual relations and verify full schema parity (types, option names, and colors) on readback.
   const personaAdded = await r.tool("affine_update_data_source", {
     data_source_id: personaDb.data_source_id,
     add_properties: {
@@ -577,7 +330,6 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
     },
   }, SHAPES.update_data_source, "add Persona dual Creative Patterns & Concepts");
   r.assert(personaAdded.warnings?.some((w) => w.code === "relation_not_native"), "add relation must warn relation_not_native");
-  r.assert(Object.keys(personaAdded.properties).length === 18, `Persona Library expected 18 columns, got ${Object.keys(personaAdded.properties).length}`);
 
   const refAdded = await r.tool("affine_update_data_source", {
     data_source_id: referenceDb.data_source_id,
@@ -589,7 +341,6 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
     },
   }, SHAPES.update_data_source, "add Reference dual Creative Briefs");
   r.assert(refAdded.warnings?.some((w) => w.code === "relation_not_native"), "add relation must warn relation_not_native");
-  r.assert(Object.keys(refAdded.properties).length === 21, `Creative Reference Library expected 21 columns, got ${Object.keys(refAdded.properties).length}`);
 
   const evUpdated = await r.tool("affine_update_data_source", {
     data_source_id: evidenceDb.data_source_id,
@@ -601,6 +352,19 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
     },
   }, SHAPES.update_data_source, "add Evidence dual Personas");
   r.assert(evUpdated.warnings?.some((w) => w.code === "relation_not_native"), "add relation must warn relation_not_native");
+
+  const personaFetched = await r.tool("affine_fetch", { id: personaDb.database_id }, SHAPES.fetch_database, "fetch Persona Library schema");
+  const referenceFetched = await r.tool("affine_fetch", { id: referenceDb.database_id }, SHAPES.fetch_database, "fetch Creative Reference schema");
+  const briefsFetched = await r.tool("affine_fetch", { id: briefsDb.database_id }, SHAPES.fetch_database, "fetch Creative Briefs schema");
+  assertSchemaParity(r, "Persona Library", personaFetched.properties, {
+    ...personaBase,
+    "Creative Patterns & Concepts": { type: "relation" },
+  });
+  assertSchemaParity(r, "VibeGate Creative Reference Library", referenceFetched.properties, {
+    ...referenceBase,
+    "Creative Briefs": { type: "relation" },
+  });
+  assertSchemaParity(r, "Creative Briefs", briefsFetched.properties, briefsSpec);
 
   // Order Default view on Persona Library (exact 18-column order) and Creative Reference Library (exact 21-column order).
   const personaViews = await r.tool("affine_list_views", { database_id: personaDb.database_id }, { results: [SHAPES.view] }, "list Persona views");
@@ -651,9 +415,11 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
       ? `DB:${b.content?.title ?? b.content?.text}`
       : b.type === "link_to_page"
         ? `CARD:${b.content?.title}`
-        : b.type === "callout"
-          ? "CALLOUT"
-          : (b.content?.text ?? "").trim();
+        : b.type === "child_page"
+          ? `CHILD:${b.content?.title}`
+          : b.type === "callout"
+            ? "CALLOUT"
+            : (b.content?.text ?? "").trim();
 
   const personaOrder = personaAfter.map(labelOf);
   const creativeOrder = creativeAfter.map(labelOf);
@@ -661,7 +427,7 @@ await run.check("K01-in-place-skeleton-conversion", "Mirror live AFFiNE Client B
     "CALLOUT",
     "Evidence standard",
     "Offer boundary",
-    "CARD:Client, Services & Offer Truth",
+    "CHILD:Client, Services & Offer Truth",
     "DB:Persona Library",
     "DB:Research Evidence & Signals",
     "DB:VibeGate Creative Reference Library",
@@ -1122,12 +888,10 @@ await run.check("K05-creative-briefs-views", "Real 19-column Creative Briefs kee
     properties: viewPropertiesFor(BRIEFS_ALL_COLUMNS, BRIEFS_IN_PROGRESS_VISIBLE),
   }, SHAPES.create_view, "create real In Progress view");
 
-  // View 3: Completed (exact real Notion 4-way OR filter, no group, no sort, 7 visible columns)
+  // View 3: Completed (exact real Notion 4-way OR via is_one_of + equals, no group, no sort, 7 visible columns)
   const completedFilter = {
     or: [
-      { property: "Launch State", select: { equals: "Live" } },
-      { property: "Launch State", select: { equals: "Paused" } },
-      { property: "Launch State", select: { equals: "Complete" } },
+      { property: "Launch State", select: { is_one_of: ["Live", "Paused", "Complete"] } },
       { property: "Brief Status", select: { equals: "Archived" } },
     ],
   };
@@ -1140,14 +904,27 @@ await run.check("K05-creative-briefs-views", "Real 19-column Creative Briefs kee
     properties: viewPropertiesFor(BRIEFS_ALL_COLUMNS, BRIEFS_COMPLETED_VISIBLE),
   }, SHAPES.create_view, "create real Completed view");
 
-  // Verify Creative Briefs has EXACTLY 3 views (no extra view polluting tabs!), none has a sort, and In Progress reads back manual order!
+  // Verify Creative Briefs has EXACTLY 3 views (no extra view polluting tabs!), none has a sort,
+  // every view matches all 19 visible + hidden columns in exact order, and In Progress reads back manual order.
+  const briefsFetchedNow = await r.tool("affine_fetch", { id: briefs.database_id }, SHAPES.fetch_database, "fetch Creative Briefs property IDs");
+  const propNameById = Object.fromEntries(Object.entries(briefsFetchedNow.properties).map(([name, spec]) => [spec.id, name]));
   const viewsList = await r.tool("affine_list_views", { database_id: briefs.database_id }, { results: [SHAPES.view] }, "list briefs views");
   r.assert(
     same(viewsList.results.map((v) => v.name), ["Default view", "In Progress", "Completed"]),
     `expected exact 3 Creative Briefs views, got ${JSON.stringify(viewsList.results.map((v) => v.name))}`,
   );
+  const expectedLayouts = {
+    "Default view": expectedViewLayout(BRIEFS_ALL_COLUMNS, BRIEFS_DEFAULT_VISIBLE),
+    "In Progress": expectedViewLayout(BRIEFS_ALL_COLUMNS, BRIEFS_IN_PROGRESS_VISIBLE),
+    Completed: expectedViewLayout(BRIEFS_ALL_COLUMNS, BRIEFS_COMPLETED_VISIBLE),
+  };
   for (const v of viewsList.results) {
     r.assert((v.sorts ?? []).length === 0, `view "${v.name}" should have no sort, got ${JSON.stringify(v.sorts)}`);
+    const gotLayout = (v.properties ?? []).map((p) => ({ name: propNameById[p.property_id] ?? p.property_id, visible: p.visible }));
+    r.assert(
+      same(gotLayout, expectedLayouts[v.name]),
+      `view "${v.name}" full visible/hidden column layout mismatch: got ${JSON.stringify(gotLayout)}, want ${JSON.stringify(expectedLayouts[v.name])}`,
+    );
   }
   const ipViewFetched = viewsList.results.find((v) => v.name === "In Progress");
   r.assert(

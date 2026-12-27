@@ -50,6 +50,7 @@ export function columnFromInput(name: string, spec: any, existing?: Column, warn
     data.options = spec.options.map((o: any) => {
       const label = typeof o === "string" ? o : (o.name ?? o.value);
       if (typeof label !== "string" || !label) invalid("An option name is required.");
+      if (o.id === "Ungroups") invalid('Option id "Ungroups" is reserved by AFFiNE.');
       const kept = old.find((x) => x.id === o.id) ?? old.find((x) => x.name === label);
       if (o.id && existing && !old.some((x) => x.id === o.id)) invalid(`Unknown option ID "${o.id}".`);
       let color = stored.find((x: any) => x.id === kept?.id)?.color ?? defaultOptionColor;

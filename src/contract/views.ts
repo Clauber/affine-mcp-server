@@ -33,6 +33,18 @@ function effectiveSorts(raw: any, columns?: Column[]) {
   return decodeNativeSorts(storedNative, columns);
 }
 
+function defaultGroupKeys(col?: Column): string[] {
+  const type = col ? columnType(col) : undefined;
+  if (!col || !type || !propertyCodecs[type]?.acceptsOptions) return [];
+  return ["Ungroups", ...optionsFor(col).map((o) => o.id)];
+}
+
+export function isDefaultGroupOrder(entries: any[], col?: Column): boolean {
+  const defaults = defaultGroupKeys(col);
+  if (!defaults.length || entries.length !== defaults.length) return false;
+  return entries.every((entry, i) => entry?.key === defaults[i]);
+}
+
 function decodeGroupBy(raw: any, columns?: Column[]) {
   if (!raw.groupBy) return null;
   const colId = raw.groupBy.columnId;
@@ -41,15 +53,23 @@ function decodeGroupBy(raw: any, columns?: Column[]) {
   const rawProps = Array.isArray(raw.groupProperties) ? raw.groupProperties : [];
   const col = columns?.find((c) => c.id === colId);
   const type = col ? columnType(col) : undefined;
+  const isOptionCol = Boolean(type && propertyCodecs[type]?.acceptsOptions);
   const opts = col ? optionsFor(col) : [];
-  const sort = desc ? "descending" : rawProps.length > 0 ? "manual" : "ascending";
+  const liveProps = isOptionCol
+    ? rawProps.filter((entry: any) => entry?.key === "Ungroups" || opts.some((o) => o.id === entry?.key))
+    : [];
+  const sort = desc
+    ? "descending"
+    : isOptionCol && liveProps.length > 0 && !isDefaultGroupOrder(liveProps, col)
+      ? "manual"
+      : "ascending";
   const order =
     sort === "manual"
-      ? rawProps.map((entry: any) => {
+      ? liveProps.map((entry: any) => {
           const key = entry?.key;
           if (key === "Ungroups") return null;
-          if (type === "people") return opts.find((o) => o.id === key)?.id ?? String(key);
-          return opts.find((o) => o.id === key)?.name ?? String(key);
+          if (type === "people") return opts.find((o) => o.id === key)!.id;
+          return opts.find((o) => o.id === key)!.name;
         })
       : undefined;
   return {
@@ -177,14 +197,18 @@ export function mergeGroupProperties(existing: any[] = [], requested: any[] = []
   return merged;
 }
 
-/** Resets manual group ordering when switching back to ascending sort while preserving hidden groups and card sort. */
+/** Resets manual group ordering when switching to ascending/descending sort while preserving hidden groups and card sort in AFFiNE's default order. */
 export function resetGroupPropertiesOrder(existing: any[] = [], columns: Column[] = [], columnId?: string) {
-  const retained = existing.filter((entry) => entry && typeof entry.key === "string" && hasGroupState(entry)).map((e) => ({ ...e }));
-  if (retained.length <= 1) return retained;
   const col = columns.find((c) => c.id === columnId);
-  const rank = new Map<string, number>([["Ungroups", 0]]);
-  (col ? optionsFor(col) : []).forEach((opt, i) => rank.set(opt.id, i + 1));
-  return retained.sort((a, b) => (rank.get(a.key) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.key) ?? Number.MAX_SAFE_INTEGER));
+  const defaults = defaultGroupKeys(col);
+  const validKeys = defaults.length ? new Set(defaults) : null;
+  const retained = existing
+    .filter((entry) => entry && typeof entry.key === "string" && hasGroupState(entry) && (!validKeys || validKeys.has(entry.key)))
+    .map((e) => ({ ...e }));
+  if (retained.length === 0) return [];
+  if (!defaults.length) return retained;
+  const byKey = new Map(retained.map((entry) => [entry.key, entry]));
+  return defaults.map((key) => byKey.get(key) ?? { key, hide: false, manuallyCardSort: [] });
 }
 
 // group_by is a property name or ID, or {property, hide_empty?, sort?: "ascending" | "descending" | "manual", order?: Array<string | null>}.
@@ -201,7 +225,11 @@ function groupByOf(columns: Column[], input: any) {
   if (spec.sort !== undefined && !["ascending", "descending", "manual"].includes(spec.sort))
     invalid("group_by.sort must be ascending, descending, or manual.");
   const type = columnType(column);
+  const isOptionCol = Boolean(type && propertyCodecs[type]?.acceptsOptions);
   const opts = optionsFor(column);
+  if (!isOptionCol && (spec.sort === "manual" || spec.order !== undefined)) {
+    invalid(`Manual group_by ordering is only supported on select, status, multi_select, and people properties (not "${type ?? column.type}").`);
+  }
   let groupProperties: Array<{ key: string; hide: boolean; manuallyCardSort: string[] }> = [];
   if (spec.order !== undefined) {
     if (!Array.isArray(spec.order) || spec.order.length === 0) invalid("group_by.order must be a non-empty array.");
@@ -213,16 +241,12 @@ function groupByOf(columns: Column[], input: any) {
       if (item === null) {
         groupKey = "Ungroups";
       } else if (typeof item === "string") {
-        if (propertyCodecs[type!]?.acceptsOptions) {
-          const match =
-            type === "people"
-              ? (opts.find((o) => o.id === item) ?? opts.find((o) => o.name === item))
-              : (opts.find((o) => o.name === item) ?? opts.find((o) => o.id === item));
-          if (!match) invalid(`Unknown option "${item}" in group_by.order on "${column.name}".`);
-          groupKey = match.id;
-        } else {
-          groupKey = item;
-        }
+        const match =
+          type === "people"
+            ? (opts.find((o) => o.id === item) ?? opts.find((o) => o.name === item))
+            : (opts.find((o) => o.name === item) ?? opts.find((o) => o.id === item));
+        if (!match) invalid(`Unknown option "${item}" in group_by.order on "${column.name}".`);
+        groupKey = match.id;
       } else {
         invalid(`group_by.order entries must be strings or null.`);
       }
@@ -230,7 +254,7 @@ function groupByOf(columns: Column[], input: any) {
       seen.add(groupKey);
       return { key: groupKey, hide: false, manuallyCardSort: [] };
     });
-  } else if (spec.sort === "manual" && propertyCodecs[type!]?.acceptsOptions) {
+  } else if (spec.sort === "manual") {
     groupProperties = [
       ...opts.map((o) => ({ key: o.id, hide: false, manuallyCardSort: [] })),
       { key: "Ungroups", hide: false, manuallyCardSort: [] },

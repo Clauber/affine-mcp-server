@@ -5,7 +5,7 @@ import * as Y from "yjs";
 import { ContractTools, str, any, object, parent, paging, type ContractContext } from "./context.js";
 import { attach, children, newBlock, pageEndNote, textValue } from "../../affine/contractSession.js";
 import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from "../../contract/schema.js";
-import { columnType, optionsFor, plain, type Column } from "../../contract/properties.js";
+import { columnType, optionsFor, plain, propertyCodecs, type Column } from "../../contract/properties.js";
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
 import { repairDatabaseRelations } from "../../contract/relations.js";
 import { compileFilter, compileSorts } from "../../contract/filters.js";
@@ -17,6 +17,7 @@ import {
   setTitleColumn,
   mergeGroupProperties,
   resetGroupPropertiesOrder,
+  isDefaultGroupOrder,
 } from "../../contract/views.js";
 import { paginate } from "../../contract/pagination.js";
 import { invalid, type Warning } from "../../contract/errors.js";
@@ -197,6 +198,31 @@ export function registerDatabaseTools(context: ContractContext) {
           for (let i = cols.length - 1; i >= 0; i--) if (stray(plain(cols.get(i))?.id)) cols.delete(i, 1);
           for (const c of added) cols.push([yValue({ id: c.id, width: 200, hide: false })]);
         }
+        const gb = plain(view.get("groupBy"));
+        if (gb?.columnId) {
+          const prevCol = old.find((c) => c.id === gb.columnId);
+          const groupedCol = columns.find((c) => c.id === gb.columnId);
+          if (!groupedCol) {
+            view.set("groupBy", null);
+            view.set("groupProperties", yValue([]));
+          } else if (propertyCodecs[columnType(groupedCol)!]?.acceptsOptions) {
+            const rawGroups = plain(view.get("groupProperties"));
+            if (Array.isArray(rawGroups) && rawGroups.length > 0) {
+              if (isDefaultGroupOrder(rawGroups, prevCol)) {
+                const updated = resetGroupPropertiesOrder(rawGroups, columns, gb.columnId);
+                if (!same(updated, rawGroups)) view.set("groupProperties", yValue(updated));
+              } else {
+                const validIds = new Set(optionsFor(groupedCol).map((o) => o.id));
+                const filtered = rawGroups.filter(
+                  (entry: any) => entry?.key === "Ungroups" || validIds.has(entry?.key),
+                );
+                if (filtered.length !== rawGroups.length) {
+                  view.set("groupProperties", yValue(filtered));
+                }
+              }
+            }
+          }
+        }
       }
       const titleColumn = columns.find((c) => columnType(c) === "title");
       if (titleColumn) setTitleColumn(block.get("prop:views"), titleColumn.id);
@@ -372,17 +398,26 @@ export function registerDatabaseTools(context: ContractContext) {
           for (const nativeKey of nativeKeys)
             view.set(nativeKey, next.get(nativeKey)?.clone?.() ?? next.get(nativeKey));
       if (!regrouped && groupSpec) {
-        const existingGroups = plain(view.get("groupProperties")) ?? [];
+        const cols = columnsOf(block);
+        const colId = plain(next.get("groupBy"))?.columnId;
+        const groupedCol = cols.find((c) => c.id === colId);
+        const rawExisting = plain(view.get("groupProperties")) ?? [];
+        const validOptionKeys =
+          groupedCol && propertyCodecs[columnType(groupedCol)!]?.acceptsOptions
+            ? new Set(["Ungroups", ...optionsFor(groupedCol).map((o) => o.id)])
+            : null;
+        const existingGroups = validOptionKeys
+          ? rawExisting.filter((entry: any) => entry && validOptionKeys.has(entry.key))
+          : rawExisting;
         const nextGroups = plain(next.get("groupProperties")) ?? [];
         if (groupSpec.order !== undefined) {
           view.set("groupProperties", yValue(mergeGroupProperties(existingGroups, nextGroups)));
-        } else if (groupSpec.sort === "manual" && existingGroups.length === 0) {
-          view.set("groupProperties", yValue(nextGroups));
-        } else if (groupSpec.sort === "ascending") {
-          view.set(
-            "groupProperties",
-            yValue(resetGroupPropertiesOrder(existingGroups, columnsOf(block), plain(next.get("groupBy"))?.columnId)),
-          );
+        } else if (groupSpec.sort === "manual") {
+          if (existingGroups.length === 0 || isDefaultGroupOrder(existingGroups, groupedCol)) {
+            view.set("groupProperties", yValue(mergeGroupProperties(existingGroups, nextGroups)));
+          }
+        } else if (groupSpec.sort === "ascending" || groupSpec.sort === "descending") {
+          view.set("groupProperties", yValue(resetGroupPropertiesOrder(existingGroups, cols, colId)));
         }
       }
       // Repairs a board an older version wrote without groupProperties, which AFFiNE cannot render.

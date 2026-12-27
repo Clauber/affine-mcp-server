@@ -1531,7 +1531,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     { key: "hidden-extra", hide: true, manuallyCardSort: [] },
   ]);
 
-  // resetGroupPropertiesOrder drops pure-order entries and restores schema order for retained stateful entries
+  // resetGroupPropertiesOrder drops pure-order entries and restores full AFFiNE default order when stateful entries exist
   assert.deepEqual(
     resetGroupPropertiesOrder(
       [
@@ -1546,12 +1546,55 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     [
       { key: "Ungroups", hide: true, manuallyCardSort: [] },
       { key: ideaId, hide: true, manuallyCardSort: [] },
+      { key: upcomingId, hide: false, manuallyCardSort: [] },
+      { key: bsCol.data.options.find((o) => o.value === "Briefing Shared").id, hide: false, manuallyCardSort: [] },
+      { key: bsCol.data.options.find((o) => o.value === "Creatives Made").id, hide: false, manuallyCardSort: [] },
+      { key: bsCol.data.options.find((o) => o.value === "Needs Review").id, hide: false, manuallyCardSort: [] },
       { key: approvedId, hide: false, manuallyCardSort: ["r1"] },
+      { key: bsCol.data.options.find((o) => o.value === "Archived").id, hide: false, manuallyCardSort: [] },
     ],
   );
 
-  // End-to-end affine_update_view transitions: preserve custom order on sort:"manual" without order,
-  // omit order when switching to sort:"descending" (so viewResult round-trips cleanly), and clear pure-order entries on sort:"ascending"
+  // Reserved option ID "Ungroups" must reject (prevents collision with AFFiNE's ungrouped bucket),
+  // and non-option columns (rich_text, number) must reject manual group_by ordering.
+  assert.throws(
+    () => columnFromInput("BadOptId", { type: "select", options: [{ id: "Ungroups", name: "NotEmpty" }] }),
+    (e) => e.code === "validation_error",
+  );
+  const notesCol = columnFromInput("Notes", { type: "rich_text" });
+  const scoreCol = columnFromInput("Score", { type: "number" });
+  const nonOptDb = newBlock("affine:database", { title: textValue("NonOpt"), columns: [titleCol, notesCol, scoreCol], cells: {}, views: [] }, "non-opt-db");
+  attach(host.blocks, ensureNote(host.blocks), nonOptDb);
+  for (const badNonOpt of [
+    { property: "Notes", sort: "manual" },
+    { property: "Notes", order: ["Ungroups"] },
+    { property: "Score", sort: "manual" },
+    { property: "Score", order: ["10", "20"] },
+  ]) {
+    assert.throws(
+      () => buildView(nonOptDb, { name: "BadNonOpt", type: "table", group_by: badNonOpt }),
+      (e) => e.code === "validation_error",
+    );
+  }
+  const numAscView = buildView(nonOptDb, { name: "Score Asc", type: "table", group_by: { property: "Score", sort: "ascending" } });
+  numAscView.set("groupProperties", yValue([{ key: "g:1", hide: true, manuallyCardSort: [] }]));
+  nonOptDb.get("prop:views").push([numAscView]);
+  assert.deepEqual(viewResult(session, hostId, "non-opt-db", numAscView, nonOptDb).group_by, {
+    property: scoreCol.id,
+    hide_empty: true,
+    sort: "ascending",
+  });
+
+  // End-to-end affine_update_view & affine_update_data_source transitions:
+  // simulate AFFiNE 0.27.5's exact sortGroup(keys, sortAsc) = sortByManually then reverse if !sortAsc.
+  const affineSortGroup = (defaultKeys, groupProps, desc) => {
+    const manualKeys = groupProps.map((g) => g.key);
+    const ordered = [
+      ...manualKeys.filter((k) => defaultKeys.includes(k)),
+      ...defaultKeys.filter((k) => !manualKeys.includes(k)),
+    ];
+    return desc ? ordered.reverse() : ordered;
+  };
   const registered = new Map();
   const toolCtx = {
     server: {
@@ -1591,13 +1634,14 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   });
   fetchedV = await runTool("affine_fetch_view", { view_id: manualViewId });
   assert.deepEqual(fetchedV.group_by, { property: bsCol.id, hide_empty: false, sort: "manual", order: ["Approved", "Idea"] });
-  // Switching to sort:"descending" preserves groupProperties natively while omitting `order` from viewResult so it round-trips cleanly!
+  // Switching to sort:"descending" clears custom manual ordering so AFFiNE renders true descending order and viewResult round-trips!
   await runTool("affine_update_view", {
     view_id: manualViewId,
     group_by: { property: "Brief Status", hide_empty: false, sort: "descending" },
   });
   fetchedV = await runTool("affine_fetch_view", { view_id: manualViewId });
   assert.deepEqual(fetchedV.group_by, { property: bsCol.id, hide_empty: false, sort: "descending" });
+  assert.deepEqual(plain(manualView.get("groupProperties")), []);
   // Passing viewResult.group_by straight back to affine_update_view must succeed (round-trip)!
   await runTool("affine_update_view", { view_id: manualViewId, group_by: fetchedV.group_by });
   // Switching to sort:"ascending" clears pure-order entries so viewResult cleanly reports sort:"ascending" with no stale order!
@@ -1608,6 +1652,96 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   fetchedV = await runTool("affine_fetch_view", { view_id: manualViewId });
   assert.deepEqual(fetchedV.group_by, { property: bsCol.id, hide_empty: true, sort: "ascending" });
   assert.deepEqual(plain(manualView.get("groupProperties")), []);
+
+  // Review Finding 1 & 2 regressions on a 3-option A/B/C database:
+  const abcCol = columnFromInput("Stage", {
+    type: "select",
+    options: [
+      { id: "opt-a", name: "A" },
+      { id: "opt-b", name: "B" },
+      { id: "opt-c", name: "C" },
+    ],
+  });
+  const abcDb = newBlock("affine:database", { title: textValue("ABC"), columns: [titleCol, abcCol], cells: {}, views: [] }, "abc-db");
+  attach(host.blocks, ensureNote(host.blocks), abcDb);
+  const abcView = buildView(abcDb, {
+    name: "Stages",
+    type: "table",
+    group_by: { property: "Stage", sort: "manual", order: ["C", "A", "B", null] },
+  });
+  abcDb.get("prop:views").push([abcView]);
+  const abcViewId = session.format({ kind: "view", docId: hostId, blockId: "abc-db", viewId: abcView.get("id") }).id;
+  const abcDsId = session.format({ kind: "block", docId: hostId, blockId: "abc-db" }).id;
+  const abcDefaults = ["Ungroups", "opt-a", "opt-b", "opt-c"];
+
+  // Finding 2a: give C a manual card order, then request ascending -> AFFiNE renders [Ungroups, A, B, C] (NOT C first!), fetch reports ascending, C's card sort survives!
+  abcView.set("groupProperties", yValue([{ key: "opt-c", hide: false, manuallyCardSort: ["r1"] }]));
+  await runTool("affine_update_view", { view_id: abcViewId, group_by: { property: "Stage", sort: "ascending" } });
+  let abcFetched = await runTool("affine_fetch_view", { view_id: abcViewId });
+  assert.deepEqual(abcFetched.group_by, { property: abcCol.id, hide_empty: true, sort: "ascending" });
+  assert.deepEqual(affineSortGroup(abcDefaults, plain(abcView.get("groupProperties")), false), ["Ungroups", "opt-a", "opt-b", "opt-c"]);
+  assert.deepEqual(plain(abcView.get("groupProperties")).find((g) => g.key === "opt-c")?.manuallyCardSort, ["r1"]);
+
+  // Adding a new option D while ascending with stateful C keeps sort:"ascending" (does not flip to manual)!
+  const addedD = await runTool("affine_update_data_source", {
+    data_source_id: abcDsId,
+    update_properties: {
+      Stage: {
+        options: [
+          { id: "opt-a", name: "A" },
+          { id: "opt-b", name: "B" },
+          { id: "opt-c", name: "C" },
+          { name: "D" },
+        ],
+      },
+    },
+  });
+  const optDId = addedD.properties.Stage.options.find((o) => o.name === "D").id;
+  abcFetched = await runTool("affine_fetch_view", { view_id: abcViewId });
+  assert.deepEqual(abcFetched.group_by, { property: abcCol.id, hide_empty: true, sort: "ascending" });
+  // Switching from stateful ascending to sort:"manual" without order moves to [A, B, C, D, null] while preserving C's card sort!
+  await runTool("affine_update_view", { view_id: abcViewId, group_by: { property: "Stage", sort: "manual" } });
+  abcFetched = await runTool("affine_fetch_view", { view_id: abcViewId });
+  assert.deepEqual(abcFetched.group_by, { property: abcCol.id, hide_empty: true, sort: "manual", order: ["A", "B", "C", "D", null] });
+  assert.deepEqual(plain(abcView.get("groupProperties")).find((g) => g.key === "opt-c")?.manuallyCardSort, ["r1"]);
+
+  // Finding 2b: switch from manual [C, A, B, D, null] (with stateful C) to descending -> AFFiNE renders [D, C, B, A, Ungroups], C's card sort survives!
+  await runTool("affine_update_view", { view_id: abcViewId, group_by: { property: "Stage", sort: "manual", order: ["C", "A", "B", "D", null] } });
+  await runTool("affine_update_view", { view_id: abcViewId, group_by: { property: "Stage", sort: "descending" } });
+  abcFetched = await runTool("affine_fetch_view", { view_id: abcViewId });
+  assert.deepEqual(abcFetched.group_by, { property: abcCol.id, hide_empty: true, sort: "descending" });
+  assert.deepEqual(
+    affineSortGroup(["Ungroups", "opt-a", "opt-b", "opt-c", optDId], plain(abcView.get("groupProperties")), true),
+    [optDId, "opt-c", "opt-b", "opt-a", "Ungroups"],
+  );
+  assert.deepEqual(plain(abcView.get("groupProperties")).find((g) => g.key === "opt-c")?.manuallyCardSort, ["r1"]);
+
+  // Finding 1: set manual [A, B, C, null], delete C and rename A to "opt-c" -> pruned cleanly, fetch returns ["opt-c", "B", null], replay keeps opt-a!
+  await runTool("affine_update_view", { view_id: abcViewId, group_by: { property: "Stage", sort: "manual", order: ["A", "B", "C", null] } });
+  await runTool("affine_update_data_source", {
+    data_source_id: abcDsId,
+    update_properties: {
+      Stage: {
+        options: [
+          { id: "opt-a", name: "opt-c" },
+          { id: "opt-b", name: "B" },
+        ],
+      },
+    },
+  });
+  abcFetched = await runTool("affine_fetch_view", { view_id: abcViewId });
+  assert.deepEqual(abcFetched.group_by, { property: abcCol.id, hide_empty: true, sort: "manual", order: ["opt-c", "B", null] });
+  await runTool("affine_update_view", { view_id: abcViewId, group_by: abcFetched.group_by });
+  assert.deepEqual(plain(abcView.get("groupProperties")).map((g) => g.key), ["opt-a", "opt-b", "Ungroups"]);
+  // Even an externally left stale option ID in raw Yjs is filtered out on read so viewResult still round-trips!
+  abcView.set("groupProperties", yValue([
+    { key: "opt-a", hide: false, manuallyCardSort: [] },
+    { key: "opt-deleted-external", hide: false, manuallyCardSort: [] },
+    { key: "Ungroups", hide: false, manuallyCardSort: [] },
+  ]));
+  abcFetched = await runTool("affine_fetch_view", { view_id: abcViewId });
+  assert.deepEqual(abcFetched.group_by, { property: abcCol.id, hide_empty: true, sort: "manual", order: ["opt-c", null] });
+  await runTool("affine_update_view", { view_id: abcViewId, group_by: abcFetched.group_by });
 
   // child_page entries in affine_get_block_children expose block_id alongside page id
   const childDocId = "99999999-9999-4999-8999-999999999998";
