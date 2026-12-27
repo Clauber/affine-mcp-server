@@ -383,6 +383,7 @@ export async function syncDualRelationTargets(
   dirtyDocs: Set<string>,
   warnings: Warning[] = [],
   pagesByIdCache?: Map<string, Y.Map<any>>,
+  targetDbCache?: Map<string, Awaited<ReturnType<ContractSession["database"]>> | null>,
 ) {
   const dualName = column.data?.dualPropertyName;
   const targetDbId = column.data?.relationTarget;
@@ -392,11 +393,16 @@ export async function syncDualRelationTargets(
   const removedUnique = [...new Set(previousTargetDocIds)].filter((id) => !nextSet.has(id));
   if (!nextUnique.length && !removedUnique.length) return;
 
-  let targetDb: Awaited<ReturnType<ContractSession["database"]>>;
-  try {
-    targetDb = await session.database(targetDbId);
-  } catch {
-    return;
+  let targetDb: Awaited<ReturnType<ContractSession["database"]>> | null;
+  if (targetDbCache?.has(targetDbId)) {
+    targetDb = targetDbCache.get(targetDbId) ?? null;
+  } else {
+    try {
+      targetDb = await session.database(targetDbId);
+    } catch {
+      targetDb = null;
+    }
+    targetDbCache?.set(targetDbId, targetDb);
   }
   if (!targetDb?.block) return;
   const reverseCol = columnsOf(targetDb.block).find((c) => columnType(c) === "relation" && c.name === dualName);
@@ -533,6 +539,7 @@ export async function repairDatabaseRelations(
   const { activePages, byId: pagesById } = indexWorkspacePages(session);
   const fullMap = readSourceIdMap(session);
   const resolveCache = { activePages, sourceMap: fullMap };
+  const targetDbCache = new Map<string, Awaited<ReturnType<ContractSession["database"]>> | null>();
   const warnings: Warning[] = [];
   const dirtyDocs = new Set<string>();
   let repairedRows = 0;
@@ -642,16 +649,24 @@ export async function repairDatabaseRelations(
       if (cellChanged) {
         writeRelationCell(cells, rowId, col, nextSlots);
         rowChanged = true;
-        if (typeof rowDocId === "string" && (newlyResolvedIds.length || removedResolvedIds.length)) {
+        // Never unlink a target that is still referenced by another resolved slot in the same cell.
+        const retainedResolvedIds = new Set(
+          nextSlots
+            .filter((s): s is Extract<RelationSlot, { kind: "resolved" }> => s.kind === "resolved")
+            .map((s) => s.id),
+        );
+        const effectiveRemovedIds = removedResolvedIds.filter((id) => !retainedResolvedIds.has(id));
+        if (typeof rowDocId === "string" && (newlyResolvedIds.length || effectiveRemovedIds.length)) {
           await syncDualRelationTargets(
             session,
             col,
             rowDocId,
-            removedResolvedIds,
+            effectiveRemovedIds,
             newlyResolvedIds,
             dirtyDocs,
             warnings,
             pagesById,
+            targetDbCache,
           );
         }
       }

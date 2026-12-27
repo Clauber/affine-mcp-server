@@ -1100,6 +1100,103 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   session.pages = origPages;
   assert.equal(dualRep64.resolvedLinks, 64);
   assert.equal(dualScans, 1, `expected 1 workspace page scan for 64 dual-synced targets, got ${dualScans}`);
+
+  // 9a. Multi-slot reassignment must NOT remove a valid backlink still retained by another slot in the same cell!
+  const msSrcX = "12121212111122223333444455555501";
+  const msSrcY = "12121212111122223333444455555502";
+  const msDocS = "dddddddd-1111-4111-8111-111111111101";
+  const msDocA = "dddddddd-1111-4111-8111-111111111102";
+  const msDocB = "dddddddd-1111-4111-8111-111111111103";
+  session.addPage(msDocS, "MultiSlot S");
+  session.addPage(msDocA, "MultiSlot A");
+  session.addPage(msDocB, "MultiSlot B");
+  recordSourceId(session, msSrcX, msDocA);
+  const msSRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-multislot");
+  msSRow.set("prop:contractDocId", msDocS);
+  attach(host.blocks, srcDb, msSRow);
+  session.entry(msDocS).set("contractParent", { data_source_id: `${hostId}:src-db` });
+  session.entry(msDocS).set("contractRowId", "src-row-multislot");
+  for (const [docId, rowId] of [[msDocA, "target-row-ms-a"], [msDocB, "target-row-ms-b"]]) {
+    const tr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
+    tr.set("prop:contractDocId", docId);
+    attach(host.blocks, targetDb, tr);
+    session.entry(docId).set("contractParent", { data_source_id: `${hostId}:target-db` });
+    session.entry(docId).set("contractRowId", rowId);
+  }
+  // Step 1: S references [X (resolved A), Y (pending)]
+  setCell(
+    cells,
+    "src-row-multislot",
+    relCol,
+    encodeProperty([{ source_id: msSrcX }, { source_id: msSrcY }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  await syncDualRelationTargets(session, relCol, msDocS, [], [msDocA], dirtyDocs, []);
+  // Step 2: Trash A and repair S
+  session.entry(msDocA).set("trash", true);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-multislot"]),
+  );
+  // Step 3: Restore A, assign Y to A (clears X from A's map entry), and repair S
+  session.entry(msDocA, true).set("trash", false);
+  recordSourceId(session, msSrcY, msDocA);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-multislot"]),
+  );
+  // Step 4: Assign X to B and repair S -> S links [B, A], BOTH B and A MUST keep backlink S!
+  recordSourceId(session, msSrcX, msDocB);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-multislot"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-multislot", relCol), relCol).relation, [
+    { id: msDocB },
+    { id: msDocA },
+  ]);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-ms-b", backCol), backCol).relation, [{ id: msDocS }]);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-ms-a", backCol), backCol).relation, [{ id: msDocS }]);
+
+  // 9b. Repairing 64 separate source rows targeting the same dual database calls session.database() once (not 64 times)!
+  const rowIds64 = new Set();
+  for (let i = 0; i < 64; i++) {
+    const sDocId = `dddddddd-2222-4222-8222-${String(i).padStart(12, "0")}`;
+    const sRowId = `src-row-each64-${i}`;
+    session.addPage(sDocId, `Each64 Src ${i}`);
+    const sr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, sRowId);
+    sr.set("prop:contractDocId", sDocId);
+    attach(host.blocks, srcDb, sr);
+    writeRelationCell(cells, sRowId, relCol, [{ kind: "pending", source_id: `ffffffff-0000-4000-8000-${String(i).padStart(12, "0")}` }]);
+    rowIds64.add(sRowId);
+  }
+  let dbCalls = 0;
+  let pagesCalls64 = 0;
+  const origDatabase = session.database;
+  session.database = async (input) => {
+    dbCalls++;
+    return origDatabase(input);
+  };
+  session.pages = () => {
+    pagesCalls64++;
+    return origPages();
+  };
+  const repEach64 = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    rowIds64,
+  );
+  session.database = origDatabase;
+  session.pages = origPages;
+  assert.equal(repEach64.repairedRows, 64);
+  assert.equal(dbCalls, 1, `expected 1 session.database() lookup across 64 rows, got ${dbCalls}`);
+  assert.equal(pagesCalls64, 1, `expected 1 session.pages() scan across 64 rows, got ${pagesCalls64}`);
   metaDoc.destroy();
 }
 
