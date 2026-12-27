@@ -765,6 +765,30 @@ try {
   await rejects("update_database_row", {
     databaseBlockId: linkedDbId,
     rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: "other-linked-target" } } }] },
+  }, /pass linkedDocId to relink/);
+  await rejects("update_database_rows", {
+    databaseBlockId: linkedDbId,
+    rows: [{
+      rowBlockId: linkedRefRow.rowBlockId,
+      cells: { Title: [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: "missing-retarget-doc" } } }] },
+    }],
+  }, /pass linkedDocId to relink/);
+  await rejects("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: [...linkedTitleDelta, { insert: " extra" }] },
+  }, /pass linkedDocId to relink/);
+  linkedRowRead = (await call("read_database_cells", {
+    databaseBlockId: linkedDbId,
+    rowBlockIds: [linkedRefRow.rowBlockId],
+  })).rows[0];
+  assert.equal(linkedRowRead.linkedDocId, linkedTargetId);
+  assert.deepEqual(linkedRowRead.titleDeltas, linkedTitleDelta);
+  assert.equal(linkedTargetMeta.get("title"), "Original Linked Title");
+  await rejects("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
     cells: { Title: "" },
   }, /cannot be empty; nothing was written/);
   await rejects("update_database_row", {

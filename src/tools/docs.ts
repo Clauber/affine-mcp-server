@@ -10520,12 +10520,22 @@ export function registerDocTools(
     }
 
     // A linked row's text is its LinkedPage reference, and AFFiNE shows the linked doc's title there,
-    // so a plain-text title write renames that doc instead of replacing the reference, while an
-    // explicit LinkedPage reference delta keeps the reference without triggering an empty rename.
+    // so a plain-text title write renames that doc instead of replacing the reference. Writing back
+    // the row's own LinkedPage reference delta keeps the reference without triggering an empty rename,
+    // while retargeting a linked row requires explicit linkedDocId.
     const normalizedTitleDeltas = Array.isArray(titleValue) ? normalizeLinkedPageReferenceDeltas(titleValue) : null;
-    const titleHasLinkedPageRef = normalizedTitleDeltas !== null
-      && readReferencedText(normalizedTitleDeltas).linkedDocIds.length > 0;
+    const titleLinkedDocIds = normalizedTitleDeltas ? readReferencedText(normalizedTitleDeltas).linkedDocIds : [];
     const linkedDocId = row.linkedDocId || readReferencedText(rowBlock.get("prop:text")).linkedDocIds[0] || null;
+    const titleHasLinkedPageRef = titleLinkedDocIds.length > 0;
+    if (linkedDocId && titleHasLinkedPageRef) {
+      const matchesLinkedTarget =
+        normalizedTitleDeltas!.length === 1 &&
+        titleLinkedDocIds.length === 1 &&
+        titleLinkedDocIds[0] === linkedDocId;
+      if (!matchesLinkedTarget) {
+        throw new Error(`Row '${row.rowBlockId}' links to document ${linkedDocId}; pass linkedDocId to relink instead of changing the LinkedPage reference in the title cell.`);
+      }
+    }
     const linkedTitle = titleValue === null || titleHasLinkedPageRef
       ? ""
       : (typeof titleValue === "string" ? titleValue : normalizedTitleDeltas!.map(delta => delta.insert).join("")).trim();
