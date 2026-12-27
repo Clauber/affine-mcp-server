@@ -163,6 +163,12 @@ async function main() {
       content: '',
     });
     expectTruthy(replacementDoc?.docId, 'replacement create_doc docId');
+    const beforeReplace = await call('read_doc', {
+      workspaceId,
+      docId: replacementDoc.docId,
+    });
+    const beforeParagraphs = (beforeReplace?.blocks ?? []).filter(block => block.flavour === 'affine:paragraph');
+    expectEqual(beforeParagraphs.length, 1, 'initial empty doc has one empty paragraph');
     const replaced = await call('replace_doc_with_markdown', {
       workspaceId,
       docId: replacementDoc.docId,
@@ -170,10 +176,36 @@ async function main() {
     });
     expectEqual(replaced?.lossy, false, 'replace_doc_with_markdown lossy');
     expectEqual(replaced?.stats?.skippedBlocks, 0, 'replace skippedBlocks');
-    expectTruthy(replaced?.stats?.removedBlocks >= 1, 'replace removedBlocks');
-    expectTruthy(replaced?.stats?.removedEmptyParagraphs >= 1, 'replace removedEmptyParagraphs');
+    expectEqual(replaced?.stats?.removedBlocks, 0, 'replace reuses single empty paragraph in place');
+    expectEqual(replaced?.stats?.removedEmptyParagraphs, 0, 'replace removes zero empty paragraphs when reusing in place');
+    expectEqual(replaced?.warnings?.length, 0, 'in-place paragraph reuse emits no warnings');
+    const afterReplace = await call('read_doc', {
+      workspaceId,
+      docId: replacementDoc.docId,
+    });
+    const afterParagraphs = (afterReplace?.blocks ?? []).filter(block => block.flavour === 'affine:paragraph');
+    expectEqual(afterParagraphs.length, 1, 'reconciled doc keeps one paragraph');
+    expectEqual(afterParagraphs[0]?.id, beforeParagraphs[0]?.id, 'replace_doc_with_markdown reuses the empty paragraph block ID');
+    expectEqual(afterParagraphs[0]?.text, 'Replacement paragraph.', 'reused paragraph holds replacement text');
+
+    const emptyClearDoc = await call('create_doc', {
+      workspaceId,
+      title: 'Markdown Empty Clear Loss Reporting',
+      content: '',
+    });
+    expectTruthy(emptyClearDoc?.docId, 'empty clear create_doc docId');
+    const cleared = await call('replace_doc_with_markdown', {
+      workspaceId,
+      docId: emptyClearDoc.docId,
+      markdown: '',
+      allowEmpty: true,
+    });
+    expectEqual(cleared?.lossy, false, 'allowEmpty clear lossy');
+    expectEqual(cleared?.stats?.skippedBlocks, 0, 'allowEmpty clear skippedBlocks');
+    expectTruthy(cleared?.stats?.removedBlocks >= 1, 'replace removedBlocks');
+    expectTruthy(cleared?.stats?.removedEmptyParagraphs >= 1, 'replace removedEmptyParagraphs');
     expectTruthy(
-      replaced?.warnings?.some(warning => warning.includes('empty paragraph')),
+      cleared?.warnings?.some(warning => warning.includes('empty paragraph')),
       'replace empty-paragraph warning',
     );
 
