@@ -383,30 +383,39 @@ export async function syncDualRelationTargets(
   dirtyDocs: Set<string>,
   warnings: Warning[] = [],
   pagesByIdCache?: Map<string, Y.Map<any>>,
-  targetDbCache?: Map<string, Awaited<ReturnType<ContractSession["database"]>> | null>,
-) {
+  targetDbCache?: Map<string, Awaited<ReturnType<ContractSession["database"]>>>,
+): Promise<boolean> {
   const dualName = column.data?.dualPropertyName;
   const targetDbId = column.data?.relationTarget;
-  if (!dualName || !targetDbId) return;
+  if (!dualName || !targetDbId) return true;
   const nextUnique = [...new Set(nextTargetDocIds)];
   const nextSet = new Set(nextUnique);
   const removedUnique = [...new Set(previousTargetDocIds)].filter((id) => !nextSet.has(id));
-  if (!nextUnique.length && !removedUnique.length) return;
+  if (!nextUnique.length && !removedUnique.length) return true;
 
-  let targetDb: Awaited<ReturnType<ContractSession["database"]>> | null;
-  if (targetDbCache?.has(targetDbId)) {
-    targetDb = targetDbCache.get(targetDbId) ?? null;
-  } else {
+  let targetDb: Awaited<ReturnType<ContractSession["database"]>> | undefined = targetDbCache?.get(targetDbId);
+  if (!targetDb) {
     try {
       targetDb = await session.database(targetDbId);
-    } catch {
-      targetDb = null;
+    } catch (err: any) {
+      warnings.push({
+        code: "relation_sync_failed",
+        message: `Dual relation sync on property "${column.name}" for row "${sourceDocId}" could not load target database "${targetDbId}": ${err?.message ?? "unavailable"}. Retry repair_relations to finish backlink sync.`,
+      });
+      return false;
     }
-    targetDbCache?.set(targetDbId, targetDb);
+    // Cache successful lookups only so transient failures never suppress subsequent rows.
+    if (targetDb?.block) targetDbCache?.set(targetDbId, targetDb);
   }
-  if (!targetDb?.block) return;
+  if (!targetDb?.block) {
+    warnings.push({
+      code: "relation_sync_failed",
+      message: `Dual relation sync on property "${column.name}" for row "${sourceDocId}" found no database block for "${targetDbId}". Retry repair_relations when the target database is available.`,
+    });
+    return false;
+  }
   const reverseCol = columnsOf(targetDb.block).find((c) => columnType(c) === "relation" && c.name === dualName);
-  if (!reverseCol) return;
+  if (!reverseCol) return true;
   const targetDbFormattedId = session.format({ kind: "block", docId: targetDb.ref.docId, blockId: targetDb.ref.blockId }).id;
   const cells = targetDb.block.get("prop:cells") as Y.Map<any>;
   const pagesById =
@@ -527,6 +536,7 @@ export async function syncDualRelationTargets(
   }
 
   if (changed) dirtyDocs.add(targetDb.ref.docId);
+  return true;
 }
 
 export async function repairDatabaseRelations(
@@ -539,7 +549,7 @@ export async function repairDatabaseRelations(
   const { activePages, byId: pagesById } = indexWorkspacePages(session);
   const fullMap = readSourceIdMap(session);
   const resolveCache = { activePages, sourceMap: fullMap };
-  const targetDbCache = new Map<string, Awaited<ReturnType<ContractSession["database"]>> | null>();
+  const targetDbCache = new Map<string, Awaited<ReturnType<ContractSession["database"]>>>();
   const warnings: Warning[] = [];
   const dirtyDocs = new Set<string>();
   let repairedRows = 0;
@@ -548,6 +558,7 @@ export async function repairDatabaseRelations(
 
   const slotUpToDate = (slot: RelationSlot): boolean => {
     if (slot.kind !== "resolved") return false;
+    if (slot.dual_sync_pending || (slot.pending_unlink_ids && slot.pending_unlink_ids.length > 0)) return false;
     if (!activePages.has(slot.id)) return false;
     if (!slot.direct_doc_id && slot.source_id) {
       const mapped = fullMap[slot.source_id];
@@ -583,21 +594,31 @@ export async function repairDatabaseRelations(
       let cellChanged = false;
       const newlyResolvedIds: string[] = [];
       const removedResolvedIds: string[] = [];
+      const retrySyncIds: string[] = [];
+      const retryUnlinkIds: string[] = [];
       const mappedSlots: RelationSlot[] = slots.map((slot) => {
         if (slot.kind === "resolved") {
+          if (slot.dual_sync_pending) retrySyncIds.push(slot.id);
+          if (slot.pending_unlink_ids?.length) retryUnlinkIds.push(...slot.pending_unlink_ids);
+          const cleanSlot: Extract<RelationSlot, { kind: "resolved" }> = {
+            kind: "resolved",
+            id: slot.id,
+            ...(slot.source_id ? { source_id: slot.source_id } : {}),
+            ...(slot.direct_doc_id ? { direct_doc_id: true } : {}),
+          };
           // Preserve original link identity: source_id links always track the current active workspace mapping,
           // even if the old target was restored before repair ran.
           if (!slot.direct_doc_id && slot.source_id) {
             const reResolved = resolveRelationTarget(session, { source_id: slot.source_id }, resolveCache);
             if (reResolved.kind === "resolved") {
-              if (reResolved.id === slot.id) return slot;
+              if (reResolved.id === slot.id) return cleanSlot;
               cellChanged = true;
               resolvedLinks++;
               removedResolvedIds.push(slot.id);
               newlyResolvedIds.push(reResolved.id);
               return { kind: "resolved", id: reResolved.id, source_id: slot.source_id };
             }
-            if (activePages.has(slot.id)) return slot;
+            if (activePages.has(slot.id)) return cleanSlot;
             cellChanged = true;
             // Temporary deferral while target is trashed: keep previous_id so a later reassignment
             // or explicit clear still unlinks the old target's reverse backlink.
@@ -608,7 +629,7 @@ export async function repairDatabaseRelations(
             });
             return { kind: "pending", source_id: slot.source_id, previous_id: slot.id };
           }
-          if (activePages.has(slot.id)) return slot;
+          if (activePages.has(slot.id)) return cleanSlot;
           cellChanged = true;
           // Temporary deferral while target is trashed: keep reverse link intact until explicit unlink or restore.
           remainingMissing.push({ row_id: rowLabel, property: col.name, source_id: slot.id });
@@ -646,28 +667,55 @@ export async function repairDatabaseRelations(
       });
       const nextSlots = dedupeSlots(mappedSlots);
       if (nextSlots.length !== slots.length) cellChanged = true;
-      if (cellChanged) {
-        writeRelationCell(cells, rowId, col, nextSlots);
-        rowChanged = true;
-        // Never unlink a target that is still referenced by another resolved slot in the same cell.
-        const retainedResolvedIds = new Set(
-          nextSlots
-            .filter((s): s is Extract<RelationSlot, { kind: "resolved" }> => s.kind === "resolved")
-            .map((s) => s.id),
-        );
-        const effectiveRemovedIds = removedResolvedIds.filter((id) => !retainedResolvedIds.has(id));
-        if (typeof rowDocId === "string" && (newlyResolvedIds.length || effectiveRemovedIds.length)) {
-          await syncDualRelationTargets(
+      // Never unlink a target that is still referenced by another resolved slot, and never sync adds for dropped slots.
+      const retainedResolvedIds = new Set(
+        nextSlots
+          .filter((s): s is Extract<RelationSlot, { kind: "resolved" }> => s.kind === "resolved")
+          .map((s) => s.id),
+      );
+      const syncAddIds = [...new Set([...newlyResolvedIds, ...retrySyncIds])].filter((id) =>
+        retainedResolvedIds.has(id),
+      );
+      const effectiveRemovedIds = [...new Set([...removedResolvedIds, ...retryUnlinkIds])].filter(
+        (id) => !retainedResolvedIds.has(id),
+      );
+      const hadRetrySync = retrySyncIds.length > 0 || retryUnlinkIds.length > 0;
+      if (cellChanged || hadRetrySync) {
+        let finalSlots = nextSlots;
+        let synced = true;
+        if (typeof rowDocId === "string" && (syncAddIds.length || effectiveRemovedIds.length)) {
+          synced = await syncDualRelationTargets(
             session,
             col,
             rowDocId,
             effectiveRemovedIds,
-            newlyResolvedIds,
+            syncAddIds,
             dirtyDocs,
             warnings,
             pagesById,
             targetDbCache,
           );
+          if (!synced) {
+            // Preserve retry metadata on the cell so a subsequent repair_relations finishes backlink sync.
+            const pendingAddSet = new Set(syncAddIds);
+            let attachedUnlinks = false;
+            finalSlots = nextSlots.map((s) => {
+              if (s.kind !== "resolved") return s;
+              const markSync = pendingAddSet.has(s.id);
+              const attachUnlink = !attachedUnlinks && effectiveRemovedIds.length > 0;
+              if (attachUnlink) attachedUnlinks = true;
+              if (!markSync && !attachUnlink) return s;
+              return {
+                ...s,
+                ...(markSync ? { dual_sync_pending: true } : {}),
+                ...(attachUnlink ? { pending_unlink_ids: effectiveRemovedIds } : {}),
+              };
+            });
+          }
+        }
+        if (cellChanged || synced) {
+          writeRelationCell(cells, rowId, col, finalSlots);
+          rowChanged = true;
         }
       }
     }

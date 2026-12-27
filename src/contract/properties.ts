@@ -34,7 +34,14 @@ export type Column = {
   data: Record<string, any>;
 };
 export type RelationSlot =
-  | { kind: "resolved"; id: string; source_id?: string; direct_doc_id?: boolean }
+  | {
+      kind: "resolved";
+      id: string;
+      source_id?: string;
+      direct_doc_id?: boolean;
+      dual_sync_pending?: boolean;
+      pending_unlink_ids?: string[];
+    }
   | { kind: "pending"; source_id: string; direct_doc_id?: boolean; previous_id?: string };
 export type EncodedRelation = {
   resolved: Array<{ id: string }>;

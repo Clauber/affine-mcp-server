@@ -1197,6 +1197,68 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.equal(repEach64.repairedRows, 64);
   assert.equal(dbCalls, 1, `expected 1 session.database() lookup across 64 rows, got ${dbCalls}`);
   assert.equal(pagesCalls64, 1, `expected 1 session.pages() scan across 64 rows, got ${pagesCalls64}`);
+
+  // 10. Transient target database lookup failure must NOT cache null, must warn relation_sync_failed,
+  // allow subsequent rows to succeed, and allow a retry of repairDatabaseRelations to finish the missed backlink!
+  const transientRowIds = new Set();
+  const transientDocs = [];
+  for (let i = 0; i < 4; i++) {
+    const sDocId = `eeeeeeee-2222-4222-8222-${String(i).padStart(12, "0")}`;
+    const sRowId = `src-row-transient-${i}`;
+    session.addPage(sDocId, `Transient Src ${i}`);
+    const sr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, sRowId);
+    sr.set("prop:contractDocId", sDocId);
+    attach(host.blocks, srcDb, sr);
+    writeRelationCell(cells, sRowId, relCol, [
+      { kind: "pending", source_id: `ffffffff-0000-4000-8000-${String(i).padStart(12, "0")}` },
+    ]);
+    transientRowIds.add(sRowId);
+    transientDocs.push({ sDocId, tRowId: `target-row-dual64-${i}` });
+  }
+  let failOnce = true;
+  let transientDbCalls = 0;
+  session.database = async (input) => {
+    transientDbCalls++;
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("transient upstream 503");
+    }
+    return origDatabase(input);
+  };
+  const firstRun = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    transientRowIds,
+  );
+  session.database = origDatabase;
+  assert.equal(firstRun.repairedRows, 4);
+  assert.equal(transientDbCalls, 2, "row 0 failed once, row 1 succeeded and cached for rows 2 and 3");
+  assert.ok(firstRun.warnings.some((w) => w.code === "relation_sync_failed"));
+  // Rows 1..3 got their backlinks immediately; row 0 missed due to transient failure
+  for (let i = 1; i < 4; i++) {
+    const back = decodeProperty(readCell(tCells, transientDocs[i].tRowId, backCol), backCol).relation.map((x) => x.id);
+    assert.ok(back.includes(transientDocs[i].sDocId), `row ${i} missing backlink after row 0 transient failure`);
+  }
+  const row0BackBeforeRetry = decodeProperty(readCell(tCells, transientDocs[0].tRowId, backCol), backCol).relation.map((x) => x.id);
+  assert.ok(!row0BackBeforeRetry.includes(transientDocs[0].sDocId));
+  // Retry repairDatabaseRelations finishes ONLY row 0 and writes its backlink!
+  const retryRun = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    transientRowIds,
+  );
+  assert.equal(retryRun.repairedRows, 1);
+  assert.equal(retryRun.warnings.length, 0);
+  const row0BackAfterRetry = decodeProperty(readCell(tCells, transientDocs[0].tRowId, backCol), backCol).relation.map((x) => x.id);
+  assert.ok(row0BackAfterRetry.includes(transientDocs[0].sDocId), "retry did not recover row 0 backlink");
+  // Third run is an idempotent no-op!
+  const thirdRun = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    transientRowIds,
+  );
+  assert.equal(thirdRun.repairedRows, 0);
+  assert.equal(thirdRun.warnings.length, 0);
   metaDoc.destroy();
 }
 
