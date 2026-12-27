@@ -1643,8 +1643,23 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   });
   assert.equal(rmRelCol.isError, true);
   assert.ok(rmRelCol.payload.message.includes("MixRel"), rmRelCol.payload.message);
-  // Deleting unused Beta, renaming Gamma -> Gamma2 (only referenced by native UI view by immutable ID), and adding ExtraNote
-  // MUST succeed, emit view_filter_untouched for NativeNestedEmptyOr, leave all filters intact, and keep exact row counts!
+  // Renaming Gamma (referenced by native-only view NativeNestedEmptyOr) OR renaming Kind must also refuse naming NativeNestedEmptyOr!
+  const renNativeOpt = await runToolRaw("affine_update_data_source", {
+    data_source_id: mixDsId,
+    update_properties: {
+      Kind: {
+        options: [
+          { id: "k-a", name: "Alpha" },
+          { id: "k-b", name: "Beta" },
+          { id: "k-c", name: "Gamma2" },
+        ],
+      },
+    },
+  });
+  assert.equal(renNativeOpt.isError, true);
+  assert.ok(renNativeOpt.payload.message.includes("NativeNestedEmptyOr"), renNativeOpt.payload.message);
+  // Deleting unused Beta and adding ExtraNote MUST succeed, emit view_filter_untouched for NativeNestedEmptyOr,
+  // leave all filters intact, and keep exact row counts!
   const unrelatedUpd = await runTool("affine_update_data_source", {
     data_source_id: mixDsId,
     add_properties: { ExtraNote: { type: "rich_text" } },
@@ -1652,7 +1667,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       Kind: {
         options: [
           { id: "k-a", name: "Alpha" },
-          { id: "k-c", name: "Gamma2" },
+          { id: "k-c", name: "Gamma" },
         ],
       },
     },
@@ -1665,7 +1680,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.deepEqual((await runTool("affine_fetch_view", { view_id: legacyEmptyOrViewId })).filter, { or: [] });
   assert.equal((await runTool("affine_query_data_source", { view_id: legacyEmptyOrViewId })).results.length, 0);
   assert.deepEqual((await runTool("affine_fetch_view", { view_id: nativeNestedOrViewId })).filter, {
-    and: [{ or: [] }, { property: "Kind", select: { equals: "Gamma2" } }],
+    and: [{ or: [] }, { property: "Kind", select: { equals: "Gamma" } }],
   });
   assert.equal((await runTool("affine_query_data_source", { view_id: nativeNestedOrViewId })).results.length, 0);
   // Root empty native OR group still decodes to null (matching AFFiNE 0.27.5 isShow short-circuit)!

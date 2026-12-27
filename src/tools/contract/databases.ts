@@ -222,8 +222,12 @@ export function registerDatabaseTools(context: ContractContext) {
         const rawFilter = plain(view.get("filter"));
         const rawContractFilter = plain(view.get("contractFilter"));
         const contractFilterActive = contractFilterMatchesNative(rawContractFilter, rawFilter, old);
-        if (contractFilterActive) {
-          const refs = collectFilterReferences(rawContractFilter, old);
+        const refs = contractFilterActive
+          ? collectFilterReferences(rawContractFilter, old)
+          : rawFilter
+            ? collectNativeFilterReferences(rawFilter)
+            : null;
+        if (refs) {
           for (const col of removedCols) {
             if (refs.colIds.has(col.id)) {
               invalid(`Cannot remove property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
@@ -245,24 +249,7 @@ export function registerDatabaseTools(context: ContractContext) {
               invalid(`Cannot rename option "${prevOpt.name}" of property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
             }
           }
-        } else if (rawFilter) {
-          const nativeRefs = collectNativeFilterReferences(rawFilter);
-          for (const col of removedCols) {
-            if (nativeRefs.colIds.has(col.id)) {
-              invalid(`Cannot remove property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
-            }
-          }
-          for (const { prev, next } of renamedOrRetypedCols) {
-            if (columnType(prev) !== columnType(next) && nativeRefs.colIds.has(prev.id)) {
-              invalid(`Cannot change the type of property "${prev.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
-            }
-          }
-          for (const { col, opt } of removedOptsByCol) {
-            if (nativeRefs.optIdsByCol.get(col.id)?.has(opt.id)) {
-              invalid(`Cannot remove option "${opt.name}" from property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
-            }
-          }
-          if (schemaPropsChanged && nativeRefs.hasConditions) {
+          if (!contractFilterActive && schemaPropsChanged && "hasConditions" in refs && refs.hasConditions) {
             untouchedFilterWarnings.push({
               code: "view_filter_untouched",
               message: `Saved view "${viewName}" has a filter not written by this tool; left untouched during schema update.`,
