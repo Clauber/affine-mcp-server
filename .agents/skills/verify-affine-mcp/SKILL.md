@@ -1,0 +1,97 @@
+---
+name: verify-affine-mcp
+description: Verify affine-mcp-server's affine_* Notion contract tools (the St. Paul Client Brain workflow) against a disposable AFFiNE 0.27.4 stack over MCP stdio, at an exact git SHA, with JSON receipts. Use before merging or shipping any change to the affine_* tools, docs/notion-contract.md, or docs/notion-contract-affine-mapping.md.
+---
+
+# Verify the affine_* contract tools
+
+The user of this surface is an MCP client agent. It starts `dist/index.js` over stdio and calls `affine_*` tools. Three black-box suites drive it that way and nothing else. They never import `src/`.
+
+- `tests/contract/client-brain-acceptance.mjs` runs the 7-step Client Brain acceptance test from `docs/notion-contract.md`, in one fresh workspace.
+- `tests/contract/contract-conformance.mjs` checks every one of the 30 tools' result shapes, plus the error, warning, schema, pagination and ID rules.
+- `tests/contract/contract-regressions.mjs` replays each data-loss and block-identity bug the branch audits found (W06 and up), each in its own page of a fresh workspace.
+- `tests/contract/doctor.mjs` is the read-only health check. `tests/contract/harness.mjs` is shared by all of them.
+
+The binding sources are `docs/notion-contract.md`, `docs/notion-contract-affine-mapping.md` and the AEK-412 spec. Assert only what they promise. A failing check is a finding against the implementation. Never weaken a check to make it pass.
+
+## Launch
+
+Each suite needs a running AFFiNE 0.27.4 on a loopback port and that stack's private env file. The file holds `PORT`, `AFFINE_ADMIN_EMAIL` and `AFFINE_ADMIN_PASSWORD`. The harness refuses non-loopback targets.
+
+To reuse a running stack, point `AFFINE_ENV_FILE` at its env file. For AEK-412 that is compose project `aek412_affine` on port 3412, with env file `~/.local/state/aek412/affine.env`. Never stop, restart or remove a stack you did not start.
+
+To start a fresh stack from an empty data dir, run this from the repo root. Pick a free port and a project name of your own:
+
+```bash
+export PORT=3413 COMPOSE_PROJECT_NAME=verify_affine_mcp_3413
+export AFFINE_TEST_ENV_FILE="$HOME/.local/state/verify-affine-mcp/affine-$PORT.env"
+mkdir -p "$(dirname "$AFFINE_TEST_ENV_FILE")"
+bash -c '. tests/generate-test-env.sh'          # random admin and DB passwords, file mode 600
+docker compose --env-file "$AFFINE_TEST_ENV_FILE" -p "$COMPOSE_PROJECT_NAME" -f docker/docker-compose.yml up -d
+(set -a; . "$AFFINE_TEST_ENV_FILE"; set +a; AFFINE_BASE_URL=http://localhost:$PORT node tests/acquire-credentials.mjs)
+```
+
+`up -d` runs the migration job before the app starts. `acquire-credentials.mjs` waits for health and creates the admin user. The stack is ready when the doctor prints only `OK` lines. A healthy container alone does not mean ready. Postgres can be healthy while migrations still run.
+
+The image tag defaults to `stable`. The doctor fails unless `/info` reports `0.27.4`. Set `AFFINE_REVISION` before `generate-test-env.sh` to pin another tag, and set `AFFINE_EXPECT_VERSION` only when the contract target itself changes.
+
+## Doctor
+
+```bash
+AFFINE_ENV_FILE=~/.local/state/aek412/affine.env .agents/skills/verify-affine-mcp/verify.sh doctor
+```
+
+It checks four things. `/info` must report `0.27.4`. The admin sign-in must return 200. The server entry must exist, and it prints that entry's git SHA. All 30 `affine_*` tools must be registered. It changes nothing and writes no receipts. Run it first, and again whenever a run looks wrong.
+
+## Drive
+
+Check out the candidate commit, then run everything against it:
+
+```bash
+git checkout --detach <candidate-sha>
+AFFINE_ENV_FILE=~/.local/state/aek412/affine.env EXPECT_SHA=<candidate-sha> \
+  .agents/skills/verify-affine-mcp/verify.sh all
+```
+
+`verify.sh` refuses to run if HEAD is not `EXPECT_SHA` or tracked files differ from HEAD. It runs `npm run build`, then the doctor. It stops if the doctor fails, unless `FORCE=1` is set. Then it runs the three suites. `acceptance`, `conformance` or `regressions` in place of `all` runs one suite. Run it under a memory cap, for example `systemd-run --user --scope -q -p MemoryMax=6G timeout 2400 verify.sh all`, one run at a time. Exit 0 means every step and check passed and no receipt leaked a secret.
+
+To drive another build without rebuilding, such as a sibling worktree, set `AFFINE_MCP_ENTRY=/abs/path/dist/index.js`. The receipts record that entry's SHA, not HEAD's.
+
+Each suite creates its own workspace with the existing `create_workspace` tool. It then restarts the server with `AFFINE_WORKSPACE_ID` set to that workspace, so every `affine_*` call carries only contract arguments. The unauthorized check starts a third server with an unknown `@example.com` login and `AFFINE_LOGIN_AT_START=async`.
+
+Set `CONTRACT_VERBOSE=1` to stream server stderr. `MCP_TOOL_TIMEOUT_MS` defaults to 60000.
+
+The feature map in [features/README.md](features/README.md) names every step and check by ID.
+
+## Evidence
+
+Receipts go to `RECEIPTS_DIR`, by default `${XDG_STATE_HOME:-~/.local/state}/verify-affine-mcp/<sha12>-<utc>`. That is outside the repo, and cleanup never touches it. Each step or check writes one file:
+
+- `acceptance-step-<n>.json` and `conformance-<ID>.json` record status (`pass`, `fail`, `not_testable`), inputs, every tool call with arguments and result, key outputs, failures, the entry path and the entry SHA.
+- `<suite>-summary.json` records counts, the per-check table, the workspace ID, and `secret_leaks`, which must be empty.
+
+Receipts are redacted before they are written. Keys that look like cookies, passwords, tokens or sessions lose their values. Upload header values and secret-looking URL query values do too. The run then scans every receipt for the admin password and for `set-cookie`, and fails if either is present.
+
+These are the proof standards. The suites call tools over real MCP stdio against the real AFFiNE server. The PNG goes up as a real multipart POST to the returned `upload_url`. Each mutation is proved by a second read, such as a fetch, query, list or block-children walk, never by the write's own result alone. Copy the receipts directory as the evidence for a PR or ticket.
+
+## Cleanup
+
+The suites leave their workspaces, named `notion-contract-<suite>-<run id>`, in the stack. Those are part of the evidence and go away with the stack. The harness removes its own temp config dirs on exit.
+
+Tear down only a stack you started:
+
+```bash
+docker compose --env-file "$AFFINE_TEST_ENV_FILE" -p "$COMPOSE_PROJECT_NAME" -f docker/docker-compose.yml down -v
+rm -f "$AFFINE_TEST_ENV_FILE"
+```
+
+Never kill processes by name. Each suite closes the MCP servers it started.
+
+## Helpers
+
+- `.agents/skills/verify-affine-mcp/verify.sh [doctor|acceptance|conformance|all]` builds, runs the doctor, runs the suites and pins the SHA. Its header lists the env vars.
+- `node tests/contract/doctor.mjs` runs only the read-only doctor. It needs the stack env loaded with `set -a; . "$AFFINE_ENV_FILE"; set +a`.
+- `node tests/contract/client-brain-acceptance.mjs` and `node tests/contract/contract-conformance.mjs` run one suite directly, with the same env plus `AFFINE_MCP_ENTRY` and `RECEIPTS_DIR`.
+- `tests/contract/client-brain-template.mjs` holds the Client Brain template as data. Its names and sample rows are invented.
+
+Property values go over the wire in Notion's typed form (`{select:{name}}`, `{date:{start,end}}`, contract type names such as `phone`). `writeValue` in `tests/contract/harness.mjs` is the only place that decides it. Outputs are asserted in the canonical `{id, type, [type]: value}` shape.

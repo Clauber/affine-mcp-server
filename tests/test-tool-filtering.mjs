@@ -402,6 +402,14 @@ async function run() {
       hasFailures = true;
     }
 
+    const withoutDocWrites = await testFiltering({ AFFINE_DISABLED_GROUPS: "docs.write" });
+    const contractWrites = ["affine_create_pages", "affine_update_page", "affine_append_blocks", "affine_create_database", "affine_update_data_source", "affine_update_view"];
+    if (contractWrites.some((name) => withoutDocWrites.includes(name)) ||
+        ["affine_delete_pages", "affine_delete_databases", "affine_restore_pages"].some((name) => tools8.includes(name) || withoutDestructiveTools.includes(name)) ||
+        !tools8.includes("affine_update_page")) {
+      console.error("Failed: Contract write groups disagree with the legacy write policy.");
+      hasFailures = true;
+    }
     // 9. Unknown tools fail closed for every profile, including full.
     console.log("\nCase 9: Unknown tool registration fails closed for every surface");
     const policy = await inspectToolSurfacePolicy();

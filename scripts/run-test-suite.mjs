@@ -41,14 +41,17 @@ if (listOnly) {
 console.log(`=== Running ${suiteName} test suite (${testFiles.length} tests) ===`);
 for (const [index, file] of testFiles.entries()) {
   console.log(`\n[${index + 1}/${testFiles.length}] ${file}`);
-  const testResult = spawnSync(process.execPath, ["--import", "tsx", path.join("tests", file)], {
+  // A runaway test must fail fast instead of exhausting the host's memory.
+  const testResult = spawnSync(process.execPath, ["--max-old-space-size=2048", "--import", "tsx", path.join("tests", file)], {
     cwd: rootDirectory,
     env: process.env,
     stdio: "inherit",
+    timeout: 10 * 60 * 1000,
+    killSignal: "SIGKILL",
   });
 
   if (testResult.error) {
-    console.error(`ERROR: Failed to start ${file}: ${testResult.error.message}`);
+    console.error(`ERROR: ${file} did not finish: ${testResult.error.message}`);
     process.exit(1);
   }
   if (testResult.signal) {

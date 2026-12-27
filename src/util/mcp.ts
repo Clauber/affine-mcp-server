@@ -77,6 +77,7 @@ const retryabilityOmitted = new WeakSet<object>();
 
 /** A failure whose cause is known without asking clients to parse backend text. */
 export class ToolFailure extends Error {
+  retry_after_seconds?: number;
   constructor(message: string, readonly code: string, readonly recoveryGuidance?: string) {
     super(message);
     this.name = "ToolFailure";

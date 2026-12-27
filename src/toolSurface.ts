@@ -9,6 +9,36 @@ export const ALL_TOOLS = [
   "add_surface_element",
   "add_surface_elements",
   "add_tag_to_doc",
+  "affine_append_blocks",
+  "affine_create_attachment",
+  "affine_create_comment",
+  "affine_create_database",
+  "affine_create_file_upload",
+  "affine_create_pages",
+  "affine_create_view",
+  "affine_delete_databases",
+  "affine_delete_pages",
+  "affine_duplicate_page",
+  "affine_fetch",
+  "affine_fetch_view",
+  "affine_get_async_task",
+  "affine_get_block_children",
+  "affine_get_comments",
+  "affine_get_file_content",
+  "affine_get_file_download_urls",
+  "affine_get_page_property",
+  "affine_get_self",
+  "affine_get_teams",
+  "affine_get_users",
+  "affine_list_page_backlinks",
+  "affine_list_views",
+  "affine_move_pages",
+  "affine_query_data_source",
+  "affine_restore_pages",
+  "affine_search",
+  "affine_update_data_source",
+  "affine_update_page",
+  "affine_update_view",
   "analyze_doc_fidelity",
   "append_block",
   "append_markdown",
@@ -123,6 +153,36 @@ type ToolAnnotations = {
 };
 
 const TOOL_GROUPS: Record<ToolName, readonly string[]> = {
+  affine_get_self: ["users","users.read","contract","read"],
+  affine_get_users: ["users","users.read","contract","read"],
+  affine_get_teams: ["workspaces","workspaces.read","contract","read"],
+  affine_search: ["docs", "contract", "read"],
+  affine_list_page_backlinks: ["docs", "contract", "read"],
+  affine_fetch: ["docs", "contract", "read"],
+  affine_get_block_children: ["docs", "contract", "read"],
+  affine_get_page_property: ["docs", "contract", "read"],
+  affine_create_pages: ["docs", "docs.write", "contract", "write"],
+  affine_update_page: ["docs", "docs.write", "contract", "write"],
+  affine_append_blocks: ["docs", "docs.write", "contract", "write"],
+  affine_move_pages: ["docs", "docs.write", "contract", "write"],
+  affine_duplicate_page: ["docs", "docs.write", "contract", "write"],
+  affine_delete_pages: ["docs", "docs.write", "contract", "write", "destructive"],
+  affine_restore_pages: ["docs", "docs.write", "contract", "write", "destructive"],
+  affine_get_async_task: ["docs", "contract", "read"],
+  affine_create_database: ["docs", "docs.database", "docs.write", "contract", "write"],
+  affine_update_data_source: ["docs", "docs.database", "docs.write", "contract", "write"],
+  affine_query_data_source: ["docs", "docs.database", "contract", "read"],
+  affine_list_views: ["docs", "docs.database", "contract", "read"],
+  affine_fetch_view: ["docs", "docs.database", "contract", "read"],
+  affine_create_view: ["docs", "docs.database", "docs.write", "contract", "write"],
+  affine_update_view: ["docs", "docs.database", "docs.write", "contract", "write"],
+  affine_delete_databases: ["docs", "docs.database", "docs.write", "contract", "write", "destructive"],
+  affine_create_file_upload: ["blobs","blobs.write","contract","write"],
+  affine_create_attachment: ["blobs","blobs.write","contract","write"],
+  affine_get_file_content: ["blobs","blobs.read","contract","read"],
+  affine_get_file_download_urls: ["blobs","blobs.read","contract","read"],
+  affine_create_comment: ["comments","comments.write","contract","write"],
+  affine_get_comments: ["comments","comments.read","contract","read"],
   add_mindmap_node: ["docs", "docs.edgeless", "docs.surface", "docs.write", "write"],
   create_mindmap: ["docs", "docs.edgeless", "docs.surface", "docs.write", "write"],
   get_mindmap: ["docs", "docs.edgeless", "docs.surface", "docs.read", "read"],
@@ -238,6 +298,21 @@ const TOOL_GROUPS: Record<ToolName, readonly string[]> = {
 };
 
 const READ_ONLY_TOOLS = new Set<ToolName>([
+  "affine_get_self",
+  "affine_get_users",
+  "affine_get_teams",
+  "affine_search",
+  "affine_list_page_backlinks",
+  "affine_fetch",
+  "affine_get_block_children",
+  "affine_get_page_property",
+  "affine_get_async_task",
+  "affine_query_data_source",
+  "affine_list_views",
+  "affine_fetch_view",
+  "affine_get_file_content",
+  "affine_get_file_download_urls",
+  "affine_get_comments",
   "get_mindmap",
   "analyze_doc_fidelity",
   "current_user",
@@ -376,6 +451,13 @@ function profileAllowsTool(profile: ToolProfile, toolName: ToolName): boolean {
   }
   const groups = TOOL_GROUPS[toolName];
   return !groups.some(group => AUTHORING_EXCLUDED_GROUPS.has(group));
+}
+
+export function requireToolGroup(group: string, env: NodeJS.ProcessEnv = process.env) {
+  const disabled = parseCsv(env.AFFINE_DISABLED_GROUPS);
+  if (disabled.includes(group)) throw new ToolSurfaceConfigError([`Operation disabled by AFFINE_DISABLED_GROUPS=${env.AFFINE_DISABLED_GROUPS}.`]);
+  if (normalizeProfile(env.AFFINE_TOOL_PROFILE) === "authoring" && AUTHORING_EXCLUDED_GROUPS.has(group))
+    throw new ToolSurfaceConfigError([`Operation disabled by AFFINE_TOOL_PROFILE=authoring (${group}).`]);
 }
 
 export function createToolFilter(env: NodeJS.ProcessEnv = process.env) {

@@ -1,4 +1,5 @@
 import { captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
+import { pageIsTrashed } from "../affine/metadata.js";
 import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { generateKeyBetween } from "fractional-indexing";
@@ -283,15 +284,7 @@ export function registerPropertyTools(
         throw new Error(`docId ${docId} is not present in workspace ${workspaceId}`);
       }
       if (requireActive) {
-        const inTrash = page.get("inTrash");
-        const trash = page.get("trash");
-        const trashDate = page.get("trashDate");
-        const trashed = typeof inTrash === "boolean"
-          ? inTrash
-          : typeof trash === "boolean"
-            ? trash
-            : typeof trashDate === "number" && trashDate > 0;
-        if (trashed) {
+        if (pageIsTrashed(page)) {
           throw new Error(`Document ${docId} is in trash. Restore it before setting its journal date.`);
         }
       }

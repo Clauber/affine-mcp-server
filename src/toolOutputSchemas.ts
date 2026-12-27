@@ -2,6 +2,7 @@ import { z, type ZodType } from "zod/v4";
 
 import { type ToolName } from "./toolSurface.js";
 
+import { contractOutputSchemaFor } from "./contract/output.js";
 type FieldKind =
   | "string"
   | "number"
@@ -54,6 +55,36 @@ const documentCreationFailureFields: OutputSpec["fields"] = {
  * fields remain backward compatible until they are promoted into this map.
  */
 const OUTPUT_SPECS = {
+  affine_get_self: spec({}, true),
+  affine_get_users: spec({}, true),
+  affine_get_teams: spec({}, true),
+  affine_search: spec({}, true),
+  affine_list_page_backlinks: spec({}, true),
+  affine_fetch: spec({}, true),
+  affine_get_block_children: spec({}, true),
+  affine_get_page_property: spec({}, true),
+  affine_create_pages: spec({}, true),
+  affine_update_page: spec({}, true),
+  affine_append_blocks: spec({}, true),
+  affine_move_pages: spec({}, true),
+  affine_duplicate_page: spec({}, true),
+  affine_delete_pages: spec({}, true),
+  affine_restore_pages: spec({}, true),
+  affine_get_async_task: spec({}, true),
+  affine_create_database: spec({}, true),
+  affine_update_data_source: spec({}, true),
+  affine_query_data_source: spec({}, true),
+  affine_list_views: spec({}, true),
+  affine_fetch_view: spec({}, true),
+  affine_create_view: spec({}, true),
+  affine_update_view: spec({}, true),
+  affine_delete_databases: spec({}, true),
+  affine_create_file_upload: spec({}, true),
+  affine_create_attachment: spec({}, true),
+  affine_get_file_content: spec({}, true),
+  affine_get_file_download_urls: spec({}, true),
+  affine_create_comment: spec({}, true),
+  affine_get_comments: spec({}, true),
   add_mindmap_node: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray" })),
   create_mindmap: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray" })),
   get_mindmap: fallible(spec({ ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray" })),
@@ -216,7 +247,7 @@ const outputSchemas = new Map<string, ReturnType<typeof createToolOutputSchema>>
 export function toolOutputSchemaFor(name: string) {
   const cached = outputSchemas.get(name);
   if (cached) return cached;
-  const schema = createToolOutputSchema(name);
+  const schema = contractOutputSchemaFor(name) ?? createToolOutputSchema(name);
   if (schema) outputSchemas.set(name, schema);
   return schema;
 }

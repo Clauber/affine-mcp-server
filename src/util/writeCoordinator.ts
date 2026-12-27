@@ -1,7 +1,12 @@
+import { normalizeId } from "../contract/ids.js";
 export type WriteCoordinatorErrorCode =
   | "WRITE_QUEUE_ABORTED"
   | "WRITE_QUEUE_TIMEOUT"
   | "WRITE_QUEUE_FULL";
+
+export function lockScope(endpoint: string, workspaceId?: string | null) {
+  return JSON.stringify([new URL(endpoint).origin, workspaceId ? normalizeId(workspaceId) : null]);
+}
 
 export class WriteCoordinatorError extends Error {
   readonly code: WriteCoordinatorErrorCode;

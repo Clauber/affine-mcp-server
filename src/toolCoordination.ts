@@ -4,7 +4,7 @@ import type { GraphQLClient } from "./graphqlClient.js";
 import { toolAnnotationsFor, type ToolName } from "./toolSurface.js";
 import { documentRevision, isDocumentRegistered } from "./util/documentRevision.js";
 import { toolError } from "./util/mcp.js";
-import { writeCoordinator, WriteCoordinatorError } from "./util/writeCoordinator.js";
+import { writeCoordinator, WriteCoordinatorError, lockScope } from "./util/writeCoordinator.js";
 import { connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from "./ws.js";
 
 type Handler = (args: Record<string, any>, extra: any) => Promise<any>;
@@ -65,10 +65,10 @@ export function coordinateTool(
       // Workspace administrative tools use id, not workspaceId.
       const workspaceId = name === "update_workspace" || name === "delete_workspace"
         ? args.id
-        : args.workspaceId || context.workspaceId;
+        : args.workspace_id || args.workspaceId || context.workspaceId;
       // ponytail: workspace-wide serialization also covers metadata and composite
       // operations. Ordered multi-document locks can improve throughput later.
-      const scope = JSON.stringify([new URL(context.endpoint).origin, workspaceId ?? null]);
+      const scope = lockScope(context.endpoint, workspaceId);
       try {
         return await writeCoordinator.run(scope, async () => {
           if (supportsRevision && args.expectedRevision !== undefined) {
