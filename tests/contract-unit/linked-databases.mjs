@@ -1374,6 +1374,68 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.equal(createRetry.repairedRows, 1);
   assert.equal(createRetry.warnings.length, 0);
   assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, [{ id: r11CreateDoc }]);
+
+  // 12. Reverse-side link/unlink from C before retry must NOT erase contractDualSyncPending on S!
+  const r12Src = "cdcdcdcd111122223333444455555501";
+  const r12DocS = "22222222-bbbb-4bbb-8bbb-222222222201";
+  const r12DocA = "22222222-bbbb-4bbb-8bbb-222222222202";
+  const r12DocB = "22222222-bbbb-4bbb-8bbb-222222222203";
+  const r12DocC = "22222222-bbbb-4bbb-8bbb-222222222204";
+  session.addPage(r12DocS, "R12 S");
+  session.addPage(r12DocA, "R12 A");
+  session.addPage(r12DocB, "R12 B");
+  session.addPage(r12DocC, "R12 C");
+  recordSourceId(session, r12Src, r12DocA);
+  const r12SRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-r12");
+  r12SRow.set("prop:contractDocId", r12DocS);
+  attach(host.blocks, srcDb, r12SRow);
+  session.entry(r12DocS).set("contractParent", { data_source_id: `${hostId}:src-db` });
+  session.entry(r12DocS).set("contractRowId", "src-row-r12");
+  for (const [docId, rowId] of [
+    [r12DocA, "target-row-r12-a"],
+    [r12DocB, "target-row-r12-b"],
+    [r12DocC, "target-row-r12-c"],
+  ]) {
+    const tr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
+    tr.set("prop:contractDocId", docId);
+    attach(host.blocks, targetDb, tr);
+    session.entry(docId).set("contractParent", { data_source_id: `${hostId}:target-db` });
+    session.entry(docId).set("contractRowId", rowId);
+  }
+  setCell(
+    cells,
+    "src-row-r12",
+    relCol,
+    encodeProperty([{ source_id: r12Src }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  await syncDualRelationTargets(session, relCol, r12DocS, [], [r12DocA], dirtyDocs, []);
+  // Fail reassignment A -> B on S so S has contractDualSyncPending { add_ids: [B], remove_ids: [A] }
+  session.entry(r12DocA).set("trash", true);
+  recordSourceId(session, r12Src, r12DocB);
+  session.entry(r12DocA, true).set("trash", false);
+  session.database = async () => { throw new Error("transient 503"); };
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-r12"]),
+  );
+  session.database = origDatabase;
+  // Now reverse-side C links AND unlinks S BEFORE S retries repair!
+  await syncDualRelationTargets(session, backCol, r12DocC, [], [r12DocS], dirtyDocs, []);
+  await syncDualRelationTargets(session, backCol, r12DocC, [r12DocS], [], dirtyDocs, []);
+  // Retry repair on S must STILL unlink A and link B!
+  const r12Retry = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-r12"]),
+  );
+  assert.equal(r12Retry.repairedRows, 1);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r12-b", backCol), backCol).relation, [{ id: r12DocS }]);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r12-a", backCol), backCol).relation, []);
   metaDoc.destroy();
 }
 

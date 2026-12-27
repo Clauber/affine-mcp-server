@@ -529,7 +529,7 @@ export async function syncDualRelationTargets(
             : { kind: "resolved", id: sourceDocId, direct_doc_id: true },
         );
       }
-      writeRelationCell(cells, targetRowId, reverseCol, updated);
+      writeRelationCell(cells, targetRowId, reverseCol, updated, readDualSyncPending(cells, targetRowId, reverseCol.id));
       changed = true;
       continue;
     }
@@ -547,6 +547,7 @@ export async function syncDualRelationTargets(
       targetRowId,
       reverseCol,
       [...live.ids, sourceDocId].map((id) => ({ kind: "resolved" as const, id, direct_doc_id: true })),
+      readDualSyncPending(cells, targetRowId, reverseCol.id),
     );
     changed = true;
   }
@@ -567,7 +568,7 @@ export async function syncDualRelationTargets(
     if (existingSlots) {
       const filtered = existingSlots.filter((s) => !slotMatchesSourceDoc(s));
       if (filtered.length !== existingSlots.length) {
-        writeRelationCell(cells, targetRowId, reverseCol, filtered);
+        writeRelationCell(cells, targetRowId, reverseCol, filtered, readDualSyncPending(cells, targetRowId, reverseCol.id));
         changed = true;
       }
       continue;
@@ -586,7 +587,8 @@ export async function syncDualRelationTargets(
         cells,
         targetRowId,
         reverseCol,
-        filtered.map((id) => ({ kind: "resolved" as const, id })),
+        filtered.map((id) => ({ kind: "resolved" as const, id, direct_doc_id: true })),
+        readDualSyncPending(cells, targetRowId, reverseCol.id),
       );
       changed = true;
     }
