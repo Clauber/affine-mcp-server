@@ -682,6 +682,116 @@ try {
   mainNoteChildren.push([attachmentDbId]);
   assert.equal((await call("replace_doc_with_markdown", { markdown: "Replacement" })).replaced, true);
 
+  // AEK-427: writing a native LinkedPage reference delta back to a linked row's title
+  // must preserve the reference and target doc title instead of tripping the empty-title guard.
+  const linkedTargetId = "linked-row-title-target";
+  const linkedTargetDoc = new Y.Doc();
+  const linkedTargetPage = new Y.Map([
+    ["sys:id", "target-page"],
+    ["sys:flavour", "affine:page"],
+    ["sys:version", 2],
+    ["sys:children", new Y.Array()],
+    ["prop:title", new Y.Text("Original Linked Title")],
+  ]);
+  linkedTargetDoc.getMap("blocks").set("target-page", linkedTargetPage);
+  docs.set(linkedTargetId, linkedTargetDoc);
+  const linkedTargetMeta = new Y.Map([
+    ["id", linkedTargetId],
+    ["title", "Original Linked Title"],
+    ["updatedDate", 1],
+  ]);
+  pages.push([linkedTargetMeta]);
+
+  const linkedDb = await call("compose_database_from_intent", {
+    intent: "table",
+    title: "AEK-427 Linked Title DB",
+    columns: [{ name: "Notes", type: "rich-text" }],
+  });
+  const linkedDbId = linkedDb.databaseBlockId;
+
+  const linkedTitleDelta = [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: linkedTargetId } } }];
+  const legacyZeroWidthLinkedTitleDelta = [{ insert: "\u200B", attributes: { reference: { type: "LinkedPage", pageId: linkedTargetId } } }];
+  const malformedLinkedTitleDelta = [{ insert: "Component register", attributes: { reference: { type: "LinkedPage", pageId: linkedTargetId } } }];
+
+  const linkedRefRow = await call("add_database_row", {
+    databaseBlockId: linkedDbId,
+    cells: { Title: linkedTitleDelta, Notes: linkedTitleDelta },
+  });
+  await call("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: linkedTitleDelta, Notes: "Updated note on single edit" },
+  });
+  let linkedRowRead = (await call("read_database_cells", {
+    databaseBlockId: linkedDbId,
+    rowBlockIds: [linkedRefRow.rowBlockId],
+  })).rows[0];
+  assert.equal(linkedRowRead.linkedDocId, linkedTargetId);
+  assert.deepEqual(linkedRowRead.titleDeltas, linkedTitleDelta);
+  assert.equal(linkedRowRead.cells.Notes.value, "Updated note on single edit");
+  assert.equal(linkedTargetMeta.get("title"), "Original Linked Title");
+  assert.equal(linkedTargetPage.get("prop:title").toString(), "Original Linked Title");
+
+  await call("update_database_rows", {
+    databaseBlockId: linkedDbId,
+    rows: [{ rowBlockId: linkedRefRow.rowBlockId, cells: { Title: linkedTitleDelta, Notes: "Updated note on batch edit" } }],
+  });
+  linkedRowRead = (await call("read_database_cells", {
+    databaseBlockId: linkedDbId,
+    rowBlockIds: [linkedRefRow.rowBlockId],
+  })).rows[0];
+  assert.equal(linkedRowRead.linkedDocId, linkedTargetId);
+  assert.deepEqual(linkedRowRead.titleDeltas, linkedTitleDelta);
+  assert.equal(linkedRowRead.cells.Notes.value, "Updated note on batch edit");
+  assert.equal(linkedTargetMeta.get("title"), "Original Linked Title");
+
+  await call("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: legacyZeroWidthLinkedTitleDelta },
+  });
+  linkedRowRead = (await call("read_database_cells", {
+    databaseBlockId: linkedDbId,
+    rowBlockIds: [linkedRefRow.rowBlockId],
+  })).rows[0];
+  assert.deepEqual(linkedRowRead.titleDeltas, linkedTitleDelta);
+  assert.equal(linkedTargetMeta.get("title"), "Original Linked Title");
+
+  await rejects("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: malformedLinkedTitleDelta },
+  }, /native reference sentinel/);
+  await rejects("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: "" },
+  }, /cannot be empty; nothing was written/);
+  await rejects("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: "   " },
+  }, /cannot be empty; nothing was written/);
+  await rejects("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: [{ insert: "   " }] },
+  }, /cannot be empty; nothing was written/);
+
+  await call("update_database_row", {
+    databaseBlockId: linkedDbId,
+    rowBlockId: linkedRefRow.rowBlockId,
+    cells: { Title: "Renamed Linked Title" },
+  });
+  linkedRowRead = (await call("read_database_cells", {
+    databaseBlockId: linkedDbId,
+    rowBlockIds: [linkedRefRow.rowBlockId],
+  })).rows[0];
+  assert.equal(linkedRowRead.linkedDocId, linkedTargetId);
+  assert.deepEqual(linkedRowRead.titleDeltas, linkedTitleDelta);
+  assert.equal(linkedTargetMeta.get("title"), "Renamed Linked Title");
+  assert.equal(linkedTargetPage.get("prop:title").toString(), "Renamed Linked Title");
+
   console.log("PASS: database maintenance, select options, view columns, persisted deltas and stale writes");
 } finally {
   for (const socket of wss.clients) socket.terminate();
