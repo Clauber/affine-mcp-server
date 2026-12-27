@@ -27,6 +27,7 @@ An agent edits page Markdown with exact search-and-replace, inserts content afte
 - `W61` stores `**[T](LinkedPage:id)**` and `[**T**](LinkedPage:id)` as a bold page reference that exports as `**[id](LinkedPage:id)**`.
 - `W65` makes the old `append_markdown` keep an ordered list's start with `lossy: false`: `42. Alpha\n43. Beta` exports a list starting at 42 and fetches as 42 and 43, `0. Zero` exports as 0, and `- Parent\n\n  5. child` exports unchanged.
 - `W66` makes the old `append_markdown` with `strict: true` refuse `[**Alpha** Beta](LinkedPage:id)` with the content guard warning and the page unchanged, and accept `[**Alpha Beta**](LinkedPage:id)` as a bold page reference.
+- `W67` checks `append_block`'s table header formatting contract (`tableCellDeltas` keeps explicit unbolded and bold header marks verbatim while plain `tableData` headers without deltas get `bold: true`) and proves via before/after `read_doc` that a rejected `LinkedPage` `update_table_cell` leaves the entire `tableCellDeltas` matrix and target `pageId` unchanged. The matching fast CI gate is `tests/test-table-header-deltas.mjs` and the full E2E check is `tests/test-block-editing.mjs`.
 - Audit units cover table row backgrounds, column widths and cell annotations following content, UI numbered-list swaps, copied child-link marker removal, current UI aliases, and mentions inside collapsed toggles.
 
 ## How to get to it (user POV)

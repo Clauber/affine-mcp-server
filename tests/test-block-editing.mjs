@@ -883,6 +883,22 @@ async function main() {
       updatedReferenceDeltas,
       'rejected LinkedPage update_block preserves the previous reference delta',
     );
+    const beforeRejectedReferenceCellUpdate = await call('read_doc', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+    });
+    const beforeRejectedReferenceTable = beforeRejectedReferenceCellUpdate.blocks.find(block => block.id === state.referenceTableBlockId);
+    const expectedReferenceTableDeltas = [[[{ insert: 'Reference' }]], [updatedReferenceCellDeltas]];
+    assert.deepEqual(
+      beforeRejectedReferenceTable?.tableCellDeltas,
+      expectedReferenceTableDeltas,
+      'table cell deltas before rejected LinkedPage update_table_cell match expected state',
+    );
+    expectEqual(
+      beforeRejectedReferenceTable?.tableCellDeltas?.[1]?.[0]?.[0]?.attributes?.reference?.pageId,
+      referenceTarget.docId,
+      'pre-rejection table LinkedPage cell references the target doc',
+    );
     await expectCallError('update_table_cell', {
       workspaceId: state.workspaceId,
       docId: state.docId,
@@ -898,8 +914,18 @@ async function main() {
     const unchangedReferenceTable = afterRejectedReferenceCellUpdate.blocks.find(block => block.id === state.referenceTableBlockId);
     assert.deepEqual(
       unchangedReferenceTable?.tableCellDeltas,
-      [[[{ insert: 'Reference', attributes: { bold: true } }]], [updatedReferenceCellDeltas]],
+      beforeRejectedReferenceTable?.tableCellDeltas,
+      'rejected LinkedPage update_table_cell leaves tableCellDeltas identical to pre-rejection readback',
+    );
+    assert.deepEqual(
+      unchangedReferenceTable?.tableCellDeltas,
+      expectedReferenceTableDeltas,
       'rejected LinkedPage update_table_cell preserves the previous reference delta',
+    );
+    expectEqual(
+      unchangedReferenceTable?.tableCellDeltas?.[1]?.[0]?.[0]?.attributes?.reference?.pageId,
+      referenceTarget.docId,
+      'post-rejection table LinkedPage cell still references the target doc',
     );
     const afterRejectedUpdate = await call('read_doc', {
       workspaceId: state.workspaceId,
@@ -1020,7 +1046,7 @@ async function main() {
     const linkedReferenceTable = blocks.find(block => block.id === state.referenceTableBlockId);
     assert.deepEqual(
       linkedReferenceTable?.tableCellDeltas,
-      [[[{ insert: 'Reference', attributes: { bold: true } }]], [updatedReferenceCellDeltas]],
+      [[[{ insert: 'Reference' }]], [updatedReferenceCellDeltas]],
       'read_doc returns native LinkedPage table-cell reference deltas',
     );
     const emptyOverrideTableBlock = blocks.find(block => block.id === state.emptyOverrideTableBlockId);

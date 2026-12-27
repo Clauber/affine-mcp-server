@@ -831,4 +831,72 @@ await run.check("W66-legacy-strict-partial-reference-mark", "legacy append_markd
   r.assert(md.includes(`**[${id}](LinkedPage:${id})**`), `export is not the bold reference to ${id}:\n${md}`);
 });
 
+await run.check("W67-table-header-deltas-and-rejected-linkedpage", "append_block keeps explicit unbolded and bold tableCellDeltas header marks verbatim, auto-bolds plain tableData headers, and a rejected LinkedPage update_table_cell preserves the whole tableCellDeltas matrix with the target pageId intact", async r => {
+  const targetId = r.need(f.createProbe?.id, "mention target page");
+  const pg = await newPage(r, "Table Header Deltas", "Intro\n");
+  const referenceAttributes = { reference: { type: "LinkedPage", pageId: targetId } };
+  const appendedRef = [{ insert: " ", attributes: referenceAttributes }, { insert: " appended" }];
+  const updatedRef = [{ insert: " ", attributes: referenceAttributes }, { insert: " updated" }];
+
+  const unbolded = await r.tool("append_block", {
+    docId: pg.id,
+    type: "table",
+    rows: 2,
+    columns: 1,
+    tableData: [["Reference"], ["fallback"]],
+    tableCellDeltas: [[[{ insert: "Reference" }]], [appendedRef]],
+  }, undefined, "append table with explicit unbolded header delta");
+  const bold = await r.tool("append_block", {
+    docId: pg.id,
+    type: "table",
+    rows: 2,
+    columns: 1,
+    tableData: [["Bold Header"], ["Body"]],
+    tableCellDeltas: [[[{ insert: "Bold Header", attributes: { bold: true } }]], [[{ insert: "Body" }]]],
+  }, undefined, "append table with explicit bold header delta");
+  const plain = await r.tool("append_block", {
+    docId: pg.id,
+    type: "table",
+    rows: 2,
+    columns: 1,
+    tableData: [["Plain Header"], ["Body"]],
+  }, undefined, "append table with plain tableData header");
+
+  await r.tool("update_table_cell", {
+    docId: pg.id,
+    blockId: unbolded.blockId,
+    row: 1,
+    column: 0,
+    text: updatedRef,
+  }, undefined, "update row 1 LinkedPage cell");
+
+  const readTable = async (blockId, label) => {
+    const saved = await r.tool("read_doc", { docId: pg.id, blockIds: [blockId] }, undefined, label);
+    return saved.blocks.find(block => block.id === blockId)?.tableCellDeltas;
+  };
+
+  const beforeRejected = await readTable(unbolded.blockId, "read unbolded table before rejected update");
+  const boldDeltas = await readTable(bold.blockId, "read bold table");
+  const plainDeltas = await readTable(plain.blockId, "read plain tableData table");
+
+  const rejected = await r.call("update_table_cell", {
+    docId: pg.id,
+    blockId: unbolded.blockId,
+    row: 1,
+    column: 0,
+    text: [{ insert: "Component register", attributes: referenceAttributes }],
+  });
+  const afterRejected = await readTable(unbolded.blockId, "read unbolded table after rejected update");
+
+  r.output("tables", { beforeRejected, afterRejected, boldDeltas, plainDeltas, rejected: { isError: rejected.isError, payload: rejected.payload } });
+  const expectedUnbolded = [[[{ insert: "Reference" }]], [updatedRef]];
+  r.assert(JSON.stringify(beforeRejected) === JSON.stringify(expectedUnbolded), `explicit unbolded header table mismatch: ${JSON.stringify(beforeRejected)}`);
+  r.assert(beforeRejected?.[1]?.[0]?.[0]?.attributes?.reference?.pageId === targetId, `pre-rejection LinkedPage pageId mismatch: ${JSON.stringify(beforeRejected)}`);
+  r.assert(JSON.stringify(boldDeltas) === JSON.stringify([[[{ insert: "Bold Header", attributes: { bold: true } }]], [[{ insert: "Body" }]]]), `explicit bold header mismatch: ${JSON.stringify(boldDeltas)}`);
+  r.assert(JSON.stringify(plainDeltas) === JSON.stringify([[[{ insert: "Plain Header", attributes: { bold: true } }]], [[{ insert: "Body" }]]]), `plain tableData header mismatch: ${JSON.stringify(plainDeltas)}`);
+  r.assert(rejected.isError && /native reference sentinel/.test(JSON.stringify(rejected.payload)), `invalid LinkedPage cell update was not rejected: ${JSON.stringify(rejected.payload)}`);
+  r.assert(JSON.stringify(afterRejected) === JSON.stringify(beforeRejected), `rejected LinkedPage update_table_cell mutated table: ${JSON.stringify(afterRejected)}`);
+  r.assert(afterRejected?.[1]?.[0]?.[0]?.attributes?.reference?.pageId === targetId, `post-rejection LinkedPage pageId mismatch: ${JSON.stringify(afterRejected)}`);
+});
+
 process.exit(await run.finish({ workspaceId }));
