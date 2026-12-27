@@ -23,6 +23,7 @@ import {
 } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
 import { droppedState, nativeSnapshot } from "./nativeState.js";
+import { syncDualRelationTargets } from "./relations.js";
 import { isDeepStrictEqual as same } from "node:util";
 export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
   const row = cells?.get(rowId),
@@ -51,7 +52,17 @@ export function setCell(cells: Y.Map<any>, rowId: string, column: Column, value:
   const cell = new Y.Map<any>();
   cell.set("columnId", column.id);
   row.set(column.id, cell);
-  for (const [key, v] of Object.entries(propertyCodecs[type].store(value))) cell.set(key, v);
+  if (type === "files" && column.type === "rich-text") {
+    const refs = (Array.isArray(value) ? value : []).map((entry: any) =>
+      typeof entry === "string" ? entry : String(entry?.ref ?? ""),
+    );
+    const t = new Y.Text();
+    t.insert(0, refs.join("\n"));
+    cell.set("value", t);
+    cell.set("contractValue", refs);
+  } else {
+    for (const [key, v] of Object.entries(propertyCodecs[type].store(value))) cell.set(key, v);
+  }
   if (cell.has("contractValue")) {
     const native = cell.get("value");
     cell.set("contractNativeValue", native instanceof Y.Text ? native.toDelta() : plain(native));
@@ -99,15 +110,25 @@ export async function linkRow(session: ContractSession, input: string, docId: st
   const cells = block.get("prop:cells") as Y.Map<any>;
   const uniqueNumber = Number(block.get("prop:contractUniqueCounter") ?? 0) + 1;
   block.set("prop:contractUniqueCounter", uniqueNumber);
+  const dirtyDocs = new Set<string>([ref.docId]);
   for (const c of columns) {
     if (columnType(c) === "unique_id") setCell(cells, rowId, c, uniqueNumber);
-    else if (encoded[c.id] !== undefined) setCell(cells, rowId, c, encoded[c.id]);
+    else if (encoded[c.id] !== undefined) {
+      setCell(cells, rowId, c, encoded[c.id]);
+      if (columnType(c) === "relation" && c.data?.dualPropertyName) {
+        const val = encoded[c.id];
+        const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
+          .map((x: any) => x?.id)
+          .filter((x: any): x is string => typeof x === "string");
+        await syncDualRelationTargets(session, c, docId, resolvedIds, dirtyDocs);
+      }
+    }
   }
   if (encoded[title.id]) session.entry(docId).set("title", richText(encoded[title.id]));
   const dbId = session.format({ kind: "block", docId: ref.docId, blockId: ref.blockId }).id;
   session.entry(docId).set("contractParent", { data_source_id: dbId });
   session.entry(docId).set("contractRowId", rowId);
-  await session.save(ref.docId);
+  for (const dirtyDocId of dirtyDocs) await session.save(dirtyDocId);
 }
 
 const visibleText = (text: string) => text.replace(/[\u200b-\u200d\ufeff]/g, "").trim();

@@ -7,6 +7,7 @@ import { attach, children, newBlock, pageEndNote, textValue } from "../../affine
 import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from "../../contract/schema.js";
 import { columnType, optionsFor, plain, type Column } from "../../contract/properties.js";
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
+import { repairDatabaseRelations } from "../../contract/relations.js";
 import { compileFilter, compileSorts } from "../../contract/filters.js";
 import { buildView, viewResult, findView, orderViewColumns, setTitleColumn } from "../../contract/views.js";
 import { paginate } from "../../contract/pagination.js";
@@ -27,7 +28,19 @@ export function registerDatabaseTools(context: ContractContext) {
   const tools = new ContractTools(context);
   tools.registerTool(
     "affine_create_database",
-    { parent, title: str, is_inline: z.boolean(), properties: object, initial_view: any.optional() },
+    {
+      parent,
+      title: str,
+      is_inline: z.boolean(),
+      properties: object,
+      initial_view: any.optional(),
+      position: z
+        .object({
+          after_block_id: str.optional(),
+          before_block_id: str.optional(),
+        })
+        .optional(),
+    },
     async (s, a) => {
       if (a.is_inline !== true || !a.parent.page_id) invalid("Databases must be inline in a parent page.");
       await checkParent(s, a.parent);
@@ -37,10 +50,32 @@ export function registerDatabaseTools(context: ContractContext) {
         columns.push(columnFromInput(name, await withPeopleOptions(s, spec), undefined, warnings));
       validateColumns(columns);
       const docId = s.pageRef(a.parent.page_id).docId,
-        { blocks } = await s.load(docId),
-        block = newBlock("affine:database", { title: textValue(a.title), columns: columns, cells: {}, views: [] });
-      const blockId = attach(blocks, pageEndNote(blocks), block),
-        view = buildView(block, { name: "Default view", type: "table", ...(a.initial_view ?? {}) });
+        { blocks } = await s.load(docId);
+      let container: Y.Map<any> = pageEndNote(blocks);
+      let insertIndex: number | undefined;
+      if (a.position !== undefined) {
+        const hasAfter = a.position.after_block_id !== undefined;
+        const hasBefore = a.position.before_block_id !== undefined;
+        if (hasAfter === hasBefore) invalid("position requires exactly one of after_block_id or before_block_id.");
+        const rawAnchor = (hasAfter ? a.position.after_block_id : a.position.before_block_id)!;
+        let anchorBlockId = rawAnchor;
+        if (!blocks.has(anchorBlockId)) {
+          const anchorRef = s.ref(rawAnchor);
+          if (anchorRef.kind !== "block" || anchorRef.docId !== docId)
+            invalid(`Anchor block "${rawAnchor}" is not on the parent page.`);
+          anchorBlockId = anchorRef.blockId;
+        }
+        const hostParent = [...blocks.values()].find(
+          (b) => b.get("sys:flavour") !== "affine:page" && children(b).includes(anchorBlockId),
+        );
+        if (!hostParent) invalid(`Anchor block "${rawAnchor}" was not found in a page container.`);
+        const idx = children(hostParent).indexOf(anchorBlockId);
+        container = hostParent;
+        insertIndex = hasAfter ? idx + 1 : idx;
+      }
+      const block = newBlock("affine:database", { title: textValue(a.title), columns: columns, cells: {}, views: [] });
+      const blockId = attach(blocks, container, block, insertIndex),
+        view = buildView(block, { name: "Default view", type: "table", ...(a.initial_view ?? {}) }, undefined, warnings);
       (block.get("prop:views") as Y.Array<any>).push([view]);
       await s.save(docId);
       const ref = s.format({ kind: "block", docId, blockId });
@@ -55,6 +90,7 @@ export function registerDatabaseTools(context: ContractContext) {
       add_properties: object.optional(),
       update_properties: object.optional(),
       remove_properties: z.array(str).optional(),
+      repair_relations: z.boolean().optional(),
       user_confirmed: z.boolean().optional(),
     },
     async (s, a) => {
@@ -139,8 +175,32 @@ export function registerDatabaseTools(context: ContractContext) {
       if (titleColumn) setTitleColumn(block.get("prop:views"), titleColumn.id);
       if (promoted) warnings.push(...(await promoteTitleRows(s, db, promoted)));
       if (a.title !== undefined && String(block.get("prop:title") ?? "") !== a.title) block.set("prop:title", textValue(a.title));
-      await s.save(ref.docId);
-      return { data_source_id: s.format({ ...ref, kind: "block" }).id, properties: schemaOf(block), warnings };
+      const dirtyDocs = new Set<string>();
+      const schemaTouched = Boolean(
+        a.title !== undefined || a.add_properties || a.update_properties || a.remove_properties || promoted,
+      );
+      if (schemaTouched) dirtyDocs.add(ref.docId);
+      let repairStats:
+        | { repaired_rows: number; resolved_links: number; remaining_missing: Array<{ row_id: string; property: string; source_id: string }> }
+        | undefined;
+      if (a.repair_relations === true) {
+        const rep = await repairDatabaseRelations(s, db);
+        warnings.push(...rep.warnings);
+        for (const d of rep.dirtyDocs) dirtyDocs.add(d);
+        repairStats = {
+          repaired_rows: rep.repairedRows,
+          resolved_links: rep.resolvedLinks,
+          remaining_missing: rep.remainingMissing,
+        };
+      }
+      if (!dirtyDocs.size && !a.repair_relations) dirtyDocs.add(ref.docId);
+      for (const dirtyDocId of dirtyDocs) await s.save(dirtyDocId);
+      return {
+        data_source_id: s.format({ ...ref, kind: "block" }).id,
+        properties: schemaOf(block),
+        ...(repairStats ?? {}),
+        warnings,
+      };
     },
   );
   tools.registerTool(
@@ -158,7 +218,7 @@ export function registerDatabaseTools(context: ContractContext) {
       const view = a.view_id ? await findView(s, a.view_id) : null;
       const db = view ?? (await s.database(a.data_source_id));
       const columns = columnsOf(db.block);
-      const v = view ? viewResult(s, view.ref.docId, view.ref.blockId, view.view) : null;
+      const v = view ? viewResult(s, view.ref.docId, view.ref.blockId, view.view, view.block) : null;
       const filter = a.filter ?? v?.filter,
         sorts = a.sorts ?? v?.sorts;
       const compiledFilter = compileFilter(filter, columns);
@@ -203,7 +263,7 @@ export function registerDatabaseTools(context: ContractContext) {
   tools.registerTool("affine_list_views", { database_id: str, ...paging }, async (s, a) => {
     const { ref, block } = await s.database(a.database_id);
     return paginate(
-      (block.get("prop:views")?.toArray() ?? []).map((v: any) => viewResult(s, ref.docId, ref.blockId, v)),
+      (block.get("prop:views")?.toArray() ?? []).map((v: any) => viewResult(s, ref.docId, ref.blockId, v, block)),
       a.page_size,
       a.start_cursor,
       100,
@@ -211,8 +271,8 @@ export function registerDatabaseTools(context: ContractContext) {
     );
   });
   tools.registerTool("affine_fetch_view", { view_id: str }, async (s, a) => {
-    const { ref, view } = await findView(s, a.view_id);
-    return viewResult(s, ref.docId, ref.blockId, view);
+    const { ref, block, view } = await findView(s, a.view_id);
+    return viewResult(s, ref.docId, ref.blockId, view, block);
   });
   tools.registerTool(
     "affine_create_view",
@@ -231,11 +291,12 @@ export function registerDatabaseTools(context: ContractContext) {
         source = await s.database(a.data_source_id);
       if (s.format({ ...db.ref, kind: "block" }).id !== s.format({ ...source.ref, kind: "block" }).id)
         invalid("database_id and data_source_id must identify the same database.");
-      const view = buildView(db.block, a);
+      const warnings: Warning[] = [];
+      const view = buildView(db.block, a, undefined, warnings);
       (db.block.get("prop:views") as Y.Array<any>).push([view]);
       await s.save(db.ref.docId);
       const ref = s.format({ kind: "view", docId: db.ref.docId, blockId: db.ref.blockId, viewId: view.get("id") });
-      return { ...ref, view_id: ref.id, warnings: [] };
+      return { ...ref, view_id: ref.id, warnings };
     },
   );
   tools.registerTool(
@@ -250,7 +311,7 @@ export function registerDatabaseTools(context: ContractContext) {
     },
     async (s, a) => {
       const { ref, block, view, views } = await findView(s, a.view_id),
-        current = viewResult(s, ref.docId, ref.blockId, view),
+        current = viewResult(s, ref.docId, ref.blockId, view, block),
         merged = {
           ...current,
           ...Object.fromEntries(
@@ -258,7 +319,8 @@ export function registerDatabaseTools(context: ContractContext) {
           ),
           properties: a.properties,
         };
-      const next = buildView(block, merged, ref.viewId);
+      const warnings: Warning[] = [];
+      const next = buildView(block, merged, ref.viewId, warnings);
       const preview = new Y.Doc();
       preview.getArray("view").push([next]);
       // Hidden groups and manual card order are keyed by the grouping property's options, so they
@@ -289,7 +351,7 @@ export function registerDatabaseTools(context: ContractContext) {
       }
       await s.save(ref.docId);
       preview.destroy();
-      return { view_id: s.format(ref).id, warnings: [] };
+      return { view_id: s.format(ref).id, warnings };
     },
   );
   tools.registerTool(

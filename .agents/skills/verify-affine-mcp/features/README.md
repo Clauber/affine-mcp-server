@@ -36,3 +36,4 @@ Each feature file starts with an H1 title and one paragraph describing the behav
 - [Move, trash and restore](./trash-and-move.md) covers moving rows and pages, soft deletes with confirmation, and restoring pages and databases.
 - [Identity, comments and errors](./identity-and-errors.md) covers self, users, teams, backlinks, comments, async tasks, ID forms and the four error codes.
 - [Notion database migration](./notion-migration.md) covers native titles, option colors, view order and visibility, in-place repair of old-tools databases, nested lists and HTML blocks, checked through the tools and in the AFFiNE web app.
+- [Linked Notion databases](./linked-databases.md) covers AEK-416 relations, Notion-to-AFFiNE ID map, missing-target repair, native Attachment column files on AFFiNE 0.27.5, multi-view Creative Briefs with nested filters and grouping, and in-place skeleton conversion with inline placement, checked through the tools and in the AFFiNE web app.

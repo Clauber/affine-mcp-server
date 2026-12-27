@@ -230,13 +230,40 @@ export async function repairVideos(
 
 /** AFFiNE's own Export to Markdown drops attachments and their captions; fetch keeps both. */
 export function exportWarnings(blocks: Y.Map<any>): Warning[] {
+  const warnings: Warning[] = [];
   const ids = [...blocks.keys()].filter((id) => blocks.get(id)?.get("sys:flavour") === "affine:attachment");
-  return ids.length
-    ? [
-        {
-          code: "ui_export_drops_attachments",
-          message: `This page holds ${ids.length} file attachment(s) (${ids.join(", ")}). affine_fetch keeps each file and its caption, but AFFiNE's UI Export to Markdown drops them.`,
-        },
-      ]
-    : [];
+  if (ids.length) {
+    warnings.push({
+      code: "ui_export_drops_attachments",
+      message: `This page holds ${ids.length} file attachment(s) (${ids.join(", ")}). affine_fetch keeps each file and its caption, but AFFiNE's UI Export to Markdown drops them.`,
+    });
+  }
+  const dbAttachCount = [...blocks.values()]
+    .filter((b) => b?.get("sys:flavour") === "affine:database")
+    .reduce((sum, db) => sum + databaseAttachmentCount(db), 0);
+  if (dbAttachCount > 0) {
+    warnings.push({
+      code: "ui_export_drops_database_attachments",
+      message: `This page holds ${dbAttachCount} database Attachment cell file(s). affine_fetch keeps file:// references in row properties, but AFFiNE UI Markdown export omits database attachment binaries; keep a doc block reference on the row page for AFFiNE 0.27.5 /blobs/v1/ access.`,
+    });
+  }
+  return warnings;
+}
+
+export function databaseAttachmentCount(db: Y.Map<any>): number {
+  const colsRaw = db.get("prop:columns");
+  const cols = colsRaw && typeof colsRaw.toJSON === "function" ? colsRaw.toJSON() : Array.isArray(colsRaw) ? colsRaw : [];
+  const attachColIds = new Set<string>(cols.filter((c: any) => c?.type === "attachment" && typeof c.id === "string").map((c: any) => c.id));
+  if (!attachColIds.size) return 0;
+  const cellsRaw = db.get("prop:cells");
+  const cells = cellsRaw && typeof cellsRaw.toJSON === "function" ? cellsRaw.toJSON() : (cellsRaw ?? {});
+  let count = 0;
+  for (const row of Object.values(cells) as any[]) {
+    if (!row || typeof row !== "object") continue;
+    for (const colId of attachColIds) {
+      const val = row[colId]?.value;
+      if (val && typeof val === "object") count += Object.keys(val).length;
+    }
+  }
+  return count;
 }

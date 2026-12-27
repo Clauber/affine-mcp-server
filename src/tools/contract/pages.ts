@@ -3,7 +3,13 @@ import { nativeBlockState } from "../../contract/nativeState.js";
 import { editContent, insertAfterSelection, replaceMarkdown } from "../../contract/reconcile.js";
 import { readIncomingLinks, withIncomingLinks } from "../../contract/backlinks.js";
 import { requireToolGroup } from "../../toolSurface.js";
-import { trashKey, parentLinkKey, parentLinkMarker } from "../../contract/keys.js";
+import { trashKey, parentLinkKey, parentLinkMarker, sourceIdProp } from "../../contract/keys.js";
+import {
+  recordSourceId,
+  resolveRelationTarget,
+  repairDatabaseRelations,
+  syncDualRelationTargets,
+} from "../../contract/relations.js";
 import { z } from "zod";
 import * as Y from "yjs";
 import { ContractTools, str, any, object, parent, type ContractContext } from "./context.js";
@@ -54,6 +60,7 @@ export async function withSession<T>(
   return writeCoordinator.run(lockScope(endpoint, scopeWorkspaceId), async () => {
     const s = await ContractSession.open(context.gql, workspaceId);
     s.resolveFile = (reference) => context.uploads.resolve(reference, workspaceId, s.meta);
+    s.resolveFileInfo = (reference) => context.uploads.resolveInfo(reference, workspaceId, s.meta);
     try {
       return await fn(s);
     } finally {
@@ -156,7 +163,16 @@ export function registerPageTools(context: ContractContext) {
     const plans = [];
     for (const page of a.pages) {
       if (page.template_id) await s.load(s.pageRef(page.template_id).docId);
-      const encoded = db ? validateRow(page.properties, columns, true, { resolveFile: s.resolveFile }) : null;
+      const previewWarnings: Warning[] = [];
+      const encoded = db
+        ? validateRow(page.properties, columns, true, {
+            resolveFile: s.resolveFile,
+            resolveFileInfo: s.resolveFileInfo,
+            resolveRelationTarget: (item) => resolveRelationTarget(s, item),
+            warnings: previewWarnings,
+            isMigrationWrite: Boolean(page.source_id),
+          })
+        : null;
       const title = db
         ? encoded![columns.find((c) => columnType(c) === "title")!.id]
         : richText(inputValue(page.properties.title ?? page.properties.Title, "title"));
@@ -170,7 +186,7 @@ export function registerPageTools(context: ContractContext) {
       const parsed = parseContractMarkdown(markdown, s);
       if (parsed.some((o) => o.type === "database"))
         invalid("New pages cannot reference another page's inline database.");
-      plans.push({ page, title, encoded, markdown, parsed });
+      plans.push({ page, title, markdown, parsed });
     }
     const pages: any[] = [],
       warnings: Warning[] = plans.flatMap((plan) => unsupportedMarkdownWarnings(plan.page.content_markdown ?? ""));
@@ -183,6 +199,7 @@ export function registerPageTools(context: ContractContext) {
         warnings.push(...layoutColumns(created.loaded.blocks));
         const entry = s.entry(id);
         entry.set("contractParent", { workspace_id: s.workspaceId });
+        if (plan.page.source_id !== undefined) recordSourceId(s, plan.page.source_id, id);
         if (plan.page.icon !== undefined) entry.set("contractIcon", plan.page.icon);
         if (plan.page.cover !== undefined) entry.set("contractCover", plan.page.cover);
         if (!db)
@@ -193,9 +210,40 @@ export function registerPageTools(context: ContractContext) {
             ),
           );
         await s.save(id);
-        if (dbId) await linkRow(s, dbId, id, plan.encoded!);
-        else if (a.parent.page_id) await linkToPage(s, s.pageRef(a.parent.page_id).docId, id);
-        pages.push({ ...s.format({ kind: "page", docId: id }), properties: await propertiesForPage(s, id) });
+        if (dbId) {
+          const finalEncoded = validateRow(plan.page.properties, columns, true, {
+            resolveFile: s.resolveFile,
+            resolveFileInfo: s.resolveFileInfo,
+            resolveRelationTarget: (item) => resolveRelationTarget(s, item),
+            warnings,
+            isMigrationWrite: Boolean(plan.page.source_id),
+          });
+          if (plan.page.source_id !== undefined) {
+            const pageBlobKeys = new Set(
+              [...created.loaded.blocks.values()]
+                .filter((b) => ["affine:image", "affine:attachment"].includes(b.get("sys:flavour")))
+                .map((b) => String(b.get("prop:sourceId") ?? ""))
+                .filter(Boolean),
+            );
+            for (const col of columns) {
+              if (columnType(col) !== "files" || !finalEncoded[col.id]) continue;
+              for (const entryFile of finalEncoded[col.id]) {
+                if (entryFile?.key && !pageBlobKeys.has(entryFile.key)) {
+                  warnings.push({
+                    code: "attachment_blob_unreferenced",
+                    message: `Property "${col.name}" stores blob "${entryFile.key}" (${entryFile.name}) in the Attachment column without an image/attachment block on the row page. AFFiNE 0.27.5 does not index database cell blobs in doc_blob_refs, so /blobs/v1/ downloads and fresh-browser thumbnails require a block reference on a readable doc.`,
+                  });
+                }
+              }
+            }
+          }
+          await linkRow(s, dbId, id, finalEncoded);
+        } else if (a.parent.page_id) await linkToPage(s, s.pageRef(a.parent.page_id).docId, id);
+        pages.push({
+          ...s.format({ kind: "page", docId: id }),
+          ...(plan.page.source_id !== undefined ? { source_id: entry.get(sourceIdProp) } : {}),
+          properties: await propertiesForPage(s, id),
+        });
       } catch (error) {
         if (!pages.length && !id) throw error;
         if (id && !pages.some((page) => page.id === id)) pages.push({ ...s.format({ kind: "page", docId: id }) });
@@ -215,6 +263,7 @@ export function registerPageTools(context: ContractContext) {
       pages: z.array(
         z.object({
           properties: object,
+          source_id: str.optional(),
           content_markdown: str.optional(),
           icon: any.optional(),
           cover: any.optional(),
@@ -270,18 +319,32 @@ export function registerPageTools(context: ContractContext) {
     switch (a.command) {
       case "update_properties": {
         if (!a.properties || typeof a.properties !== "object") invalid("properties is required.");
+        if (a.source_id !== undefined) recordSourceId(s, a.source_id, ref.docId);
         const parent = entry.get("contractParent");
         if (parent?.data_source_id) {
           requireToolGroup("docs.database");
           const { block, ref: dbRef } = await s.database(parent.data_source_id),
             columns = columnsOf(block),
-            encoded = validateRow(a.properties, columns, false, { resolveFile: s.resolveFile });
+            encoded = validateRow(a.properties, columns, false, {
+              resolveFile: s.resolveFile,
+              resolveFileInfo: s.resolveFileInfo,
+              resolveRelationTarget: (item) => resolveRelationTarget(s, item),
+              warnings,
+              isMigrationWrite: Boolean(a.source_id || entry.get(sourceIdProp)),
+            });
           for (const c of columns)
             if (encoded[c.id] !== undefined) {
               setCell(block.get("prop:cells"), entry.get("contractRowId"), c, encoded[c.id]);
               if (columnType(c) === "title") {
                 entry.set("title", encoded[c.id]);
                 pageFor(loaded.blocks).set("prop:title", textValue(encoded[c.id]));
+              }
+              if (columnType(c) === "relation" && c.data?.dualPropertyName) {
+                const val = encoded[c.id];
+                const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
+                  .map((x: any) => x?.id)
+                  .filter((x: any): x is string => typeof x === "string");
+                await syncDualRelationTargets(s, c, ref.docId, resolvedIds, dirtyDocs);
               }
             }
           dirtyDocs.add(dbRef.docId);
@@ -371,6 +434,40 @@ export function registerPageTools(context: ContractContext) {
         if (!repaired.length) return { page_id: ref.docId, repaired, warnings };
         break;
       }
+      case "repair_relations": {
+        requireToolGroup("docs.database");
+        const parent = entry.get("contractParent");
+        let repairedRows = 0;
+        let resolvedLinks = 0;
+        const remainingMissing: Array<{ row_id: string; property: string; source_id: string }> = [];
+        if (parent?.data_source_id) {
+          const db = await s.database(parent.data_source_id);
+          const rep = await repairDatabaseRelations(s, db, new Set([String(entry.get("contractRowId"))]));
+          repairedRows += rep.repairedRows;
+          resolvedLinks += rep.resolvedLinks;
+          remainingMissing.push(...rep.remainingMissing);
+          warnings.push(...rep.warnings);
+          for (const d of rep.dirtyDocs) dirtyDocs.add(d);
+        } else {
+          for (const [blockId, block] of loaded.blocks) {
+            if (block.get("sys:flavour") !== "affine:database") continue;
+            const rep = await repairDatabaseRelations(s, { ref: { docId: ref.docId, blockId }, loaded, block });
+            repairedRows += rep.repairedRows;
+            resolvedLinks += rep.resolvedLinks;
+            remainingMissing.push(...rep.remainingMissing);
+            warnings.push(...rep.warnings);
+            for (const d of rep.dirtyDocs) dirtyDocs.add(d);
+          }
+        }
+        for (const docId of dirtyDocs) await s.save(docId);
+        return {
+          page_id: ref.docId,
+          repaired_rows: repairedRows,
+          resolved_links: resolvedLinks,
+          remaining_missing: remainingMissing,
+          warnings,
+        };
+      }
       default:
         invalid("Unknown update command.");
     }
@@ -382,8 +479,16 @@ export function registerPageTools(context: ContractContext) {
     "affine_update_page",
     {
       page_id: str,
-      // repair_media plays existing video attachments inline in place; block IDs and sources stay.
-      command: z.enum(["update_properties", "update_content", "replace_content", "insert_content_after", "repair_media"]),
+      // repair_media plays existing video attachments inline in place; repair_relations resolves deferred links in place.
+      command: z.enum([
+        "update_properties",
+        "update_content",
+        "replace_content",
+        "insert_content_after",
+        "repair_media",
+        "repair_relations",
+      ]),
+      source_id: str.optional(),
       block_ids: z.array(str).optional(),
       move_captions: z.boolean().optional(),
       properties: object.optional(),

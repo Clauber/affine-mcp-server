@@ -1,19 +1,49 @@
+import { isDeepStrictEqual as same } from "node:util";
 import * as Y from "yjs";
 import { columnsOf, yValue } from "./schema.js";
 import { columnType, propertyCodecs, plain, type Column } from "./properties.js";
-import { compileFilter, compileSorts } from "./filters.js";
-import { invalid, missing } from "./errors.js";
+import { compileFilter, compileSorts, decodeNativeFilter, decodeNativeSorts } from "./filters.js";
+import { invalid, missing, type Warning } from "./errors.js";
 import type { ContractSession } from "../affine/contractSession.js";
-export function viewResult(s: ContractSession, docId: string, blockId: string, v: any) {
+
+function effectiveFilter(raw: any, columns?: Column[]) {
+  if (!columns) return raw.contractFilter ?? null;
+  const storedNative = plain(raw.filter);
+  if (raw.contractFilter !== undefined && raw.contractFilter !== null) {
+    try {
+      const compiled = compileFilter(raw.contractFilter, columns);
+      if (same(storedNative, compiled.native())) return raw.contractFilter;
+    } catch {
+      // Schema changed or contractFilter is stale; decode the live native filter instead.
+    }
+  }
+  return decodeNativeFilter(storedNative, columns);
+}
+
+function effectiveSorts(raw: any, columns?: Column[]) {
+  if (!columns) return raw.contractSorts ?? [];
+  const storedNative = plain(raw.sort);
+  if (Array.isArray(raw.contractSorts)) {
+    try {
+      if (same(storedNative, compileSorts(raw.contractSorts, columns).native())) return raw.contractSorts;
+    } catch {
+      // Fall through to native sort decoding.
+    }
+  }
+  return decodeNativeSorts(storedNative, columns);
+}
+
+export function viewResult(s: ContractSession, docId: string, blockId: string, v: any, block?: Y.Map<any>) {
   const raw = plain(v),
-    ref = s.format({ kind: "view", docId, blockId, viewId: raw.id });
+    ref = s.format({ kind: "view", docId, blockId, viewId: raw.id }),
+    columns = block ? columnsOf(block) : undefined;
   return {
     ...ref,
     view_id: ref.id,
     name: raw.name,
     type: raw.mode === "kanban" ? "board" : raw.mode,
-    filter: raw.contractFilter ?? null,
-    sorts: raw.contractSorts ?? [],
+    filter: effectiveFilter(raw, columns),
+    sorts: effectiveSorts(raw, columns),
     group_by: raw.groupBy
       ? { property: raw.groupBy.columnId, hide_empty: raw.groupBy.hideEmpty ?? true, sort: raw.groupBy.sort?.desc ? "descending" : "ascending" }
       : null,
@@ -62,10 +92,16 @@ export function setTitleColumn(views: Y.Array<any> | undefined, titleColumnId: s
       view.set("header", { iconColumn: "type", ...(plain(header) ?? {}), titleColumn: titleColumnId });
   }
 }
-export function buildView(block: Y.Map<any>, input: any, id: string = crypto.randomUUID()) {
-  if (!["table", "board"].includes(input.type)) invalid("AFFiNE 0.27.4 supports table and board views only.");
+export function buildView(block: Y.Map<any>, input: any, id: string = crypto.randomUUID(), warnings: Warning[] = []) {
+  if (!["table", "board"].includes(input.type)) invalid("AFFiNE supports table and board views only.");
   const columns = columnsOf(block);
   const filter = compileFilter(input.filter, columns);
+  for (const property of filter.nonNativeProperties) {
+    warnings.push({
+      code: "view_filter_not_native",
+      message: `View filter on relation property "${property}" applies in affine_query_data_source, but AFFiNE cannot evaluate relation filters natively in the UI.`,
+    });
+  }
   const sorts = compileSorts(input.sorts, columns);
   const viewColumns = orderViewColumns(columns, input.properties);
   const group = groupByOf(columns, input.group_by);
@@ -81,7 +117,7 @@ export function buildView(block: Y.Map<any>, input: any, id: string = crypto.ran
     groupBy: group
       ? { type: "groupBy", columnId: group.column.id, name: group.column.type, sort: { desc: group.desc }, hideEmpty: group.hideEmpty }
       : null,
-    // AFFiNE 0.27.4 KanbanSingleView maps groupProperties with no fallback; a missing list hides the database.
+    // AFFiNE KanbanSingleView maps groupProperties with no fallback; a missing list hides the database.
     groupProperties: [],
     header: { titleColumn: columns.find((c) => columnType(c) === "title")?.id ?? null, iconColumn: "type" },
     contractFilter: input.filter ?? null,

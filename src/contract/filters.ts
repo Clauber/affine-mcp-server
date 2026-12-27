@@ -1,5 +1,5 @@
 import { invalid } from "./errors.js";
-import { propertyCodecs, type ContractPropertyType, columnType, inputValue, type Column } from "./properties.js";
+import { propertyCodecs, type ContractPropertyType, columnType, inputValue, optionsFor, plain, type Column } from "./properties.js";
 export type Filter = {
   and?: Filter[];
   or?: Filter[];
@@ -9,6 +9,8 @@ export type Filter = {
 const predicates: Record<string, (a: any, b: any) => boolean> = {
   equals: (a, b) => a === b,
   does_not_equal: (a, b) => a !== b,
+  is_one_of: (a, b) => Array.isArray(b) && b.includes(a),
+  is_not_one_of: (a, b) => !Array.isArray(b) || a == null || !b.includes(a),
   contains: (a, b) =>
     Array.isArray(a) ? a.some((x) => (x?.id ?? x?.name ?? x) === b) : String(a ?? "").includes(String(b)),
   does_not_contain: (a, b) => !predicates.contains(a, b),
@@ -28,12 +30,23 @@ const predicates: Record<string, (a: any, b: any) => boolean> = {
 export type CompiledFilter = {
   test: (properties: Record<string, any>) => boolean;
   native: () => any;
+  nonNativeProperties: string[];
 };
 function comparable(value: any, type: string): any {
   return propertyCodecs[type as ContractPropertyType].compare(inputValue(value, type));
 }
+function optionOperand(column: Column, want: any): any {
+  const options = optionsFor(column);
+  const resolve = (item: any) => options.find((o) => o.id === item || o.name === item)?.name ?? item;
+  return Array.isArray(want) ? want.map(resolve) : resolve(want);
+}
 export function compileFilter(filter: Filter | undefined, columns: Column[], depth = 0): CompiledFilter {
-  if (!filter) return { test: () => true, native: () => ({ type: "group", op: "and", conditions: [] }) };
+  if (!filter)
+    return {
+      test: () => true,
+      native: () => ({ type: "group", op: "and", conditions: [] }),
+      nonNativeProperties: [],
+    };
   if (typeof filter !== "object" || Array.isArray(filter)) invalid("Filter must be an object.");
   if (filter.and || filter.or) {
     if (depth >= 2 || (filter.and && filter.or)) invalid("Filter groups support two nesting levels.");
@@ -41,14 +54,16 @@ export function compileFilter(filter: Filter | undefined, columns: Column[], dep
     if (!Array.isArray(parts)) invalid("Filter group requires an array.");
     const compiled = parts.map((part) => compileFilter(part, columns, depth + 1));
     const conjunction = !!filter.and;
+    const nonNativeProperties = [...new Set(compiled.flatMap((part) => part.nonNativeProperties))];
     return {
       test: (properties) =>
         conjunction ? compiled.every((part) => part.test(properties)) : compiled.some((part) => part.test(properties)),
       native: () => ({
         type: "group",
         op: conjunction ? "and" : "or",
-        conditions: compiled.map((part) => part.native()),
+        conditions: compiled.map((part) => part.native()).filter((node) => node !== null),
       }),
+      nonNativeProperties,
     };
   }
   const column = columns.find((c) => c.id === filter.property || c.name === filter.property);
@@ -65,14 +80,113 @@ export function compileFilter(filter: Filter | undefined, columns: Column[], dep
   )
     invalid(`Unsupported filter on "${column.name}".`);
   const [op, want] = Object.entries(condition)[0];
+  if ((op === "is_one_of" || op === "is_not_one_of") && !["select", "status"].includes(type))
+    invalid(`Unsupported filter "${op}" on "${column.name}".`);
   const codec = propertyCodecs[type];
-  const operand = codec.operand(want);
-  const native = codec.filter(op, want, column);
+  const operand = ["select", "status"].includes(type) ? optionOperand(column, want) : codec.operand(want);
+  const isNonNativeRelation = type === "relation" && !["is_empty", "is_not_empty"].includes(op);
+  const native = isNonNativeRelation ? null : codec.filter(op, want, column);
   return {
     test: (properties) => predicates[op](comparable(properties[column.name], type), operand),
-    native: () => native,
+    native: () => (native === null && depth === 0 ? { type: "group", op: "and", conditions: [] } : native),
+    nonNativeProperties: isNonNativeRelation ? [column.name] : [],
   };
 }
+
+const nativeTextToContract: Record<string, string> = {
+  is: "equals",
+  isNot: "does_not_equal",
+  contains: "contains",
+  doesNoContains: "does_not_contain",
+  startsWith: "starts_with",
+  endsWith: "ends_with",
+  isEmpty: "is_empty",
+  isNotEmpty: "is_not_empty",
+};
+const nativeNumberToContract: Record<string, string> = {
+  equal: "equals",
+  notEqual: "does_not_equal",
+  greatThan: "greater_than",
+  lessThan: "less_than",
+  greatThanOrEqual: "greater_than_or_equal_to",
+  lessThanOrEqual: "less_than_or_equal_to",
+  isEmpty: "is_empty",
+  isNotEmpty: "is_not_empty",
+};
+
+/** Decodes AFFiNE's native view filter back to the Notion contract Filter shape. */
+export function decodeNativeFilter(rawNode: any, columns: Column[]): Filter | null {
+  const node = plain(rawNode);
+  if (!node || typeof node !== "object") return null;
+  if (node.type === "group") {
+    const conditions = (Array.isArray(node.conditions) ? node.conditions : [])
+      .map((c: any) => decodeNativeFilter(c, columns))
+      .filter((c: Filter | null): c is Filter => c !== null);
+    if (!conditions.length) return null;
+    if (conditions.length === 1) return conditions[0];
+    return node.op === "or" ? { or: conditions } : { and: conditions };
+  }
+  if (node.type !== "filter") return null;
+  const column = columns.find((c) => c.id === node.left?.name);
+  if (!column) return null;
+  const type = columnType(column);
+  if (!type) return null;
+  const fn = String(node.function ?? "");
+  const arg = node.args?.[0]?.value;
+  if (fn === "isEmpty") return { property: column.name, [type]: { is_empty: true } };
+  if (fn === "isNotEmpty") return { property: column.name, [type]: { is_not_empty: true } };
+  if (type === "select" || type === "status") {
+    const ids = Array.isArray(arg) ? arg : [arg];
+    const names = ids.map((id) => optionsFor(column).find((o) => o.id === id)?.name ?? String(id));
+    if (fn === "isOneOf")
+      return { property: column.name, [type]: names.length === 1 ? { equals: names[0] } : { is_one_of: names } };
+    if (fn === "isNotOneOf")
+      return { property: column.name, [type]: names.length === 1 ? { does_not_equal: names[0] } : { is_not_one_of: names } };
+    return null;
+  }
+  if (type === "multi_select" || type === "people") {
+    const ids = Array.isArray(arg) ? arg : [arg];
+    const names = ids.map((id) => optionsFor(column).find((o) => o.id === id)?.name ?? String(id));
+    const op = fn === "doesNotContainOneOf" ? "does_not_contain" : "contains";
+    if (names.length === 1) return { property: column.name, [type]: { [op]: names[0] } };
+    return {
+      [op === "contains" ? "or" : "and"]: names.map((name) => ({ property: column.name, [type]: { [op]: name } })),
+    };
+  }
+  if (type === "checkbox") {
+    if (fn === "isChecked") return { property: column.name, checkbox: { equals: true } };
+    if (fn === "isUnchecked") return { property: column.name, checkbox: { equals: false } };
+    return null;
+  }
+  if (type === "number") {
+    const op = nativeNumberToContract[fn];
+    return op ? { property: column.name, number: { [op]: arg } } : null;
+  }
+  if (type === "date") {
+    if ((fn === "before" || fn === "after") && typeof arg === "number" && Number.isFinite(arg)) {
+      return { property: column.name, date: { [fn]: new Date(arg).toISOString() } };
+    }
+    return null;
+  }
+  const op = nativeTextToContract[fn];
+  return op ? { property: column.name, [type]: { [op]: arg } } : null;
+}
+
+export function decodeNativeSorts(rawSort: any, columns: Column[]): any[] {
+  const sort = plain(rawSort);
+  const items = Array.isArray(sort?.sortBy) ? sort.sortBy : [];
+  return items
+    .map((entry: any) => {
+      const refName = entry?.ref?.name;
+      if (typeof refName !== "string") return null;
+      const direction = entry?.desc ? "descending" : "ascending";
+      if (refName === "created_time" || refName === "last_edited_time") return { timestamp: refName, direction };
+      const column = columns.find((c) => c.id === refName);
+      return column ? { property: column.name, direction } : null;
+    })
+    .filter(Boolean);
+}
+
 type SortableRow = { properties: Record<string, any>; [key: string]: any };
 export function compileSorts(sorts: any[] = [], columns: Column[]) {
   const compiled = sorts.map((sort) => {

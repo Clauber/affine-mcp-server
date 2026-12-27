@@ -69,7 +69,15 @@ export function columnFromInput(name: string, spec: any, existing?: Column, warn
   if (codec.acceptsOptions) data.options ??= [];
   const target = spec.relation_target ?? spec.relation?.data_source_id ?? spec.relation?.database_id;
   if (target) data.relationTarget = target;
+  const dualName = spec.dual_property_name ?? spec.relation?.dual_property_name ?? spec.relation?.synced_property_name;
+  if (typeof dualName === "string" && dualName.trim()) data.dualPropertyName = dualName.trim();
   if (type === "relation" && !data.relationTarget) invalid(`Property "${name}" requires a relation target.`);
+  if (!existing && type === "relation") {
+    warnings.push({
+      code: "relation_not_native",
+      message: `Property "${spec.name ?? name}" is stored as ordered page links in a rich-text column because AFFiNE has no native relation column; links do not auto-sync.`,
+    });
+  }
   return { ...existing, id: existing?.id ?? randomUUID(), name: spec.name ?? name, type: codec.affineType, data };
 }
 // requireTitle is false only for a database the old tools left without a title column.

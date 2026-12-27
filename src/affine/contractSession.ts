@@ -146,6 +146,7 @@ export class ContractSession {
   writeAttempts = 0;
   readonly loaded = new Map<string, LoadedDoc>();
   resolveFile: (reference: string) => string = (reference) => reference.replace(/^file:\/\//, "");
+  resolveFileInfo?: (reference: string) => { key: string; name?: string; mime?: string };
   blobs?: BlobLookup;
   /** Per page, the blocks other pages link to, read once per call when a write needs them. */
   linkedFrom?: Map<string, IncomingLinks>;
