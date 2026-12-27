@@ -3,7 +3,7 @@ import * as Y from "yjs";
 import { pageIsTrashed } from "../affine/metadata.js";
 import type { ContractSession } from "../affine/contractSession.js";
 import { children } from "../affine/contractSession.js";
-import { sourceIdMapKey, sourceIdProp, pendingRelationsKey, trashKey } from "./keys.js";
+import { sourceIdMapKey, sourceIdProp, pendingRelationsKey, dualSyncPendingKey, trashKey } from "./keys.js";
 import { columnsOf } from "./schema.js";
 import { columnType, decodeProperty, plain, type Column, type RelationSlot } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
@@ -268,7 +268,57 @@ export function previousRelationIdsForDualSync(
       }
     }
   }
+  const pendingDual = readDualSyncPending(cells, rowId, column.id);
+  if (pendingDual) {
+    for (const id of pendingDual.add_ids) ids.add(id);
+    for (const id of pendingDual.remove_ids) ids.add(id);
+  }
   return [...ids];
+}
+
+export type DualSyncPending = { add_ids: string[]; remove_ids: string[] };
+
+export function readDualSyncPending(
+  cells: Y.Map<any> | undefined,
+  rowId: string,
+  columnId: string,
+): DualSyncPending | undefined {
+  const cell = getCellObj(cells, rowId, columnId);
+  const raw = plain(getCellField(cell, dualSyncPendingKey));
+  if (!raw || typeof raw !== "object") return undefined;
+  const add_ids = Array.isArray(raw.add_ids) ? raw.add_ids.filter((x: any): x is string => typeof x === "string") : [];
+  const remove_ids = Array.isArray(raw.remove_ids)
+    ? raw.remove_ids.filter((x: any): x is string => typeof x === "string")
+    : [];
+  return add_ids.length || remove_ids.length ? { add_ids, remove_ids } : undefined;
+}
+
+export function setDualSyncPending(
+  cells: Y.Map<any>,
+  rowId: string,
+  columnId: string,
+  pending?: DualSyncPending,
+) {
+  let row = cells.get(rowId);
+  let cell = row instanceof Y.Map ? row.get(columnId) : undefined;
+  const hasEntries = Boolean(pending && (pending.add_ids.length || pending.remove_ids.length));
+  if (!hasEntries) {
+    if (cell instanceof Y.Map) cell.delete(dualSyncPendingKey);
+    return;
+  }
+  if (!(row instanceof Y.Map)) {
+    row = new Y.Map();
+    cells.set(rowId, row);
+  }
+  if (!(cell instanceof Y.Map)) {
+    cell = new Y.Map();
+    cell.set("columnId", columnId);
+    row.set(columnId, cell);
+  }
+  cell.set(dualSyncPendingKey, {
+    add_ids: [...new Set(pending!.add_ids)],
+    remove_ids: [...new Set(pending!.remove_ids)],
+  });
 }
 
 export function dedupeSlots(slots: RelationSlot[]): RelationSlot[] {
@@ -302,6 +352,7 @@ export function writeRelationCell(
   rowId: string,
   column: Column,
   slots: RelationSlot[],
+  dualSyncPending?: DualSyncPending,
 ) {
   const uniqueSlots = dedupeSlots(slots);
   let row = cells.get(rowId);
@@ -322,6 +373,12 @@ export function writeRelationCell(
   cell.set("contractValue", resolved);
   cell.set("contractNativeValue", deltas);
   if (uniqueSlots.length) cell.set(pendingRelationsKey, uniqueSlots);
+  if (dualSyncPending && (dualSyncPending.add_ids.length || dualSyncPending.remove_ids.length)) {
+    cell.set(dualSyncPendingKey, {
+      add_ids: [...new Set(dualSyncPending.add_ids)],
+      remove_ids: [...new Set(dualSyncPending.remove_ids)],
+    });
+  }
 }
 
 export function databaseSourceIdSummary(session: ContractSession, block: Y.Map<any>, loadedBlocks: Y.Map<any>) {
@@ -558,7 +615,6 @@ export async function repairDatabaseRelations(
 
   const slotUpToDate = (slot: RelationSlot): boolean => {
     if (slot.kind !== "resolved") return false;
-    if (slot.dual_sync_pending || (slot.pending_unlink_ids && slot.pending_unlink_ids.length > 0)) return false;
     if (!activePages.has(slot.id)) return false;
     if (!slot.direct_doc_id && slot.source_id) {
       const mapped = fullMap[slot.source_id];
@@ -574,14 +630,15 @@ export async function repairDatabaseRelations(
     const rowLabel = typeof rowDocId === "string" ? rowDocId : rowId;
     let rowChanged = false;
     for (const col of columns) {
+      const pendingDual = readDualSyncPending(cells, rowId, col.id);
       let slots = readPendingSlots(cells, rowId, col.id);
       if (!slots) {
         const live = decodeLiveRelationIds(cells, rowId, col);
-        if (!live.ok || !live.ids.length) continue;
+        if (!pendingDual && (!live.ok || !live.ids.length)) continue;
         // Fully resolved legacy cell without stored slot metadata: treat links as direct AFFiNE targets.
-        if (live.ids.every((id) => activePages.has(id))) continue;
-        slots = live.ids.map((id) => ({ kind: "resolved" as const, id, direct_doc_id: true }));
-      } else if (slots.every(slotUpToDate)) {
+        if (!pendingDual && live.ok && live.ids.every((id) => activePages.has(id))) continue;
+        slots = live.ok ? live.ids.map((id) => ({ kind: "resolved" as const, id, direct_doc_id: true })) : [];
+      } else if (!pendingDual && slots.every(slotUpToDate)) {
         continue;
       }
       if (cellHasNativeEdits(cells, rowId, col.id)) {
@@ -594,31 +651,23 @@ export async function repairDatabaseRelations(
       let cellChanged = false;
       const newlyResolvedIds: string[] = [];
       const removedResolvedIds: string[] = [];
-      const retrySyncIds: string[] = [];
-      const retryUnlinkIds: string[] = [];
+      const retrySyncIds = pendingDual?.add_ids ?? [];
+      const retryUnlinkIds = pendingDual?.remove_ids ?? [];
       const mappedSlots: RelationSlot[] = slots.map((slot) => {
         if (slot.kind === "resolved") {
-          if (slot.dual_sync_pending) retrySyncIds.push(slot.id);
-          if (slot.pending_unlink_ids?.length) retryUnlinkIds.push(...slot.pending_unlink_ids);
-          const cleanSlot: Extract<RelationSlot, { kind: "resolved" }> = {
-            kind: "resolved",
-            id: slot.id,
-            ...(slot.source_id ? { source_id: slot.source_id } : {}),
-            ...(slot.direct_doc_id ? { direct_doc_id: true } : {}),
-          };
           // Preserve original link identity: source_id links always track the current active workspace mapping,
           // even if the old target was restored before repair ran.
           if (!slot.direct_doc_id && slot.source_id) {
             const reResolved = resolveRelationTarget(session, { source_id: slot.source_id }, resolveCache);
             if (reResolved.kind === "resolved") {
-              if (reResolved.id === slot.id) return cleanSlot;
+              if (reResolved.id === slot.id) return slot;
               cellChanged = true;
               resolvedLinks++;
               removedResolvedIds.push(slot.id);
               newlyResolvedIds.push(reResolved.id);
               return { kind: "resolved", id: reResolved.id, source_id: slot.source_id };
             }
-            if (activePages.has(slot.id)) return cleanSlot;
+            if (activePages.has(slot.id)) return slot;
             cellChanged = true;
             // Temporary deferral while target is trashed: keep previous_id so a later reassignment
             // or explicit clear still unlinks the old target's reverse backlink.
@@ -629,7 +678,7 @@ export async function repairDatabaseRelations(
             });
             return { kind: "pending", source_id: slot.source_id, previous_id: slot.id };
           }
-          if (activePages.has(slot.id)) return cleanSlot;
+          if (activePages.has(slot.id)) return slot;
           cellChanged = true;
           // Temporary deferral while target is trashed: keep reverse link intact until explicit unlink or restore.
           remainingMissing.push({ row_id: rowLabel, property: col.name, source_id: slot.id });
@@ -679,9 +728,8 @@ export async function repairDatabaseRelations(
       const effectiveRemovedIds = [...new Set([...removedResolvedIds, ...retryUnlinkIds])].filter(
         (id) => !retainedResolvedIds.has(id),
       );
-      const hadRetrySync = retrySyncIds.length > 0 || retryUnlinkIds.length > 0;
+      const hadRetrySync = Boolean(pendingDual);
       if (cellChanged || hadRetrySync) {
-        let finalSlots = nextSlots;
         let synced = true;
         if (typeof rowDocId === "string" && (syncAddIds.length || effectiveRemovedIds.length)) {
           synced = await syncDualRelationTargets(
@@ -695,27 +743,22 @@ export async function repairDatabaseRelations(
             pagesById,
             targetDbCache,
           );
-          if (!synced) {
-            // Preserve retry metadata on the cell so a subsequent repair_relations finishes backlink sync.
-            const pendingAddSet = new Set(syncAddIds);
-            let attachedUnlinks = false;
-            finalSlots = nextSlots.map((s) => {
-              if (s.kind !== "resolved") return s;
-              const markSync = pendingAddSet.has(s.id);
-              const attachUnlink = !attachedUnlinks && effectiveRemovedIds.length > 0;
-              if (attachUnlink) attachedUnlinks = true;
-              if (!markSync && !attachUnlink) return s;
-              return {
-                ...s,
-                ...(markSync ? { dual_sync_pending: true } : {}),
-                ...(attachUnlink ? { pending_unlink_ids: effectiveRemovedIds } : {}),
-              };
-            });
-          }
         }
-        if (cellChanged || synced) {
-          writeRelationCell(cells, rowId, col, finalSlots);
+        const nextPendingDual: DualSyncPending | undefined = !synced
+          ? { add_ids: syncAddIds, remove_ids: effectiveRemovedIds }
+          : undefined;
+        if (cellChanged) {
+          writeRelationCell(cells, rowId, col, nextSlots, nextPendingDual);
           rowChanged = true;
+        } else if (synced && hadRetrySync) {
+          setDualSyncPending(cells, rowId, col.id, undefined);
+          rowChanged = true;
+        } else if (!synced) {
+          const changedPending = !same(pendingDual, nextPendingDual);
+          if (changedPending) {
+            setDualSyncPending(cells, rowId, col.id, nextPendingDual);
+            dirtyDocs.add(db.ref.docId);
+          }
         }
       }
     }

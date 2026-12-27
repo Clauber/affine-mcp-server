@@ -6,6 +6,7 @@ export const discussionKey = (id: string) => `contract:discussion:${id}`;
 export const sourceIdMapKey = "contract:notionIdMap";
 export const sourceIdProp = "contractSourceId";
 export const pendingRelationsKey = "contractPendingRelations";
+export const dualSyncPendingKey = "contractDualSyncPending";
 // Column layout bookkeeping (see contract/columns.ts): each column note names its group and index, an
 // empty paragraph anchors the group in the page text, and a continuation note holds the text after it.
 export const columnGroupKey = "contractColumnGroup";

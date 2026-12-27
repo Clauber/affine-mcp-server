@@ -1259,6 +1259,121 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   );
   assert.equal(thirdRun.repairedRows, 0);
   assert.equal(thirdRun.warnings.length, 0);
+
+  // 11. Three retry edge cases solved by cell-level contractDualSyncPending:
+  // 11a. Replacement target trashed during a second failed retry still preserves pending unlink for old target!
+  const r11Src = "abababab111122223333444455555501";
+  const r11DocS = "11111111-aaaa-4aaa-8aaa-111111111101";
+  const r11DocA = "11111111-aaaa-4aaa-8aaa-111111111102";
+  const r11DocB = "11111111-aaaa-4aaa-8aaa-111111111103";
+  session.addPage(r11DocS, "Retry11 S");
+  session.addPage(r11DocA, "Retry11 A");
+  session.addPage(r11DocB, "Retry11 B");
+  recordSourceId(session, r11Src, r11DocA);
+  const r11SRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-r11");
+  r11SRow.set("prop:contractDocId", r11DocS);
+  attach(host.blocks, srcDb, r11SRow);
+  session.entry(r11DocS).set("contractParent", { data_source_id: `${hostId}:src-db` });
+  session.entry(r11DocS).set("contractRowId", "src-row-r11");
+  for (const [docId, rowId] of [[r11DocA, "target-row-r11-a"], [r11DocB, "target-row-r11-b"]]) {
+    const tr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
+    tr.set("prop:contractDocId", docId);
+    attach(host.blocks, targetDb, tr);
+    session.entry(docId).set("contractParent", { data_source_id: `${hostId}:target-db` });
+    session.entry(docId).set("contractRowId", rowId);
+  }
+  setCell(
+    cells,
+    "src-row-r11",
+    relCol,
+    encodeProperty([{ source_id: r11Src }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  await syncDualRelationTargets(session, relCol, r11DocS, [], [r11DocA], dirtyDocs, []);
+  // Trash A, reassign to B, restore A, fail targetDb lookup during repair -> records pending add B + remove A
+  session.entry(r11DocA).set("trash", true);
+  recordSourceId(session, r11Src, r11DocB);
+  session.entry(r11DocA, true).set("trash", false);
+  session.database = async () => { throw new Error("transient 503"); };
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-r11"]),
+  );
+  // Now trash replacement B AND fail targetDb lookup again on a second retry -> must NOT drop pending remove A!
+  session.entry(r11DocB).set("trash", true);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-r11"]),
+  );
+  // Restore B and targetDb -> repair must link B AND unlink A (never leaving both A and B with backlinks!)
+  session.entry(r11DocB, true).set("trash", false);
+  session.database = origDatabase;
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-r11"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-b", backCol), backCol).relation, [{ id: r11DocS }]);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, []);
+
+  // 11b. Explicit clear after failed reassignment includes pending remove_ids from previousRelationIdsForDualSync!
+  session.entry(r11DocB).set("trash", true);
+  recordSourceId(session, r11Src, r11DocA);
+  session.entry(r11DocB, true).set("trash", false);
+  session.database = async () => { throw new Error("transient 503"); };
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-r11"]),
+  );
+  session.database = origDatabase;
+  // At this point, S points to A, B STILL has backlink S because lookup failed, and contractDualSyncPending holds remove_ids: [B].
+  // Explicit clear on S must read B from previousRelationIdsForDualSync and unlink B!
+  const prevWithPending = previousRelationIdsForDualSync(session, cells, "src-row-r11", relCol);
+  assert.ok(prevWithPending.includes(r11DocB), `expected pending unlink ${r11DocB} in ${JSON.stringify(prevWithPending)}`);
+  setCell(cells, "src-row-r11", relCol, { resolved: [], slots: [], hasPending: false });
+  await syncDualRelationTargets(session, relCol, r11DocS, prevWithPending, [], dirtyDocs, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-b", backCol), backCol).relation, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, []);
+
+  // 11c. Row creation (linkRow) failing dual targetDb lookup persists contractDualSyncPending so repair recovers it!
+  const { linkRow } = await import("../../dist/contract/database.js");
+  const r11CreateDoc = "11111111-aaaa-4aaa-8aaa-111111111104";
+  session.addPage(r11CreateDoc, "LinkRow Created");
+  session.save = async () => {};
+  let failTargetOnly = true;
+  session.database = async (input) => {
+    if (String(input).endsWith(":target-db") && failTargetOnly) {
+      failTargetOnly = false;
+      throw new Error("transient target-db 503 on linkRow");
+    }
+    return origDatabase(input);
+  };
+  const createWarnings = [];
+  await linkRow(
+    session,
+    `${hostId}:src-db`,
+    r11CreateDoc,
+    { [relCol.id]: { resolved: [{ id: r11DocA }], slots: [{ kind: "resolved", id: r11DocA, direct_doc_id: true }], hasPending: false } },
+    createWarnings,
+  );
+  session.database = origDatabase;
+  assert.ok(createWarnings.some((w) => w.code === "relation_sync_failed"));
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, []);
+  const createdRowId = session.entry(r11CreateDoc).get("contractRowId");
+  const createRetry = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set([createdRowId]),
+  );
+  assert.equal(createRetry.repairedRows, 1);
+  assert.equal(createRetry.warnings.length, 0);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, [{ id: r11CreateDoc }]);
   metaDoc.destroy();
 }
 

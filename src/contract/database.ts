@@ -23,7 +23,7 @@ import {
 } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
 import { droppedState, nativeSnapshot } from "./nativeState.js";
-import { syncDualRelationTargets } from "./relations.js";
+import { syncDualRelationTargets, setDualSyncPending } from "./relations.js";
 import { isDeepStrictEqual as same } from "node:util";
 export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
   const row = cells?.get(rowId),
@@ -126,7 +126,10 @@ export async function linkRow(
         const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
           .map((x: any) => x?.id)
           .filter((x: any): x is string => typeof x === "string");
-        await syncDualRelationTargets(session, c, docId, [], resolvedIds, dirtyDocs, warnings);
+        const synced = await syncDualRelationTargets(session, c, docId, [], resolvedIds, dirtyDocs, warnings);
+        if (!synced && resolvedIds.length) {
+          setDualSyncPending(cells, rowId, c.id, { add_ids: resolvedIds, remove_ids: [] });
+        }
       }
     }
   }

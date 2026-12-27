@@ -11,6 +11,7 @@ import {
   repairDatabaseRelations,
   syncDualRelationTargets,
   previousRelationIdsForDualSync,
+  setDualSyncPending,
 } from "../../contract/relations.js";
 import { z } from "zod";
 import * as Y from "yjs";
@@ -388,7 +389,12 @@ export function registerPageTools(context: ContractContext) {
                 const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
                   .map((x: any) => x?.id)
                   .filter((x: any): x is string => typeof x === "string");
-                await syncDualRelationTargets(s, c, ref.docId, prevIds, resolvedIds, dirtyDocs, warnings);
+                const synced = await syncDualRelationTargets(s, c, ref.docId, prevIds, resolvedIds, dirtyDocs, warnings);
+                if (!synced) {
+                  const resolvedSet = new Set(resolvedIds);
+                  const removedIds = prevIds.filter((id) => !resolvedSet.has(id));
+                  setDualSyncPending(cells, rowId, c.id, { add_ids: resolvedIds, remove_ids: removedIds });
+                }
               }
             }
           dirtyDocs.add(dbRef.docId);
