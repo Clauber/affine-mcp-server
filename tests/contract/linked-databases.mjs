@@ -487,11 +487,26 @@ await run.check("K02-relations-ordered-map-warning", "Persona Library relations 
   );
 
   // Migrate target rows with Notion source_ids (leaving SRC.evX unmigrated until K03!).
+  // Each side carries its own source-side relation values; deferred targets resolve per database via repair_relations.
   const evCreated = await r.tool("affine_create_pages", {
     parent: { data_source_id: evidence.data_source_id },
     pages: [
-      { source_id: SRC.evA, properties: { Signal: writeValue("title", "Evidence A (first)"), Kind: writeValue("select", "Sales Call") } },
-      { source_id: SRC.evB, properties: { Signal: writeValue("title", "Evidence B (second)"), Kind: writeValue("select", "Interview") } },
+      {
+        source_id: SRC.evA,
+        properties: {
+          Signal: writeValue("title", "Evidence A (first)"),
+          Kind: writeValue("select", "Sales Call"),
+          Personas: { relation: [{ source_id: SRC.persona1 }, { source_id: SRC.persona2 }] },
+        },
+      },
+      {
+        source_id: SRC.evB,
+        properties: {
+          Signal: writeValue("title", "Evidence B (second)"),
+          Kind: writeValue("select", "Interview"),
+          Personas: { relation: [{ source_id: SRC.persona1 }, { source_id: SRC.persona2 }] },
+        },
+      },
     ],
   }, SHAPES.create_pages, "create evidence rows");
   const conceptRow = (await r.tool("affine_create_pages", {
@@ -552,6 +567,7 @@ await run.check("K02-relations-ordered-map-warning", "Persona Library relations 
         "Ad Concepts": { relation: [{ source_id: SRC.concept1 }] },
         "Market Research Plans": { relation: [{ source_id: SRC.plan1 }] },
         "Research Evidence & Signals": { relation: [{ source_id: SRC.evB }, { source_id: SRC.evA }] },
+        "Creative Patterns & Concepts": { relation: [{ source_id: SRC.ref1 }] },
         Sophistication: writeValue("select", "Stage 3"),
         "Argument Status": writeValue("select", "Approved"),
         Status: writeValue("select", "Active"),
@@ -600,7 +616,7 @@ await run.check("K02-relations-ordered-map-warning", "Persona Library relations 
   }
 });
 
-await run.check("K03-missing-target-warn-and-repair", "Unmigrated relation target warns with source ID and later repair inserts link in exact original order and syncs dual reverse column without changing IDs", async (r) => {
+await run.check("K03-missing-target-warn-and-repair", "Unmigrated relation target warns with source ID, per-database repair fills deferred links in exact original order without changing IDs, and later paired-relation edits warn dual_relation_not_synced without mutating the reverse side", async (r) => {
   const { evidence, persona } = r.need(ids.databases, "databases");
   const p2Res = await r.tool("affine_create_pages", {
     parent: { data_source_id: persona.data_source_id },
@@ -635,12 +651,16 @@ await run.check("K03-missing-target-warn-and-repair", "Unmigrated relation targe
   );
   const colIdsBefore = Object.fromEntries(Object.entries(dbBefore.properties).map(([k, v]) => [k, v.id]));
 
-  // Migrate missing target Evidence X and repair relations in place.
+  // Migrate missing target Evidence X with its own source-side Personas link and repair both databases in place.
   const evXRow = (await r.tool("affine_create_pages", {
     parent: { data_source_id: evidence.data_source_id },
     pages: [{
       source_id: SRC.evX,
-      properties: { Signal: writeValue("title", "Evidence X (repaired)"), Kind: writeValue("select", "Review Mining") },
+      properties: {
+        Signal: writeValue("title", "Evidence X (repaired)"),
+        Kind: writeValue("select", "Review Mining"),
+        Personas: { relation: [{ source_id: SRC.persona2 }] },
+      },
     }],
   }, SHAPES.create_pages, "migrate missing target evX")).pages[0];
   ids.rows.evX = evXRow.id;
@@ -651,32 +671,64 @@ await run.check("K03-missing-target-warn-and-repair", "Unmigrated relation targe
   }, SHAPES.update_data_source, "repair persona relations");
   r.output("repair_result", repaired);
   r.assert(repaired.repaired_rows === 1 && repaired.resolved_links === 1, `repair stats=${JSON.stringify(repaired)}`);
-  r.assert(repaired.remaining_missing?.length === 0, `remaining_missing=${JSON.stringify(repaired.remaining_missing)}`);
+  r.assert(
+    repaired.remaining_missing?.length === 1 && repaired.remaining_missing[0].source_id === dashed(SRC.ref1),
+    `expected only unmigrated ref1 remaining_missing, got ${JSON.stringify(repaired.remaining_missing)}`,
+  );
+
+  const evRepaired = await r.tool("affine_update_data_source", {
+    data_source_id: evidence.data_source_id,
+    repair_relations: true,
+  }, SHAPES.update_data_source, "repair evidence relations");
+  r.assert(
+    evRepaired.repaired_rows === 2 && evRepaired.resolved_links === 4 && evRepaired.remaining_missing?.length === 0,
+    `evidence repair stats=${JSON.stringify(evRepaired)}`,
+  );
+  const evRepeat = await r.tool("affine_update_data_source", {
+    data_source_id: evidence.data_source_id,
+    repair_relations: true,
+  }, SHAPES.update_data_source, "repeat evidence repair");
+  r.assert(evRepeat.repaired_rows === 0 && evRepeat.resolved_links === 0 && evRepeat.warnings.length === 0, `evRepeat=${JSON.stringify(evRepeat)}`);
 
   const p2After = await r.tool("affine_fetch", { id: p2.id }, SHAPES.fetch_page, "fetch persona 2 after repair");
   const evXAfter = await r.tool("affine_fetch", { id: evXRow.id }, SHAPES.fetch_page, "fetch evidence X after repair");
   const dbAfter = await r.tool("affine_fetch", { id: persona.database_id }, SHAPES.fetch_database, "fetch persona db after repair");
   const colIdsAfter = Object.fromEntries(Object.entries(dbAfter.properties).map(([k, v]) => [k, v.id]));
   const repairedOrder = p2After.properties["Research Evidence & Signals"].relation.map((x) => x.id);
-  const evXBacklinks = evXAfter.properties.Personas.relation.map((x) => x.id);
+  const evXLinks = evXAfter.properties.Personas.relation.map((x) => x.id);
   r.output("repaired_order", repairedOrder);
-  r.output("evX_dual_backlinks", evXBacklinks);
+  r.output("evX_personas", evXLinks);
   r.assert(same(repairedOrder, [ids.rows.evB, evXRow.id, ids.rows.evA]), `repaired order=${JSON.stringify(repairedOrder)}`);
-  r.assert(same(evXBacklinks, [p2.id]), `dual reverse relation on Evidence X not synced after repair: ${JSON.stringify(evXBacklinks)}`);
+  r.assert(same(evXLinks, [p2.id]), `Evidence X source-side Personas mismatch: ${JSON.stringify(evXLinks)}`);
   r.assert(dbAfter.database_id === persona.database_id, "database ID changed");
   r.assert(same(colIdsAfter, colIdsBefore), `column IDs changed: ${JSON.stringify(colIdsAfter)}`);
-  r.assert(!dbAfter.pending_relations || dbAfter.pending_relations.length === 0, "pending_relations still non-empty");
 
-  // Repeat repair must be an idempotent no-op.
-  const repeat = await r.tool("affine_update_data_source", {
-    data_source_id: persona.data_source_id,
-    repair_relations: true,
-  }, SHAPES.update_data_source, "repeat repair");
-  r.assert(repeat.repaired_rows === 0 && repeat.resolved_links === 0 && repeat.warnings.length === 0, `repeat repair=${JSON.stringify(repeat)}`);
+  // Later edit to one side of a paired relation warns dual_relation_not_synced and does NOT mutate the reverse side.
+  const oneSideEdit = await r.tool("affine_update_page", {
+    page_id: evXRow.id,
+    command: "update_properties",
+    properties: { Personas: { relation: [{ id: p2.id }, { id: ids.rows.persona1 }] } },
+  }, SHAPES.update_page, "edit one side of paired relation");
+  r.assert(
+    oneSideEdit.warnings?.some((w) => w.code === "dual_relation_not_synced" && w.message.includes("Research Evidence & Signals")),
+    `expected dual_relation_not_synced warning: ${JSON.stringify(oneSideEdit.warnings)}`,
+  );
+  const p1Unchanged = await r.tool("affine_fetch", { id: ids.rows.persona1 }, SHAPES.fetch_page, "confirm reverse side untouched");
+  r.assert(
+    same(p1Unchanged.properties["Research Evidence & Signals"].relation.map((x) => x.id), [ids.rows.evB, ids.rows.evA]),
+    `reverse side must not auto-mutate on one-side edit: ${JSON.stringify(p1Unchanged.properties["Research Evidence & Signals"])}`,
+  );
+  // Restore Evidence X back to [persona2] so K05 relation view matches strictly 2/3 rows (evA, evB).
+  const oneSideRestore = await r.tool("affine_update_page", {
+    page_id: evXRow.id,
+    command: "update_properties",
+    properties: { Personas: { relation: [{ id: p2.id }] } },
+  }, SHAPES.update_page, "restore Evidence X Personas");
+  r.assert(oneSideRestore.warnings?.some((w) => w.code === "dual_relation_not_synced"), "restore edit should warn dual_relation_not_synced");
 });
 
-await run.check("K04-attachment-column-files", "VibeGate Creative Reference Library stores Reference Image files in native Attachment column, syncs dual Persona link, downloads cleanly on 0.27.5 with row-page embed, and warns on external/unreferenced/export limits", async (r) => {
-  const { reference } = r.need(ids.databases, "databases");
+await run.check("K04-attachment-column-files", "VibeGate Creative Reference Library stores Reference Image files in native Attachment column, downloads cleanly on 0.27.5 with row-page embed, repairs Persona's deferred link, and warns on external/unreferenced/export limits", async (r) => {
+  const { reference, persona } = r.need(ids.databases, "databases");
   const png = pngBytes(32, 24);
   const pdf = Buffer.from("%PDF-1.4\n% AEK-416 synthetic creative reference\n", "utf8");
 
@@ -691,6 +743,8 @@ await run.check("K04-attachment-column-files", "VibeGate Creative Reference Libr
   r.assert(postPdf.status === 200, `pdf upload HTTP ${postPdf.status}: ${postPdf.body}`);
   const attPdf = await r.tool("affine_create_attachment", { file_upload_id: upPdf.file_upload_id }, SHAPES.create_attachment, "attach pdf");
   const pdfRef = attPdf.suggested_markdown.match(/file:\/\/[^)\s"]+/)?.[0];
+
+  const allBriefSrcs = [SRC.cb1, SRC.cb2, SRC.cb3, SRC.cb4, SRC.cb5, SRC.cb6, SRC.cb7, SRC.cb8, SRC.cb9];
 
   // Row 1: exact real Creative Reference Library fields + Attachment column + row-page embed + brown-fallback 'Learning Captured'.
   const ref1Res = await r.tool("affine_create_pages", {
@@ -713,6 +767,7 @@ await run.check("K04-attachment-column-files", "VibeGate Creative Reference Libr
         "Record Type": writeValue("select", "Ad"),
         Priority: writeValue("select", "High"),
         Persona: { relation: [{ source_id: SRC.persona1 }] },
+        "Creative Briefs": { relation: allBriefSrcs.map((s) => ({ source_id: s })) },
         "Why It Fits": writeValue("rich_text", "Matches founder time crunch"),
         Format: writeValue("select", "Static"),
         "Pain Point": writeValue("rich_text", "Wasted ad spend"),
@@ -731,11 +786,24 @@ await run.check("K04-attachment-column-files", "VibeGate Creative Reference Libr
   ids.rows.ref1 = ref1.id;
   ids.files = { pngRef, pdfRef, pngBytes: png.length, pdfBytes: pdf.length };
 
-  // Confirm dual relation synced onto Persona One's `Creative Patterns & Concepts`!
-  const p1AfterRef = await r.tool("affine_fetch", { id: ids.rows.persona1 }, SHAPES.fetch_page, "fetch persona 1 for dual ref backlink");
+  // Repair Persona Library's own deferred 'Creative Patterns & Concepts' link to newly migrated ref1 and confirm idempotency.
+  const personaRefRepair = await r.tool("affine_update_data_source", {
+    data_source_id: persona.data_source_id,
+    repair_relations: true,
+  }, SHAPES.update_data_source, "repair persona deferred ref1 link");
+  r.assert(
+    personaRefRepair.repaired_rows === 1 && personaRefRepair.resolved_links === 1 && personaRefRepair.remaining_missing?.length === 0,
+    `personaRefRepair=${JSON.stringify(personaRefRepair)}`,
+  );
+  const personaRepeat = await r.tool("affine_update_data_source", {
+    data_source_id: persona.data_source_id,
+    repair_relations: true,
+  }, SHAPES.update_data_source, "repeat persona repair");
+  r.assert(personaRepeat.repaired_rows === 0 && personaRepeat.resolved_links === 0 && personaRepeat.warnings.length === 0, `personaRepeat=${JSON.stringify(personaRepeat)}`);
+  const p1AfterRef = await r.tool("affine_fetch", { id: ids.rows.persona1 }, SHAPES.fetch_page, "fetch persona 1 for repaired ref link");
   r.assert(
     same(p1AfterRef.properties["Creative Patterns & Concepts"].relation.map((x) => x.id), [ref1.id]),
-    `dual relation Persona.'Creative Patterns & Concepts' not synced: ${JSON.stringify(p1AfterRef.properties["Creative Patterns & Concepts"])}`,
+    `Persona.'Creative Patterns & Concepts' not repaired: ${JSON.stringify(p1AfterRef.properties["Creative Patterns & Concepts"])}`,
   );
 
   // Row 2: external URL + unembedded blob warns honestly on both create and update_properties.
@@ -810,8 +878,8 @@ await run.check("K04-attachment-column-files", "VibeGate Creative Reference Libr
   }
 });
 
-await run.check("K05-creative-briefs-views", "Real 19-column Creative Briefs keeps exact 3 views (Default view, In Progress with hide_empty:true and manual Brief Status order, Completed with 4-way OR), no sorts, exact visible columns, and relation view filter warning", async (r) => {
-  const { briefs, evidence } = r.need(ids.databases, "databases");
+await run.check("K05-creative-briefs-views", "Real 19-column Creative Briefs keeps exact 3 views (Default view, In Progress with hide_empty:true and manual Brief Status order, Completed with 4-way OR), no sorts, exact visible columns, per-side repair, and relation view filter warning", async (r) => {
+  const { briefs, evidence, reference } = r.need(ids.databases, "databases");
 
   // 9 fixture rows covering every branch of In Progress and Completed, plus proving manual Brief Status order
   // (Idea, Upcoming, Briefing Shared, Approved, No Brief Status) != alphabetical (Approved, Briefing Shared, Idea, Upcoming)
@@ -859,11 +927,19 @@ await run.check("K05-creative-briefs-views", "Real 19-column Creative Briefs kee
   }, SHAPES.create_pages, "create 9 Creative Briefs rows");
   ids.rows.briefs = createdBriefs.pages.map((p) => p.id);
 
-  // Confirm dual relation VibeGate References <-> Creative Reference Library.Creative Briefs synced!
-  const ref1AfterBriefs = await r.tool("affine_fetch", { id: ids.rows.ref1 }, SHAPES.fetch_page, "fetch ref 1 for dual briefs backlinks");
+  // Repair Creative Reference Library's own deferred Creative Briefs links and confirm all 9 resolve in order.
+  const refBriefsRepair = await r.tool("affine_update_data_source", {
+    data_source_id: reference.data_source_id,
+    repair_relations: true,
+  }, SHAPES.update_data_source, "repair reference deferred Creative Briefs links");
   r.assert(
-    ref1AfterBriefs.properties["Creative Briefs"].relation.length === 9,
-    `expected 9 dual Creative Briefs backlinks on ref 1, got ${ref1AfterBriefs.properties["Creative Briefs"].relation.length}`,
+    refBriefsRepair.repaired_rows === 1 && refBriefsRepair.resolved_links === 9 && refBriefsRepair.remaining_missing?.length === 0,
+    `refBriefsRepair=${JSON.stringify(refBriefsRepair)}`,
+  );
+  const ref1AfterBriefs = await r.tool("affine_fetch", { id: ids.rows.ref1 }, SHAPES.fetch_page, "fetch ref 1 for repaired briefs links");
+  r.assert(
+    same(ref1AfterBriefs.properties["Creative Briefs"].relation.map((x) => x.id), ids.rows.briefs),
+    `expected 9 repaired Creative Briefs links in exact order on ref 1, got ${JSON.stringify(ref1AfterBriefs.properties["Creative Briefs"])}`,
   );
 
   // View 2: In Progress (exact real Notion filter, hide_empty: true, manual Brief Status order, no sort, 8 visible columns)

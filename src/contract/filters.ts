@@ -340,6 +340,7 @@ export function migrateContractFilter(rawFilter: any, prevColumns: Column[], nex
     if (Array.isArray(p.and) || Array.isArray(p.or)) {
       const groupKey = Array.isArray(p.and) ? "and" : "or";
       const parts = (p[groupKey] as any[]) ?? [];
+      if (!parts.length) return groupKey === "or" ? { or: [] } : TAUTOLOGY;
       const kept: Filter[] = [];
       let sawTautology = false;
       for (const child of parts) {

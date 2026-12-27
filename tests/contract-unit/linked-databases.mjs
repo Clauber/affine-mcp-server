@@ -52,11 +52,17 @@ function fakeSession() {
     async load(docId) {
       return loaded.get(docId);
     },
+    async create(title) {
+      const id = `created-${Math.random().toString(36).slice(2, 10)}`;
+      return { id, loaded: session.addPage(id, title) };
+    },
     async database(input) {
       const ref = session.ref(input);
       const l = loaded.get(ref.docId);
       return { ref, loaded: l, block: l.blocks.get(ref.blockId) };
     },
+    async save() {},
+    async saveMeta() {},
   };
   return { session, metaDoc };
 }
@@ -504,8 +510,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.ok(trashRep.warnings.some((w) => w.code === "relation_target_missing" && w.message.includes(normalizeSourceId(srcA))));
   assert.deepEqual(decodeProperty(readCell(cells, "src-row-2", relCol), relCol).relation, [{ id: docY }]);
 
-  // M1: dual relation resolves matching pending reverse slot in place (no duplicate [X, X]) and removes unlinked backlinks
-  const { syncDualRelationTargets } = await import("../../dist/contract/relations.js");
+  // Per-database repair: two paired databases resolve their own deferred slots independently without cross-doc mutation.
   const targetTitle = columnFromInput("Name", { type: "title" });
   const backCol = columnFromInput("Backlinks", {
     type: "relation",
@@ -519,7 +524,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   session.entry(docX).set("contractParent", { data_source_id: `${hostId}:target-db` });
   session.entry(docX).set("contractRowId", "target-row-x");
 
-  // Seed target row with pending slot pointing to srcUnmigrated (later migrated as docP3)
+  // Seed target row with its own deferred slot pointing to srcP3 (later migrated as docP3).
   const srcP3 = "11111111222233334444555555555506";
   const docP3 = "88888888-8888-4888-8888-888888888886";
   const tCells = targetDb.get("prop:cells");
@@ -533,37 +538,25 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       isMigrationWrite: true,
     }),
   );
-  // Migrate docP3 and trigger forward dual sync -> must resolve pending slot IN PLACE without leaving a pending copy!
+  // Migrate docP3 and run repairDatabaseRelations on target-db -> resolves pending slot in place with no duplicates!
   session.addPage(docP3, "Row P3");
   recordSourceId(session, srcP3, docP3);
-  const dirtyDocs = new Set();
-  await syncDualRelationTargets(session, relCol, docP3, [], [docX], dirtyDocs, []);
-  const afterForward = decodeProperty(readCell(tCells, "target-row-x", backCol), backCol).relation;
-  assert.deepEqual(afterForward, [{ id: docP3 }]);
-  // Running repair on targetDb afterwards must NOT create duplicate [docP3, docP3]
   const repTarget = await repairDatabaseRelations(session, {
     ref: { docId: hostId, blockId: "target-db" },
     loaded: host,
     block: targetDb,
   });
-  assert.equal(repTarget.repairedRows, 0);
+  assert.equal(repTarget.repairedRows, 1);
+  assert.equal(repTarget.resolvedLinks, 1);
   assert.deepEqual(decodeProperty(readCell(tCells, "target-row-x", backCol), backCol).relation, [{ id: docP3 }]);
-
-  // Clearing forward relation must remove the backlink on docX!
-  await syncDualRelationTargets(session, relCol, docP3, [docX], [], dirtyDocs, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-x", backCol), backCol).relation, []);
-
-  // B1 (dual sync conflict): native non-link UI edit on target reverse cell is preserved with relation_sync_conflict
-  const tRowText = new Y.Text();
-  const conflictCell = new Y.Map();
-  conflictCell.set("columnId", backCol.id);
-  tCells.get("target-row-x").set(backCol.id, conflictCell);
-  conflictCell.set("value", tRowText);
-  tRowText.insert(0, "Manual user note in reverse cell");
-  const syncWarnings = [];
-  await syncDualRelationTargets(session, relCol, docP3, [], [docX], dirtyDocs, syncWarnings);
-  assert.ok(syncWarnings.some((w) => w.code === "relation_sync_conflict"));
-  assert.equal(tCells.get("target-row-x").get(backCol.id).get("value").toString(), "Manual user note in reverse cell");
+  // Repeat repair is an idempotent no-op!
+  const repTarget2 = await repairDatabaseRelations(session, {
+    ref: { docId: hostId, blockId: "target-db" },
+    loaded: host,
+    block: targetDb,
+  });
+  assert.equal(repTarget2.repairedRows, 0);
+  assert.equal(repTarget2.docChanged, false);
 
   // M2: native UI row (no prop:contractDocId) resolves relation targets, defers missing source_id without dangling LinkedPage, and repairs cleanly
   const nativeRowBlock = newBlock("affine:paragraph", { type: "text", text: textValue("UI Row") }, "native-ui-row");
@@ -589,60 +582,12 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.equal(nativeRep.repairedRows, 1);
   assert.deepEqual(decodeProperty(readCell(cells, "native-ui-row", relCol), relCol).relation, [{ id: docLate }]);
 
-  // 6. Regressions for re-review findings (B1 native clear, M1 native-edit unlink, M6 fully resolved + trashed DB, M7 people, m2 create validation & summary, explicit source_id)
+  // 6. Regressions for re-review findings (M6 fully resolved + trashed DB, M7 people, m2 create validation & summary, explicit source_id)
   const {
     validateSourceIdAvailable,
-    previousRelationIdsForDualSync,
     writeRelationCell,
   } = await import("../../dist/contract/relations.js");
   const { trashKey } = await import("../../dist/contract/keys.js");
-
-  // B1 (native reverse clear): clearing a resolved reverse cell in AFFiNE UI must NOT be undone by re-syncing forward!
-  const docClearTarget = "99999999-9999-4999-8999-999999999901";
-  const docClearSrc = "99999999-9999-4999-8999-999999999902";
-  session.addPage(docClearTarget, "Clear Target");
-  session.addPage(docClearSrc, "Clear Source");
-  const clearTRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-clear");
-  clearTRow.set("prop:contractDocId", docClearTarget);
-  attach(host.blocks, targetDb, clearTRow);
-  session.entry(docClearTarget).set("contractParent", { data_source_id: `${hostId}:target-db` });
-  session.entry(docClearTarget).set("contractRowId", "target-row-clear");
-  // Initial dual sync writes docClearSrc into reverse cell
-  await syncDualRelationTargets(session, relCol, docClearSrc, [], [docClearTarget], dirtyDocs, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-clear", backCol), backCol).relation, [{ id: docClearSrc }]);
-  // User natively clears the reverse cell in AFFiNE UI
-  const clearText = tCells.get("target-row-clear").get(backCol.id).get("value");
-  clearText.delete(0, clearText.length);
-  // Re-syncing unchanged forward relation must NOT restore the user-cleared link, and must warn relation_sync_conflict!
-  const b1ClearWarnings = [];
-  await syncDualRelationTargets(session, relCol, docClearSrc, [docClearTarget], [docClearTarget], dirtyDocs, b1ClearWarnings);
-  assert.ok(b1ClearWarnings.some((w) => w.code === "relation_sync_conflict"));
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-clear", backCol), backCol).relation, []);
-
-  // M1 (native-edit unlink): clearing a forward relation after a native UI edit still unlinks the last contract-synced backlink!
-  const docM1Target = "99999999-9999-4999-8999-999999999903";
-  const docM1Src = "99999999-9999-4999-8999-999999999904";
-  session.addPage(docM1Target, "M1 Target");
-  session.addPage(docM1Src, "M1 Source");
-  const m1TRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-m1");
-  m1TRow.set("prop:contractDocId", docM1Target);
-  attach(host.blocks, targetDb, m1TRow);
-  session.entry(docM1Target).set("contractParent", { data_source_id: `${hostId}:target-db` });
-  session.entry(docM1Target).set("contractRowId", "target-row-m1");
-  const m1SRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-m1");
-  m1SRow.set("prop:contractDocId", docM1Src);
-  attach(host.blocks, srcDb, m1SRow);
-  setCell(cells, "src-row-m1", relCol, { resolved: [{ id: docM1Target }], slots: [{ kind: "resolved", id: docM1Target }], hasPending: false });
-  await syncDualRelationTargets(session, relCol, docM1Src, [], [docM1Target], dirtyDocs, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-m1", backCol), backCol).relation, [{ id: docM1Src }]);
-  // User deletes the forward link natively in UI, then calls update_properties to clear it
-  const m1FwdText = cells.get("src-row-m1").get(relCol.id).get("value");
-  m1FwdText.delete(0, m1FwdText.length);
-  const prevUnion = previousRelationIdsForDualSync(session, cells, "src-row-m1", relCol);
-  assert.deepEqual(prevUnion, [docM1Target]);
-  setCell(cells, "src-row-m1", relCol, { resolved: [], slots: [], hasPending: false });
-  await syncDualRelationTargets(session, relCol, docM1Src, prevUnion, [], dirtyDocs, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-m1", backCol), backCol).relation, []);
 
   // M6 (fully resolved cell + trashed parent DB): repair checks fully resolved cells AND treats rows in a trashed DB as inactive!
   const docFullT = "99999999-9999-4999-8999-999999999905";
@@ -836,47 +781,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.deepEqual(decodeProperty(readCell(cells, "src-row-by-source", relCol), relCol).relation, [{ id: idDocB }]);
   assert.deepEqual(decodeProperty(readCell(cells, "src-row-by-direct", relCol), relCol).relation, [{ id: idDocA }]);
 
-  // Major 2 (re-check): dual link A -> B, trash B, repair A, restore B, clear A -> B must have NO stale backlink to A!
-  const lifeDocA = "aaaaaaaa-2222-4222-8222-222222222201";
-  const lifeDocB = "aaaaaaaa-2222-4222-8222-222222222202";
-  session.addPage(lifeDocA, "Lifecycle A");
-  session.addPage(lifeDocB, "Lifecycle B");
-  const lifeSRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-life");
-  lifeSRow.set("prop:contractDocId", lifeDocA);
-  attach(host.blocks, srcDb, lifeSRow);
-  const lifeTRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-life");
-  lifeTRow.set("prop:contractDocId", lifeDocB);
-  attach(host.blocks, targetDb, lifeTRow);
-  session.entry(lifeDocB).set("contractParent", { data_source_id: `${hostId}:target-db` });
-  session.entry(lifeDocB).set("contractRowId", "target-row-life");
-  setCell(cells, "src-row-life", relCol, {
-    resolved: [{ id: lifeDocB }],
-    slots: [{ kind: "resolved", id: lifeDocB, direct_doc_id: true }],
-    hasPending: false,
-  });
-  await syncDualRelationTargets(session, relCol, lifeDocA, [], [lifeDocB], dirtyDocs, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-life", backCol), backCol).relation, [{ id: lifeDocA }]);
-  // Trash B -> repair A -> restore B -> clear A
-  session.entry(lifeDocB).set("trash", true);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-life"]),
-  );
-  session.entry(lifeDocB, true).set("trash", false);
-  const prevLife = previousRelationIdsForDualSync(session, cells, "src-row-life", relCol);
-  setCell(cells, "src-row-life", relCol, { resolved: [], slots: [], hasPending: false });
-  await syncDualRelationTargets(session, relCol, lifeDocA, prevLife, [], dirtyDocs, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-life", backCol), backCol).relation, []);
-  // Another repair on targetDb must also keep B's backlinks empty!
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
-    new Set(["target-row-life"]),
-  );
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-life", backCol), backCol).relation, []);
-
-  // 7. Regressions for final re-check findings (reassignment restored-before-repair, reverse-side trash/repair/clear, select/status/multi_select option ID/name collision, single-scan repair)
+  // 7. Regressions for final re-check findings (reassignment restored-before-repair, select/status/multi_select option ID/name collision, single-scan repair)
   // 7a. Source ID reassigned to B, A restored BEFORE repair -> repair still follows source_id to B!
   const idSrc2 = "cccccccc111122223333444455555501";
   const rDocA = "bbbbbbbb-1111-4111-8111-111111111101";
@@ -905,46 +810,6 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     new Set(["src-row-restore-first"]),
   );
   assert.deepEqual(decodeProperty(readCell(cells, "src-row-restore-first", relCol), relCol).relation, [{ id: rDocB }]);
-
-  // 7b. Trash source A -> repair reverse B -> restore A -> clear A -> repair reverse B must NOT resurrect links!
-  const revSrcA = "bbbbbbbb-2222-4222-8222-222222222201";
-  const revTgtB = "bbbbbbbb-2222-4222-8222-222222222202";
-  session.addPage(revSrcA, "RevLife A");
-  session.addPage(revTgtB, "RevLife B");
-  const revSRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-revlife");
-  revSRow.set("prop:contractDocId", revSrcA);
-  attach(host.blocks, srcDb, revSRow);
-  session.entry(revSrcA).set("contractParent", { data_source_id: `${hostId}:src-db` });
-  session.entry(revSrcA).set("contractRowId", "src-row-revlife");
-  const revTRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-revlife");
-  revTRow.set("prop:contractDocId", revTgtB);
-  attach(host.blocks, targetDb, revTRow);
-  session.entry(revTgtB).set("contractParent", { data_source_id: `${hostId}:target-db` });
-  session.entry(revTgtB).set("contractRowId", "target-row-revlife");
-  setCell(cells, "src-row-revlife", relCol, {
-    resolved: [{ id: revTgtB }],
-    slots: [{ kind: "resolved", id: revTgtB, direct_doc_id: true }],
-    hasPending: false,
-  });
-  await syncDualRelationTargets(session, relCol, revSrcA, [], [revTgtB], dirtyDocs, []);
-  // Trash A, repair reverse B, restore A, clear A, repair reverse B
-  session.entry(revSrcA).set("trash", true);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
-    new Set(["target-row-revlife"]),
-  );
-  session.entry(revSrcA, true).set("trash", false);
-  const prevRev = previousRelationIdsForDualSync(session, cells, "src-row-revlife", relCol);
-  setCell(cells, "src-row-revlife", relCol, { resolved: [], slots: [], hasPending: false });
-  await syncDualRelationTargets(session, relCol, revSrcA, prevRev, [], dirtyDocs, []);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
-    new Set(["target-row-revlife"]),
-  );
-  assert.deepEqual(decodeProperty(readCell(cells, "src-row-revlife", relCol), relCol).relation, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-revlife", backCol), backCol).relation, []);
 
   // 7c. Native select/status/multi_select option ID/name collision round-trips option A cleanly!
   for (const kind of ["select", "status", "multi_select"]) {
@@ -975,7 +840,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     assert.deepEqual(recompiledB.native(), nativeB, `${kind} option B collision changed selected option`);
   }
 
-  // 7d. Single-scan repair: repairing 64 pending links calls session.pages() once (O(N), not O(N^2))!
+  // 7d. Single-scan repair: repairing 64 pending links calls session.pages() once (O(N), not O(N^2)) and touches 0 target DBs!
   let pageScans = 0;
   const origPages = session.pages;
   session.pages = () => {
@@ -998,182 +863,20 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   session.pages = origPages;
   assert.equal(pageScans, 1, `expected 1 workspace page scan for 64 pending links, got ${pageScans}`);
 
-  // 8a. Reassignment after temporary deferral removes the old target's backlink (no stale backlink on A)!
-  const defSrcX = "eeeeeeee111122223333444455555501";
-  const defDocS = "cccccccc-1111-4111-8111-111111111101";
-  const defDocA = "cccccccc-1111-4111-8111-111111111102";
-  const defDocB = "cccccccc-1111-4111-8111-111111111103";
-  session.addPage(defDocS, "Defer S");
-  session.addPage(defDocA, "Defer A");
-  session.addPage(defDocB, "Defer B");
-  recordSourceId(session, defSrcX, defDocA);
-  const defSRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-defer");
-  defSRow.set("prop:contractDocId", defDocS);
-  attach(host.blocks, srcDb, defSRow);
-  session.entry(defDocS).set("contractParent", { data_source_id: `${hostId}:src-db` });
-  session.entry(defDocS).set("contractRowId", "src-row-defer");
-  for (const [docId, rowId] of [[defDocA, "target-row-def-a"], [defDocB, "target-row-def-b"]]) {
-    const r = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
-    r.set("prop:contractDocId", docId);
-    attach(host.blocks, targetDb, r);
-    session.entry(docId).set("contractParent", { data_source_id: `${hostId}:target-db` });
-    session.entry(docId).set("contractRowId", rowId);
-  }
-  setCell(
-    cells,
-    "src-row-defer",
-    relCol,
-    encodeProperty([{ source_id: defSrcX }], relCol, {
-      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
-      warnings: [],
-      isMigrationWrite: true,
-    }),
-  );
-  await syncDualRelationTargets(session, relCol, defDocS, [], [defDocA], dirtyDocs, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-a", backCol), backCol).relation, [{ id: defDocS }]);
-  // Trash A -> repair S -> reassign X to B -> restore A -> repair both -> clear S -> repair again!
-  session.entry(defDocA).set("trash", true);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-defer"]),
-  );
-  recordSourceId(session, defSrcX, defDocB);
-  session.entry(defDocA, true).set("trash", false);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-defer"]),
-  );
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
-    new Set(["target-row-def-a", "target-row-def-b"]),
-  );
-  // After reassignment repair: S -> B, B -> S, and A has NO backlink to S!
-  assert.deepEqual(decodeProperty(readCell(cells, "src-row-defer", relCol), relCol).relation, [{ id: defDocB }]);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-b", backCol), backCol).relation, [{ id: defDocS }]);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-a", backCol), backCol).relation, []);
-  // Explicitly clear S and repair again: A, B, and S must all stay empty!
-  const prevDef = previousRelationIdsForDualSync(session, cells, "src-row-defer", relCol);
-  setCell(cells, "src-row-defer", relCol, { resolved: [], slots: [], hasPending: false });
-  await syncDualRelationTargets(session, relCol, defDocS, prevDef, [], dirtyDocs, []);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "target-db" }, loaded: host, block: targetDb },
-    new Set(["target-row-def-a", "target-row-def-b"]),
-  );
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-a", backCol), backCol).relation, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-def-b", backCol), backCol).relation, []);
-
-  // 8b. Resolving 64 pending targets WITH dual backlinks performs 1 single workspace page scan!
-  const dualBatchRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-dual64");
-  const dualSrcDoc = "cccccccc-2222-4222-8222-000000000000";
-  session.addPage(dualSrcDoc, "Dual Batch Src");
-  dualBatchRow.set("prop:contractDocId", dualSrcDoc);
-  attach(host.blocks, srcDb, dualBatchRow);
-  const dualPending64 = [];
+  // 8. Resolving 64 separate source rows performs 1 workspace page scan and 0 cross-database lookups!
+  const rowIds64 = new Set();
   for (let i = 0; i < 64; i++) {
     const tDocId = `cccccccc-3333-4333-8333-${String(i).padStart(12, "0")}`;
     const tSrcId = `ffffffff-0000-4000-8000-${String(i).padStart(12, "0")}`;
-    const tRowId = `target-row-dual64-${i}`;
-    session.addPage(tDocId, `Dual Target ${i}`);
+    session.addPage(tDocId, `Target ${i}`);
     recordSourceId(session, tSrcId, tDocId);
-    const tr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, tRowId);
-    tr.set("prop:contractDocId", tDocId);
-    attach(host.blocks, targetDb, tr);
-    session.entry(tDocId).set("contractParent", { data_source_id: `${hostId}:target-db` });
-    session.entry(tDocId).set("contractRowId", tRowId);
-    dualPending64.push({ kind: "pending", source_id: tSrcId });
-  }
-  writeRelationCell(cells, "src-row-dual64", relCol, dualPending64);
-  let dualScans = 0;
-  session.pages = () => {
-    dualScans++;
-    return origPages();
-  };
-  const dualRep64 = await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-dual64"]),
-  );
-  session.pages = origPages;
-  assert.equal(dualRep64.resolvedLinks, 64);
-  assert.equal(dualScans, 1, `expected 1 workspace page scan for 64 dual-synced targets, got ${dualScans}`);
-
-  // 9a. Multi-slot reassignment must NOT remove a valid backlink still retained by another slot in the same cell!
-  const msSrcX = "12121212111122223333444455555501";
-  const msSrcY = "12121212111122223333444455555502";
-  const msDocS = "dddddddd-1111-4111-8111-111111111101";
-  const msDocA = "dddddddd-1111-4111-8111-111111111102";
-  const msDocB = "dddddddd-1111-4111-8111-111111111103";
-  session.addPage(msDocS, "MultiSlot S");
-  session.addPage(msDocA, "MultiSlot A");
-  session.addPage(msDocB, "MultiSlot B");
-  recordSourceId(session, msSrcX, msDocA);
-  const msSRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-multislot");
-  msSRow.set("prop:contractDocId", msDocS);
-  attach(host.blocks, srcDb, msSRow);
-  session.entry(msDocS).set("contractParent", { data_source_id: `${hostId}:src-db` });
-  session.entry(msDocS).set("contractRowId", "src-row-multislot");
-  for (const [docId, rowId] of [[msDocA, "target-row-ms-a"], [msDocB, "target-row-ms-b"]]) {
-    const tr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
-    tr.set("prop:contractDocId", docId);
-    attach(host.blocks, targetDb, tr);
-    session.entry(docId).set("contractParent", { data_source_id: `${hostId}:target-db` });
-    session.entry(docId).set("contractRowId", rowId);
-  }
-  // Step 1: S references [X (resolved A), Y (pending)]
-  setCell(
-    cells,
-    "src-row-multislot",
-    relCol,
-    encodeProperty([{ source_id: msSrcX }, { source_id: msSrcY }], relCol, {
-      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
-      warnings: [],
-      isMigrationWrite: true,
-    }),
-  );
-  await syncDualRelationTargets(session, relCol, msDocS, [], [msDocA], dirtyDocs, []);
-  // Step 2: Trash A and repair S
-  session.entry(msDocA).set("trash", true);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-multislot"]),
-  );
-  // Step 3: Restore A, assign Y to A (clears X from A's map entry), and repair S
-  session.entry(msDocA, true).set("trash", false);
-  recordSourceId(session, msSrcY, msDocA);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-multislot"]),
-  );
-  // Step 4: Assign X to B and repair S -> S links [B, A], BOTH B and A MUST keep backlink S!
-  recordSourceId(session, msSrcX, msDocB);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-multislot"]),
-  );
-  assert.deepEqual(decodeProperty(readCell(cells, "src-row-multislot", relCol), relCol).relation, [
-    { id: msDocB },
-    { id: msDocA },
-  ]);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-ms-b", backCol), backCol).relation, [{ id: msDocS }]);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-ms-a", backCol), backCol).relation, [{ id: msDocS }]);
-
-  // 9b. Repairing 64 separate source rows targeting the same dual database calls session.database() once (not 64 times)!
-  const rowIds64 = new Set();
-  for (let i = 0; i < 64; i++) {
     const sDocId = `dddddddd-2222-4222-8222-${String(i).padStart(12, "0")}`;
     const sRowId = `src-row-each64-${i}`;
     session.addPage(sDocId, `Each64 Src ${i}`);
     const sr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, sRowId);
     sr.set("prop:contractDocId", sDocId);
     attach(host.blocks, srcDb, sr);
-    writeRelationCell(cells, sRowId, relCol, [{ kind: "pending", source_id: `ffffffff-0000-4000-8000-${String(i).padStart(12, "0")}` }]);
+    writeRelationCell(cells, sRowId, relCol, [{ kind: "pending", source_id: tSrcId }]);
     rowIds64.add(sRowId);
   }
   let dbCalls = 0;
@@ -1195,247 +898,9 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   session.database = origDatabase;
   session.pages = origPages;
   assert.equal(repEach64.repairedRows, 64);
-  assert.equal(dbCalls, 1, `expected 1 session.database() lookup across 64 rows, got ${dbCalls}`);
+  assert.equal(repEach64.resolvedLinks, 64);
+  assert.equal(dbCalls, 0, `expected 0 cross-database lookups during single-DB repair, got ${dbCalls}`);
   assert.equal(pagesCalls64, 1, `expected 1 session.pages() scan across 64 rows, got ${pagesCalls64}`);
-
-  // 10. Transient target database lookup failure must NOT cache null, must warn relation_sync_failed,
-  // allow subsequent rows to succeed, and allow a retry of repairDatabaseRelations to finish the missed backlink!
-  const transientRowIds = new Set();
-  const transientDocs = [];
-  for (let i = 0; i < 4; i++) {
-    const sDocId = `eeeeeeee-2222-4222-8222-${String(i).padStart(12, "0")}`;
-    const sRowId = `src-row-transient-${i}`;
-    session.addPage(sDocId, `Transient Src ${i}`);
-    const sr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, sRowId);
-    sr.set("prop:contractDocId", sDocId);
-    attach(host.blocks, srcDb, sr);
-    writeRelationCell(cells, sRowId, relCol, [
-      { kind: "pending", source_id: `ffffffff-0000-4000-8000-${String(i).padStart(12, "0")}` },
-    ]);
-    transientRowIds.add(sRowId);
-    transientDocs.push({ sDocId, tRowId: `target-row-dual64-${i}` });
-  }
-  let failOnce = true;
-  let transientDbCalls = 0;
-  session.database = async (input) => {
-    transientDbCalls++;
-    if (failOnce) {
-      failOnce = false;
-      throw new Error("transient upstream 503");
-    }
-    return origDatabase(input);
-  };
-  const firstRun = await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    transientRowIds,
-  );
-  session.database = origDatabase;
-  assert.equal(firstRun.repairedRows, 4);
-  assert.equal(transientDbCalls, 2, "row 0 failed once, row 1 succeeded and cached for rows 2 and 3");
-  assert.ok(firstRun.warnings.some((w) => w.code === "relation_sync_failed"));
-  // Rows 1..3 got their backlinks immediately; row 0 missed due to transient failure
-  for (let i = 1; i < 4; i++) {
-    const back = decodeProperty(readCell(tCells, transientDocs[i].tRowId, backCol), backCol).relation.map((x) => x.id);
-    assert.ok(back.includes(transientDocs[i].sDocId), `row ${i} missing backlink after row 0 transient failure`);
-  }
-  const row0BackBeforeRetry = decodeProperty(readCell(tCells, transientDocs[0].tRowId, backCol), backCol).relation.map((x) => x.id);
-  assert.ok(!row0BackBeforeRetry.includes(transientDocs[0].sDocId));
-  // Retry repairDatabaseRelations finishes ONLY row 0 and writes its backlink!
-  const retryRun = await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    transientRowIds,
-  );
-  assert.equal(retryRun.repairedRows, 1);
-  assert.equal(retryRun.warnings.length, 0);
-  const row0BackAfterRetry = decodeProperty(readCell(tCells, transientDocs[0].tRowId, backCol), backCol).relation.map((x) => x.id);
-  assert.ok(row0BackAfterRetry.includes(transientDocs[0].sDocId), "retry did not recover row 0 backlink");
-  // Third run is an idempotent no-op!
-  const thirdRun = await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    transientRowIds,
-  );
-  assert.equal(thirdRun.repairedRows, 0);
-  assert.equal(thirdRun.warnings.length, 0);
-
-  // 11. Three retry edge cases solved by cell-level contractDualSyncPending:
-  // 11a. Replacement target trashed during a second failed retry still preserves pending unlink for old target!
-  const r11Src = "abababab111122223333444455555501";
-  const r11DocS = "11111111-aaaa-4aaa-8aaa-111111111101";
-  const r11DocA = "11111111-aaaa-4aaa-8aaa-111111111102";
-  const r11DocB = "11111111-aaaa-4aaa-8aaa-111111111103";
-  session.addPage(r11DocS, "Retry11 S");
-  session.addPage(r11DocA, "Retry11 A");
-  session.addPage(r11DocB, "Retry11 B");
-  recordSourceId(session, r11Src, r11DocA);
-  const r11SRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-r11");
-  r11SRow.set("prop:contractDocId", r11DocS);
-  attach(host.blocks, srcDb, r11SRow);
-  session.entry(r11DocS).set("contractParent", { data_source_id: `${hostId}:src-db` });
-  session.entry(r11DocS).set("contractRowId", "src-row-r11");
-  for (const [docId, rowId] of [[r11DocA, "target-row-r11-a"], [r11DocB, "target-row-r11-b"]]) {
-    const tr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
-    tr.set("prop:contractDocId", docId);
-    attach(host.blocks, targetDb, tr);
-    session.entry(docId).set("contractParent", { data_source_id: `${hostId}:target-db` });
-    session.entry(docId).set("contractRowId", rowId);
-  }
-  setCell(
-    cells,
-    "src-row-r11",
-    relCol,
-    encodeProperty([{ source_id: r11Src }], relCol, {
-      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
-      warnings: [],
-      isMigrationWrite: true,
-    }),
-  );
-  await syncDualRelationTargets(session, relCol, r11DocS, [], [r11DocA], dirtyDocs, []);
-  // Trash A, reassign to B, restore A, fail targetDb lookup during repair -> records pending add B + remove A
-  session.entry(r11DocA).set("trash", true);
-  recordSourceId(session, r11Src, r11DocB);
-  session.entry(r11DocA, true).set("trash", false);
-  session.database = async () => { throw new Error("transient 503"); };
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-r11"]),
-  );
-  // Now trash replacement B AND fail targetDb lookup again on a second retry -> must NOT drop pending remove A!
-  session.entry(r11DocB).set("trash", true);
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-r11"]),
-  );
-  // Restore B and targetDb -> repair must link B AND unlink A (never leaving both A and B with backlinks!)
-  session.entry(r11DocB, true).set("trash", false);
-  session.database = origDatabase;
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-r11"]),
-  );
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-b", backCol), backCol).relation, [{ id: r11DocS }]);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, []);
-
-  // 11b. Explicit clear after failed reassignment includes pending remove_ids from previousRelationIdsForDualSync!
-  session.entry(r11DocB).set("trash", true);
-  recordSourceId(session, r11Src, r11DocA);
-  session.entry(r11DocB, true).set("trash", false);
-  session.database = async () => { throw new Error("transient 503"); };
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-r11"]),
-  );
-  session.database = origDatabase;
-  // At this point, S points to A, B STILL has backlink S because lookup failed, and contractDualSyncPending holds remove_ids: [B].
-  // Explicit clear on S must read B from previousRelationIdsForDualSync and unlink B!
-  const prevWithPending = previousRelationIdsForDualSync(session, cells, "src-row-r11", relCol);
-  assert.ok(prevWithPending.includes(r11DocB), `expected pending unlink ${r11DocB} in ${JSON.stringify(prevWithPending)}`);
-  setCell(cells, "src-row-r11", relCol, { resolved: [], slots: [], hasPending: false });
-  await syncDualRelationTargets(session, relCol, r11DocS, prevWithPending, [], dirtyDocs, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-b", backCol), backCol).relation, []);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, []);
-
-  // 11c. Row creation (linkRow) failing dual targetDb lookup persists contractDualSyncPending so repair recovers it!
-  const { linkRow } = await import("../../dist/contract/database.js");
-  const r11CreateDoc = "11111111-aaaa-4aaa-8aaa-111111111104";
-  session.addPage(r11CreateDoc, "LinkRow Created");
-  session.save = async () => {};
-  let failTargetOnly = true;
-  session.database = async (input) => {
-    if (String(input).endsWith(":target-db") && failTargetOnly) {
-      failTargetOnly = false;
-      throw new Error("transient target-db 503 on linkRow");
-    }
-    return origDatabase(input);
-  };
-  const createWarnings = [];
-  await linkRow(
-    session,
-    `${hostId}:src-db`,
-    r11CreateDoc,
-    { [relCol.id]: { resolved: [{ id: r11DocA }], slots: [{ kind: "resolved", id: r11DocA, direct_doc_id: true }], hasPending: false } },
-    createWarnings,
-  );
-  session.database = origDatabase;
-  assert.ok(createWarnings.some((w) => w.code === "relation_sync_failed"));
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, []);
-  const createdRowId = session.entry(r11CreateDoc).get("contractRowId");
-  const createRetry = await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set([createdRowId]),
-  );
-  assert.equal(createRetry.repairedRows, 1);
-  assert.equal(createRetry.warnings.length, 0);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r11-a", backCol), backCol).relation, [{ id: r11CreateDoc }]);
-
-  // 12. Reverse-side link/unlink from C before retry must NOT erase contractDualSyncPending on S!
-  const r12Src = "cdcdcdcd111122223333444455555501";
-  const r12DocS = "22222222-bbbb-4bbb-8bbb-222222222201";
-  const r12DocA = "22222222-bbbb-4bbb-8bbb-222222222202";
-  const r12DocB = "22222222-bbbb-4bbb-8bbb-222222222203";
-  const r12DocC = "22222222-bbbb-4bbb-8bbb-222222222204";
-  session.addPage(r12DocS, "R12 S");
-  session.addPage(r12DocA, "R12 A");
-  session.addPage(r12DocB, "R12 B");
-  session.addPage(r12DocC, "R12 C");
-  recordSourceId(session, r12Src, r12DocA);
-  const r12SRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-r12");
-  r12SRow.set("prop:contractDocId", r12DocS);
-  attach(host.blocks, srcDb, r12SRow);
-  session.entry(r12DocS).set("contractParent", { data_source_id: `${hostId}:src-db` });
-  session.entry(r12DocS).set("contractRowId", "src-row-r12");
-  for (const [docId, rowId] of [
-    [r12DocA, "target-row-r12-a"],
-    [r12DocB, "target-row-r12-b"],
-    [r12DocC, "target-row-r12-c"],
-  ]) {
-    const tr = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
-    tr.set("prop:contractDocId", docId);
-    attach(host.blocks, targetDb, tr);
-    session.entry(docId).set("contractParent", { data_source_id: `${hostId}:target-db` });
-    session.entry(docId).set("contractRowId", rowId);
-  }
-  setCell(
-    cells,
-    "src-row-r12",
-    relCol,
-    encodeProperty([{ source_id: r12Src }], relCol, {
-      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
-      warnings: [],
-      isMigrationWrite: true,
-    }),
-  );
-  await syncDualRelationTargets(session, relCol, r12DocS, [], [r12DocA], dirtyDocs, []);
-  // Fail reassignment A -> B on S so S has contractDualSyncPending { add_ids: [B], remove_ids: [A] }
-  session.entry(r12DocA).set("trash", true);
-  recordSourceId(session, r12Src, r12DocB);
-  session.entry(r12DocA, true).set("trash", false);
-  session.database = async () => { throw new Error("transient 503"); };
-  await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-r12"]),
-  );
-  session.database = origDatabase;
-  // Now reverse-side C links AND unlinks S BEFORE S retries repair!
-  await syncDualRelationTargets(session, backCol, r12DocC, [], [r12DocS], dirtyDocs, []);
-  await syncDualRelationTargets(session, backCol, r12DocC, [r12DocS], [], dirtyDocs, []);
-  // Retry repair on S must STILL unlink A and link B!
-  const r12Retry = await repairDatabaseRelations(
-    session,
-    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
-    new Set(["src-row-r12"]),
-  );
-  assert.equal(r12Retry.repairedRows, 1);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r12-b", backCol), backCol).relation, [{ id: r12DocS }]);
-  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r12-a", backCol), backCol).relation, []);
 
   // 13. Manual group_by order (`sort: "manual"`, `order: [...]`, `hide_empty: true`, `mergeGroupProperties`, `resetGroupPropertiesOrder`)
   const { mergeGroupProperties, resetGroupPropertiesOrder } = await import("../../dist/contract/views.js");
@@ -1875,155 +1340,95 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   await runTool("affine_update_view", { view_id: f3ViewId, group_by: malformedFetch.group_by });
   assert.deepEqual(plain(f3View.get("groupProperties")), []);
 
-  // 14. Full-PR Sol review regressions (5 Major + 2 Minor):
+  // 14. Full-PR Sol review regressions:
   const { registerPageTools } = await import("../../dist/tools/contract/pages.js");
   registerPageTools(toolCtx);
 
-  // 14.1 (Major 1): Failed reverse save across two separate database docs never persists an unbacked forward link,
-  // AND if a fresh session already has a persisted forward link missing its reverse backlink, repair_relations recovers it!
-  const sepRevDocId = "33333333-cccc-4ccc-8ccc-333333333301";
-  const sepRevTargetDocId = "33333333-cccc-4ccc-8ccc-333333333302";
-  const sepFwdRowDocId = "33333333-cccc-4ccc-8ccc-333333333303";
-  session.addPage(sepRevDocId, "Separate Target Host");
-  session.addPage(sepRevTargetDocId, "Separate Target Row");
-  session.addPage(sepFwdRowDocId, "Separate Forward Row");
-  const sepRevLoaded = await session.load(sepRevDocId);
-  const sepRevBackCol = columnFromInput("Backlinks", {
+  // 14.1: Paired (dual_property_name) relation writes and edits never auto-mutate the reverse database;
+  // creating with non-empty links or editing (including clearing) warns dual_relation_not_synced on both linked rows and native UI rows.
+  const pairRevDocId = "33333333-cccc-4ccc-8ccc-333333333301";
+  const pairTargetDocId = "33333333-cccc-4ccc-8ccc-333333333302";
+  session.addPage(pairRevDocId, "Paired Target Host");
+  session.addPage(pairTargetDocId, "Paired Target Row");
+  const pairRevLoaded = await session.load(pairRevDocId);
+  const pairBackCol = columnFromInput("Backlinks", {
     type: "relation",
-    relation: { data_source_id: `${hostId}:sep-fwd-db`, dual_property_name: "Targets" },
+    relation: { data_source_id: `${hostId}:pair-fwd-db`, dual_property_name: "Targets" },
   });
-  const sepRevDb = newBlock(
+  const pairRevDb = newBlock(
     "affine:database",
-    { title: textValue("Sep Target DB"), columns: [titleCol, sepRevBackCol], cells: {}, views: [] },
-    "sep-rev-db",
+    { title: textValue("Pair Target DB"), columns: [titleCol, pairBackCol], cells: {}, views: [] },
+    "pair-rev-db",
   );
-  attach(sepRevLoaded.blocks, ensureNote(sepRevLoaded.blocks), sepRevDb);
-  const sepRevRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "sep-rev-row-1");
-  sepRevRow.set("prop:contractDocId", sepRevTargetDocId);
-  attach(sepRevLoaded.blocks, sepRevDb, sepRevRow);
-  session.entry(sepRevTargetDocId).set("contractParent", { data_source_id: `${sepRevDocId}:sep-rev-db` });
-  session.entry(sepRevTargetDocId).set("contractRowId", "sep-rev-row-1");
-  const sepFwdCol = columnFromInput("Targets", {
+  attach(pairRevLoaded.blocks, ensureNote(pairRevLoaded.blocks), pairRevDb);
+  const pairRevRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "pair-rev-row-1");
+  pairRevRow.set("prop:contractDocId", pairTargetDocId);
+  attach(pairRevLoaded.blocks, pairRevDb, pairRevRow);
+  session.entry(pairTargetDocId).set("contractParent", { data_source_id: `${pairRevDocId}:pair-rev-db` });
+  session.entry(pairTargetDocId).set("contractRowId", "pair-rev-row-1");
+  const pairFwdCol = columnFromInput("Targets", {
     type: "relation",
-    relation: { data_source_id: `${sepRevDocId}:sep-rev-db`, dual_property_name: "Backlinks" },
+    relation: { data_source_id: `${pairRevDocId}:pair-rev-db`, dual_property_name: "Backlinks" },
   });
-  const sepFwdDb = newBlock(
+  const oneWayCol = columnFromInput("OneWay", {
+    type: "relation",
+    relation: { data_source_id: `${pairRevDocId}:pair-rev-db` },
+  });
+  const pairFwdDb = newBlock(
     "affine:database",
-    { title: textValue("Sep Forward DB"), columns: [titleCol, sepFwdCol], cells: {}, views: [] },
-    "sep-fwd-db",
+    { title: textValue("Pair Forward DB"), columns: [titleCol, pairFwdCol, oneWayCol], cells: {}, views: [] },
+    "pair-fwd-db",
   );
-  attach(host.blocks, ensureNote(host.blocks), sepFwdDb);
-
-  // 14.1a: Two-phase WAL: failing the FORWARD database save touches NO reverse doc and commits NO metadata!
-  const savedDocsOrder = [];
-  const sepRevCells = sepRevDb.get("prop:cells");
-  session.save = async (docId) => {
-    savedDocsOrder.push(docId);
-    if (docId === hostId) throw new Error("simulated forward save failure");
-  };
-  await assert.rejects(
-    () =>
-      linkRow(
-        session,
-        `${hostId}:sep-fwd-db`,
-        sepFwdRowDocId,
-        {
-          [sepFwdCol.id]: {
-            resolved: [{ id: sepRevTargetDocId }],
-            slots: [{ kind: "resolved", id: sepRevTargetDocId, direct_doc_id: true }],
-            hasPending: false,
-          },
-        },
-        [],
-      ),
-    /simulated forward save failure/,
-  );
-  assert.deepEqual(savedDocsOrder, [hostId], "forward doc must be attempted before reverse doc");
-  assert.deepEqual(
-    decodeProperty(readCell(sepRevCells, "sep-rev-row-1", sepRevBackCol), sepRevBackCol).relation,
-    [],
-    "reverse doc must not receive a backlink when forward save fails",
-  );
-
-  // 14.1b: Succeeding forward save then failing reverse save leaves contractDualSyncPending persisted on forward doc,
-  // and repair_relations recovers the missing backlink and is idempotent on repeat run!
-  const sepFwdRowDocId2 = "33333333-cccc-4ccc-8ccc-333333333313";
-  session.addPage(sepFwdRowDocId2, "Separate Forward Row 2");
-  const savedDocsOrder2 = [];
-  session.save = async (docId) => {
-    savedDocsOrder2.push(docId);
-    if (docId === sepRevDocId) throw new Error("simulated reverse save failure");
-  };
-  await assert.rejects(
-    () =>
-      linkRow(
-        session,
-        `${hostId}:sep-fwd-db`,
-        sepFwdRowDocId2,
-        {
-          [sepFwdCol.id]: {
-            resolved: [{ id: sepRevTargetDocId }],
-            slots: [{ kind: "resolved", id: sepRevTargetDocId, direct_doc_id: true }],
-            hasPending: false,
-          },
-        },
-        [],
-      ),
-    /simulated reverse save failure/,
-  );
-  assert.deepEqual(savedDocsOrder2, [hostId, sepRevDocId]);
-  session.save = async () => {};
-  // Simulate reopening fresh session where forward doc saved (row 2 only; drop unsaved row 1) and reverse doc did NOT save:
-  const sepFwdChildren = sepFwdDb.get("sys:children");
-  sepFwdChildren.delete(0, 1); // drop unsaved row 1
-  sepRevCells.delete("sep-rev-row-1"); // reverse doc save had failed
-  const recRun1 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
-  assert.equal(recRun1.repairedRows, 1);
-  assert.deepEqual(
-    decodeProperty(readCell(sepRevCells, "sep-rev-row-1", sepRevBackCol), sepRevBackCol).relation,
-    [{ id: sepFwdRowDocId2 }],
-  );
-  const recRun2 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
-  assert.equal(recRun2.repairedRows, 0);
-
-  // 14.1c (Sol review Findings 4 & 5):
-  // - Finding 4: Repair resolves a matching still-pending source-ID slot on the reverse side (does not skip it!)
-  const f4SrcId = "eeee1111222233334444555566667777";
-  recordSourceId(session, f4SrcId, sepFwdRowDocId2);
-  setCell(
-    sepRevCells,
-    "sep-rev-row-1",
-    sepRevBackCol,
-    { resolved: [], slots: [{ kind: "pending", source_id: normalizeSourceId(f4SrcId) }], hasPending: true },
-  );
-  const f4Rep = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
-  assert.equal(f4Rep.repairedRows, 1, "repair must resolve still-pending reverse backlink slot");
-  assert.deepEqual(
-    decodeProperty(readCell(sepRevCells, "sep-rev-row-1", sepRevBackCol), sepRevBackCol).relation,
-    [{ id: sepFwdRowDocId2 }],
-  );
-  // - Finding 5: Target row belonging to a DIFFERENT database (even on the SAME host doc!) must NOT trigger repeated repaired_rows: 1!
-  const otherDbTargetDoc = "33333333-cccc-4ccc-8ccc-333333333314";
-  session.addPage(otherDbTargetDoc, "Row In Different DB On Same Host");
-  const siblingOtherDb = newBlock("affine:database", { title: textValue("SiblingDB"), columns: [titleCol], cells: {}, views: [] }, "sep-sibling-db");
-  attach(sepRevLoaded.blocks, ensureNote(sepRevLoaded.blocks), siblingOtherDb);
-  const siblingOtherRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "sep-sibling-row-99");
-  siblingOtherRow.set("prop:contractDocId", otherDbTargetDoc);
-  attach(sepRevLoaded.blocks, siblingOtherDb, siblingOtherRow);
-  session.entry(otherDbTargetDoc).set("contractParent", { data_source_id: `${sepRevDocId}:sep-sibling-db` });
-  session.entry(otherDbTargetDoc).set("contractRowId", "sep-sibling-row-99");
-  const crossDbRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "sep-fwd-cross-row");
-  crossDbRow.set("prop:contractDocId", sepFwdRowDocId);
-  attach(host.blocks, sepFwdDb, crossDbRow);
-  setCell(sepFwdDb.get("prop:cells"), "sep-fwd-cross-row", sepFwdCol, {
-    resolved: [{ id: otherDbTargetDoc }],
-    slots: [{ kind: "resolved", id: otherDbTargetDoc, direct_doc_id: true }],
-    hasPending: false,
+  attach(host.blocks, ensureNote(host.blocks), pairFwdDb);
+  const pairNativeRow = newBlock("affine:paragraph", { type: "text", text: textValue("Native UI Row") }, "pair-native-row");
+  attach(host.blocks, pairFwdDb, pairNativeRow);
+  // Creating a contract row with a paired relation warns dual_relation_not_synced and does NOT mutate pair-rev-db.
+  const pairCreateRes = await runTool("affine_create_pages", {
+    parent: { data_source_id: `${hostId}:pair-fwd-db` },
+    pages: [{
+      properties: {
+        Name: { title: [{ text: { content: "Pair Fwd Row" } }] },
+        Targets: { relation: [{ id: pairTargetDocId }] },
+      },
+    }],
   });
-  const f5Run1 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
-  const f5Run2 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
-  assert.equal(f5Run1.repairedRows, 0, "target row in another DB must not report spurious repair");
-  assert.equal(f5Run2.repairedRows, 0);
+  assert.ok(
+    pairCreateRes.warnings.some((w) => w.code === "dual_relation_not_synced" && w.message.includes("Backlinks")),
+    `create_pages on paired relation must warn dual_relation_not_synced: ${JSON.stringify(pairCreateRes.warnings)}`,
+  );
+  assert.deepEqual(decodeProperty(readCell(pairRevDb.get("prop:cells"), "pair-rev-row-1", pairBackCol), pairBackCol).relation, []);
+  const pairFwdRowDocId = pairCreateRes.pages[0].id;
+  // Later edit clearing the paired relation warns dual_relation_not_synced and leaves reverse untouched.
+  const pairClearRes = await runTool("affine_update_page", {
+    page_id: pairFwdRowDocId,
+    command: "update_properties",
+    properties: { Targets: { relation: [] } },
+  });
+  assert.ok(
+    pairClearRes.warnings.some((w) => w.code === "dual_relation_not_synced" && w.message.includes("Backlinks")),
+    `clearing paired relation must warn dual_relation_not_synced: ${JSON.stringify(pairClearRes.warnings)}`,
+  );
+  // Editing a one-way relation emits NO dual_relation_not_synced warning.
+  const oneWayEditRes = await runTool("affine_update_page", {
+    page_id: pairFwdRowDocId,
+    command: "update_properties",
+    properties: { OneWay: { relation: [{ id: pairTargetDocId }] } },
+  });
+  assert.ok(
+    !oneWayEditRes.warnings.some((w) => w.code === "dual_relation_not_synced"),
+    `one-way relation edit should not warn dual_relation_not_synced: ${JSON.stringify(oneWayEditRes.warnings)}`,
+  );
+  // Editing a paired relation on a native UI row ALSO warns dual_relation_not_synced and leaves reverse untouched.
+  const nativePairRes = await runTool("affine_update_page", {
+    page_id: `${hostId}:pair-native-row`,
+    command: "update_properties",
+    properties: { Targets: { relation: [{ id: pairTargetDocId }] } },
+  });
+  assert.ok(
+    nativePairRes.warnings.some((w) => w.code === "dual_relation_not_synced" && w.message.includes("Backlinks")),
+    `native UI row edit on paired relation must warn dual_relation_not_synced: ${JSON.stringify(nativePairRes.warnings)}`,
+  );
+  assert.deepEqual(decodeProperty(readCell(pairRevDb.get("prop:cells"), "pair-rev-row-1", pairBackCol), pairBackCol).relation, []);
 
   // 14.2 (Major 2): Direct relation { id: targetDocId } written while target is trashed restores on repair_relations without source_id!
   const trashedDirectDoc = "33333333-cccc-4ccc-8ccc-333333333304";
@@ -2120,9 +1525,10 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   // Row 2: Alpha, 2026-01-01T12:00:00.000Z (same calendar day, NOT exact midnight — must NOT match date.equals "2026-01-01"!)
   // Row 3: Gamma, 2026-01-05T00:00:00.000Z (not Alpha, not Beta)
   const mixCells = f2MixDb.get("prop:cells");
+  const mixLinkTarget = pairTargetDocId;
   const mixRowSpecs = [
-    { id: "mix-r1", docId: "55555555-eeee-4eee-8eee-555555555501", title: "Midnight Alpha", optId: "k-a", date: "2026-01-01", rel: [r11DocA] },
-    { id: "mix-r2", docId: "55555555-eeee-4eee-8eee-555555555502", title: "Noon Alpha", optId: "k-a", date: "2026-01-01T12:00:00.000Z", rel: [r11DocA] },
+    { id: "mix-r1", docId: "55555555-eeee-4eee-8eee-555555555501", title: "Midnight Alpha", optId: "k-a", date: "2026-01-01", rel: [mixLinkTarget] },
+    { id: "mix-r2", docId: "55555555-eeee-4eee-8eee-555555555502", title: "Noon Alpha", optId: "k-a", date: "2026-01-01T12:00:00.000Z", rel: [mixLinkTarget] },
     { id: "mix-r3", docId: "55555555-eeee-4eee-8eee-555555555503", title: "Other Gamma", optId: "k-c", date: "2026-01-05", rel: [] },
   ];
   for (const spec of mixRowSpecs) {
@@ -2147,7 +1553,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     type: "table",
     filter: {
       and: [
-        { property: "Link", relation: { contains: r11DocA } },
+        { property: "Link", relation: { contains: mixLinkTarget } },
         { property: "Kind", select: { equals: "Beta" } },
       ],
     },
@@ -2158,7 +1564,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     type: "table",
     filter: {
       and: [
-        { property: "Link", relation: { contains: r11DocA } },
+        { property: "Link", relation: { contains: mixLinkTarget } },
         { property: "Kind", select: { is_one_of: ["Alpha", "Gamma"] } },
       ],
     },
@@ -2210,12 +1616,12 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   // MixEq must drop deleted Beta predicate (leaving only Link)!
   assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixEqViewId })).filter, {
     property: "Link",
-    relation: { contains: r11DocA },
+    relation: { contains: mixLinkTarget },
   });
   // MixOneOf must rename Alpha -> Alpha2 without dropping it!
   assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixOneOfViewId })).filter, {
     and: [
-      { property: "Link", relation: { contains: r11DocA } },
+      { property: "Link", relation: { contains: mixLinkTarget } },
       { property: "Kind", select: { is_one_of: ["Alpha2", "Gamma"] } },
     ],
   });
@@ -2259,17 +1665,27 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       ],
     },
   });
-  f2MixDb.get("prop:views").push([nestedEmptyView]);
+  // Sol review Finding 4 (586684f): Explicit empty { or: [] } (matches 0 rows) must NOT widen to null on schema edit!
+  const emptyOrView = buildView(f2MixDb, {
+    name: "ExplicitEmptyOr",
+    type: "table",
+    filter: { or: [] },
+  });
+  f2MixDb.get("prop:views").push([nestedEmptyView, emptyOrView]);
   const nestedEmptyViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: nestedEmptyView.get("id") }).id;
+  const emptyOrViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: emptyOrView.get("id") }).id;
   assert.equal((await runTool("affine_query_data_source", { view_id: nestedEmptyViewId })).results.length, 3);
+  assert.equal((await runTool("affine_query_data_source", { view_id: emptyOrViewId })).results.length, 0);
   await runTool("affine_update_data_source", {
     data_source_id: mixDsId,
     add_properties: { ExtraNote: { type: "rich_text" } },
   });
   assert.equal((await runTool("affine_fetch_view", { view_id: nestedEmptyViewId })).filter, null);
   assert.equal((await runTool("affine_query_data_source", { view_id: nestedEmptyViewId })).results.length, 3);
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: emptyOrViewId })).filter, { or: [] });
+  assert.equal((await runTool("affine_query_data_source", { view_id: emptyOrViewId })).results.length, 0);
 
-  // 14.3d: Real persisted-snapshot failure injection for affine_create_pages + linkRow across two separate docs
+  // 14.3d: Real persisted-snapshot failure injection for affine_create_pages + linkRow
   // (verifies ContractSession.save semantics: push doc FIRST, then saveMeta ONLY on push success!).
   {
     const persisted = new Map();
@@ -2323,6 +1739,10 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
           const l = loadedMap.get(docId);
           if (l) persisted.set(docId, snap(l.doc));
           // Match ContractSession.save: saveMeta runs ONLY AFTER doc push succeeds!
+          await s2.saveMeta();
+        },
+        async saveMeta() {
+          s2.writeAttempts++;
           persisted.set(ws, snap(mDoc));
         },
         close() {
@@ -2333,27 +1753,13 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       return s2;
     };
     const fwdHost = "66666666-ffff-4fff-8fff-666666666601";
-    const revHost = "66666666-ffff-4fff-8fff-666666666602";
-    const revTargetDoc = "66666666-ffff-4fff-8fff-666666666603";
     const seed = makePersistedSession(null);
     const { loaded: fwdL } = await seed.create("FwdHost", fwdHost);
-    const { loaded: revL } = await seed.create("RevHost", revHost);
-    await seed.create("RevTarget", revTargetDoc);
     const tCol = columnFromInput("Name", { type: "title" });
-    const fCol = columnFromInput("Target", { type: "relation", relation: { data_source_id: `${revHost}:rdb`, dual_property_name: "Back" } });
-    const bCol = columnFromInput("Back", { type: "relation", relation: { data_source_id: `${fwdHost}:fdb`, dual_property_name: "Target" } });
+    const fCol = columnFromInput("Related", { type: "relation", relation: { data_source_id: `${fwdHost}:fdb` } });
     const fDb = newBlock("affine:database", { title: textValue("FDB"), columns: [tCol, fCol], cells: {}, views: [] }, "fdb");
-    const rDb = newBlock("affine:database", { title: textValue("RDB"), columns: [tCol, bCol], cells: {}, views: [] }, "rdb");
     attach(fwdL.blocks, ensureNote(fwdL.blocks), fDb);
-    attach(revL.blocks, ensureNote(revL.blocks), rDb);
-    const rRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "rrow-1");
-    rRow.set("prop:contractDocId", revTargetDoc);
-    attach(revL.blocks, rDb, rRow);
-    seed.entry(revTargetDoc).set("contractParent", { data_source_id: `${revHost}:rdb` });
-    seed.entry(revTargetDoc).set("contractRowId", "rrow-1");
     await seed.save(fwdHost);
-    await seed.save(revHost);
-    await seed.save(revTargetDoc);
     seed.close();
 
     const runWith = async (sInst, toolName, args) => {
@@ -2367,101 +1773,140 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       }
     };
 
-    const walSrc = "7777777788889999aaaabbbbcccc0001";
-    // Cut 1: Fail FORWARD database save during affine_create_pages -> reopen fresh session!
+    // Cut 1: Fail FORWARD database doc push during affine_create_pages -> zero rows, zero contractParent/contractRowId/source_id, clean retry!
+    const cut1Src = "7777777788889999aaaabbbbcccc0001";
     const cut1 = makePersistedSession(fwdHost);
     const cut1Res = await runWith(cut1, "affine_create_pages", {
       parent: { data_source_id: `${fwdHost}:fdb` },
-      pages: [{ source_id: walSrc, properties: { Name: { title: [{ text: { content: "WAL Row" } }] }, Target: { relation: [{ id: revTargetDoc }] } } }],
+      pages: [{ source_id: cut1Src, properties: { Name: { title: [{ text: { content: "Cut1 Row" } }] } } }],
     });
     assert.equal(cut1Res.isError, false, `cut1 must report partial_write cleanly: ${JSON.stringify(cut1Res.payload)}`);
     assert.ok(cut1Res.payload.warnings?.some((w) => w.code === "partial_write"));
-    cut1.close();
-    // Reopen fresh session: reverse DB has NO backlink, forward DB has NO row, contractParent/contractRowId/source_id are ALL absent, and retry SUCCEEDS!
     const cut1DocId = cut1Res.payload.pages[0].id;
+    cut1.close();
     const afterCut1 = makePersistedSession(null);
-    const rDbAfter1 = await afterCut1.database(`${revHost}:rdb`);
-    assert.deepEqual(decodeProperty(readCell(rDbAfter1.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, []);
     const fDbAfter1 = await afterCut1.database(`${fwdHost}:fdb`);
     assert.equal(fDbAfter1.block.get("sys:children").length, 0);
     assert.equal(afterCut1.entry(cut1DocId)?.get("contractParent"), undefined, "failed row create must not persist contractParent");
     assert.equal(afterCut1.entry(cut1DocId)?.get("contractRowId"), undefined, "failed row create must not persist contractRowId");
-    assert.equal(readSourceIdMap(afterCut1)[normalizeSourceId(walSrc)], undefined);
+    assert.equal(readSourceIdMap(afterCut1)[normalizeSourceId(cut1Src)], undefined);
+    // Clean retry with same source_id succeeds with 1 row (and seeds a deferred relation to metaFailSrc for Cut 2 below)!
+    const metaFailSrc = "888888889999aaaabbbbccccdddd0002";
+    const cut1Retry = await runWith(afterCut1, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{
+        source_id: cut1Src,
+        properties: {
+          Name: { title: [{ text: { content: "Cut1 Row" } }] },
+          Related: { relation: [{ source_id: metaFailSrc }] },
+        },
+      }],
+    });
+    assert.equal(cut1Retry.isError, false);
+    const cut1RetryDocId = cut1Retry.payload.pages[0].id;
+    assert.equal(fDbAfter1.block.get("sys:children").length, 1);
     afterCut1.close();
 
-    // Cut 2: Retry same source_id! Now forward save SUCCEEDS, and fail REVERSE database save!
-    const cut2 = makePersistedSession(revHost);
-    const cut2Res = await runWith(cut2, "affine_create_pages", {
+    // Cut 2 (Sol review Finding 2 on 586684f): Workspace metadata push fails AFTER forward DB doc push succeeds!
+    // Retry with same source_id MUST reject (zero duplicate rows!), and repair_relations re-hydrates contractParent,
+    // contractRowId, and source_id (persisted via saveMeta) AND resolves deferred links referencing it in the same call!
+    const metaFailSess = makePersistedSession(null);
+    const origSaveMeta = metaFailSess.saveMeta.bind(metaFailSess);
+    let sawFwdPush = false;
+    metaFailSess.save = async (docId) => {
+      if (docId === fwdHost) {
+        metaFailSess.writeAttempts++;
+        const l = await metaFailSess.load(docId);
+        persisted.set(docId, snap(l.doc)); // doc push SUCCEEDS
+        sawFwdPush = true;
+        throw new Error("injected saveMeta failure after forward DB push"); // metadata push FAILS
+      }
+      metaFailSess.writeAttempts++;
+      const l = await metaFailSess.load(docId);
+      if (l) persisted.set(docId, snap(l.doc));
+      await origSaveMeta();
+    };
+    const metaFailRes = await runWith(metaFailSess, "affine_create_pages", {
       parent: { data_source_id: `${fwdHost}:fdb` },
-      pages: [{ source_id: walSrc, properties: { Name: { title: [{ text: { content: "WAL Row" } }] }, Target: { relation: [{ id: revTargetDoc }] } } }],
+      pages: [{ source_id: metaFailSrc, properties: { Name: { title: [{ text: { content: "MetaFail Row" } }] } } }],
     });
-    assert.equal(cut2Res.isError, false, `retry after forward fail must not validation_error: ${JSON.stringify(cut2Res.payload)}`);
-    assert.ok(cut2Res.payload.warnings?.some((w) => w.code === "partial_write"));
-    const createdWalDocId = cut2Res.payload.pages[0].id;
-    cut2.close();
-    // Reopen fresh session: forward row + link persisted, backlink absent, and repair_relations recovers it cleanly!
-    const afterCut2 = makePersistedSession(null);
-    const rDbBeforeRep = await afterCut2.database(`${revHost}:rdb`);
-    assert.deepEqual(decodeProperty(readCell(rDbBeforeRep.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, []);
-    const rep1 = await runWith(afterCut2, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
-    assert.equal(rep1.isError, false);
-    assert.equal(rep1.payload.repaired_rows, 1);
-    afterCut2.close();
-    // Reopen fresh session again: backlink persisted and repeat repair is idempotent (0)!
-    const verify = makePersistedSession(null);
-    const rDbFinal = await verify.database(`${revHost}:rdb`);
-    assert.deepEqual(decodeProperty(readCell(rDbFinal.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, [{ id: createdWalDocId }]);
-    const rep2 = await runWith(verify, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
-    assert.equal(rep2.payload.repaired_rows, 0);
+    assert.equal(sawFwdPush, true);
+    assert.ok(metaFailRes.payload.warnings?.some((w) => w.code === "partial_write"));
+    const metaFailDocId = metaFailRes.payload.pages[0].id;
+    metaFailSess.close();
 
-    // Sol review Finding 1 (bd87dd7): Change forward relation A -> B, reject reverse push, reopen snapshots,
-    // run repair_relations on REVERSE database FIRST -> must NOT resurrect A on forward row!
-    // Then run repair_relations on FORWARD database -> final state is forward=[B], A=[], B=[S]!
-    const revTargetDocB = "66666666-ffff-4fff-8fff-666666666604";
-    await verify.create("RevTargetB", revTargetDocB);
-    const rDbAddB = await verify.database(`${revHost}:rdb`);
-    const rRowB = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "rrow-2");
-    rRowB.set("prop:contractDocId", revTargetDocB);
-    attach(rDbAddB.loaded.blocks, rDbAddB.block, rRowB);
-    verify.entry(revTargetDocB).set("contractParent", { data_source_id: `${revHost}:rdb` });
-    verify.entry(revTargetDocB).set("contractRowId", "rrow-2");
-    await verify.save(revHost);
-    await verify.save(revTargetDocB);
-    verify.close();
-
-    const cut3 = makePersistedSession(revHost);
-    const cut3Res = await runWith(cut3, "affine_update_page", {
-      page_id: createdWalDocId,
-      command: "update_properties",
-      properties: { Target: { relation: [{ id: revTargetDocB }] } },
+    // Fresh retry with same source_id must reject with validation_error (zero duplicate rows!).
+    const metaRetry = makePersistedSession(null);
+    const fDbBeforeRetry = await metaRetry.database(`${fwdHost}:fdb`);
+    assert.equal(fDbBeforeRetry.block.get("sys:children").length, 2);
+    const dupRetryRes = await runWith(metaRetry, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{ source_id: metaFailSrc, properties: { Name: { title: [{ text: { content: "MetaFail Row" } }] } } }],
     });
-    assert.equal(cut3Res.isError, true); // reverse push rejected
-    cut3.close();
+    assert.equal(dupRetryRes.isError, true, "retry after metadata failure must reject instead of duplicating row");
+    assert.equal(dupRetryRes.payload.code, "validation_error");
+    assert.equal(fDbBeforeRetry.block.get("sys:children").length, 2);
 
-    // Repair REVERSE DB first -> must NOT resurrect A onto createdWalDocId!
-    const revFirst = makePersistedSession(null);
-    const revFirstRep = await runWith(revFirst, "affine_update_data_source", { data_source_id: `${revHost}:rdb`, repair_relations: true });
-    assert.equal(revFirstRep.isError, false);
-    assert.equal(revFirstRep.payload.repaired_rows, 0, "reverse repair must not resurrect pending removal");
-    const fDbAfterRevFirst = await revFirst.database(`${fwdHost}:fdb`);
-    const fwdRowId = revFirst.entry(createdWalDocId).get("contractRowId");
+    // repair_relations re-hydrates contractParent, contractRowId, and source_id (Pass 1) AND resolves Cut1 Row's deferred link (Pass 2)!
+    const healRes = await runWith(metaRetry, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
+    assert.equal(healRes.isError, false);
+    assert.equal(healRes.payload.repaired_rows, 1);
+    assert.equal(healRes.payload.resolved_links, 1);
+    metaRetry.close();
+
+    // Reopen a brand-new session from persisted snapshots to prove metadata recovery and repaired link both persisted!
+    const afterHeal = makePersistedSession(null);
+    assert.equal(afterHeal.entry(metaFailDocId).get("contractParent")?.data_source_id, `${fwdHost}:fdb`);
+    assert.ok(typeof afterHeal.entry(metaFailDocId).get("contractRowId") === "string");
+    assert.equal(readSourceIdMap(afterHeal)[normalizeSourceId(metaFailSrc)], metaFailDocId);
+    const fDbAfterHeal = await afterHeal.database(`${fwdHost}:fdb`);
+    const cut1RowId = afterHeal.entry(cut1RetryDocId).get("contractRowId");
     assert.deepEqual(
-      decodeProperty(readCell(fDbAfterRevFirst.block.get("prop:cells"), fwdRowId, fCol), fCol).relation,
-      [{ id: revTargetDocB }],
-      "forward row must remain [B] after reverse-first repair",
+      decodeProperty(readCell(fDbAfterHeal.block.get("prop:cells"), cut1RowId, fCol), fCol).relation,
+      [{ id: metaFailDocId }],
     );
-    // Now repair FORWARD DB -> A is unlinked, B receives backlink, forward stays [B]!
-    const fwdNextRep = await runWith(revFirst, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
-    assert.equal(fwdNextRep.isError, false);
-    assert.equal(fwdNextRep.payload.repaired_rows, 1);
-    const rDbAfterBoth = await revFirst.database(`${revHost}:rdb`);
-    assert.deepEqual(decodeProperty(readCell(rDbAfterBoth.block.get("prop:cells"), "rrow-1", bCol), bCol).relation, []);
-    assert.deepEqual(decodeProperty(readCell(rDbAfterBoth.block.get("prop:cells"), "rrow-2", bCol), bCol).relation, [{ id: createdWalDocId }]);
-    assert.deepEqual(
-      decodeProperty(readCell(fDbAfterRevFirst.block.get("prop:cells"), fwdRowId, fCol), fCol).relation,
-      [{ id: revTargetDocB }],
-    );
-    revFirst.close();
+    // Repeat repair is an idempotent 0-write no-op!
+    const writesBeforeRepeat = afterHeal.writeAttempts;
+    const healRepeat = await runWith(afterHeal, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
+    assert.equal(healRepeat.payload.repaired_rows, 0);
+    assert.equal(afterHeal.writeAttempts, writesBeforeRepeat, "idempotent repeat repair must perform 0 writes");
+    afterHeal.close();
+
+    // Metadata-only recovery (no pending relation slots): saveMeta() alone persists contractParent/contractRowId/source_id!
+    const metaOnlySrc = "99999999aaaabbbbccccddddeeee0003";
+    const metaOnlySess = makePersistedSession(null);
+    const origSaveMeta2 = metaOnlySess.saveMeta.bind(metaOnlySess);
+    metaOnlySess.save = async (docId) => {
+      if (docId === fwdHost) {
+        metaOnlySess.writeAttempts++;
+        const l = await metaOnlySess.load(docId);
+        persisted.set(docId, snap(l.doc));
+        throw new Error("injected saveMeta failure for meta-only row");
+      }
+      metaOnlySess.writeAttempts++;
+      const l = await metaOnlySess.load(docId);
+      if (l) persisted.set(docId, snap(l.doc));
+      await origSaveMeta2();
+    };
+    const metaOnlyCreate = await runWith(metaOnlySess, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{ source_id: metaOnlySrc, properties: { Name: { title: [{ text: { content: "MetaOnly Row" } }] } } }],
+    });
+    const metaOnlyDocId = metaOnlyCreate.payload.pages[0].id;
+    metaOnlySess.close();
+    const metaOnlyHeal = makePersistedSession(null);
+    let docPushCalled = false;
+    metaOnlyHeal.save = async () => {
+      docPushCalled = true;
+    };
+    const metaOnlyRep = await runWith(metaOnlyHeal, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
+    assert.equal(metaOnlyRep.isError, false);
+    assert.equal(docPushCalled, false, "metadata-only recovery should call saveMeta without pushing an empty doc update");
+    metaOnlyHeal.close();
+    const metaOnlyVerify = makePersistedSession(null);
+    assert.equal(metaOnlyVerify.entry(metaOnlyDocId).get("contractParent")?.data_source_id, `${fwdHost}:fdb`);
+    assert.equal(readSourceIdMap(metaOnlyVerify)[normalizeSourceId(metaOnlySrc)], metaOnlyDocId);
+    metaOnlyVerify.close();
   }
 
   // 14.3c (Sol review Finding 3): Attachment order keys must be valid fractional-indexing 3.2.0 keys ("a0", "a1", ..., "az", "b00")

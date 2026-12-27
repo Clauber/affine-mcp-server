@@ -283,29 +283,27 @@ export function registerDatabaseTools(context: ContractContext) {
       if (titleColumn) setTitleColumn(block.get("prop:views"), titleColumn.id);
       if (promoted) warnings.push(...(await promoteTitleRows(s, db, promoted)));
       if (a.title !== undefined && String(block.get("prop:title") ?? "") !== a.title) block.set("prop:title", textValue(a.title));
-      const dirtyDocs = new Set<string>();
       const schemaTouched = Boolean(
         a.title !== undefined || a.add_properties || a.update_properties || a.remove_properties || promoted,
       );
-      if (schemaTouched) dirtyDocs.add(ref.docId);
+      let docChanged = schemaTouched || !a.repair_relations;
+      let metaChanged = false;
       let repairStats:
         | { repaired_rows: number; resolved_links: number; remaining_missing: Array<{ row_id: string; property: string; source_id: string }> }
         | undefined;
       if (a.repair_relations === true) {
         const rep = await repairDatabaseRelations(s, db);
         warnings.push(...rep.warnings);
-        for (const d of rep.dirtyDocs) dirtyDocs.add(d);
+        if (rep.docChanged) docChanged = true;
+        if (rep.metaChanged) metaChanged = true;
         repairStats = {
           repaired_rows: rep.repairedRows,
           resolved_links: rep.resolvedLinks,
           remaining_missing: rep.remainingMissing,
         };
       }
-      if (!dirtyDocs.size && !a.repair_relations) dirtyDocs.add(ref.docId);
-      // Save reverse/other docs before the primary database doc so pending dual-sync retry markers
-      // on this database are never cleared until target backlinks have persisted.
-      for (const dirtyDocId of dirtyDocs) if (dirtyDocId !== ref.docId) await s.save(dirtyDocId);
-      if (dirtyDocs.has(ref.docId)) await s.save(ref.docId);
+      if (docChanged) await s.save(ref.docId);
+      else if (metaChanged) await s.saveMeta();
       return {
         data_source_id: s.format({ ...ref, kind: "block" }).id,
         properties: schemaOf(block),
