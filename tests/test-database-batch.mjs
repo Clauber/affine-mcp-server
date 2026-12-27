@@ -5,6 +5,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
  * Integration test for composing a database and adding or updating rows.
  * add_database_rows is atomic, so the rejection case also checks that no row was added.
  */
+import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -125,9 +126,27 @@ async function main() {
     expectEqual(changed.rowBlockIds, [rowBlockId], "minimal update preserves the row ID");
     expectEqual(changed.revision, revision, "minimal update revision matches readback");
     const { rows: [editedRow] } = await call("read_database_cells", { ...dbArgs, rowBlockIds: changed.rowBlockIds });
-    expectEqual(editedRow.title, "Formatted title", "batch update replaces the linked title");
-    expectEqual(editedRow.titleDeltas[0].attributes.bold, true, "title formatting is preserved");
+    expectEqual(editedRow.linkedDocId, target.docId, "batch update keeps the linkedDocId unchanged");
+    expectEqual(editedRow.title, " ", "batch update keeps the LinkedPage sentinel on the row");
+    assert.deepEqual(
+      editedRow.titleDeltas,
+      [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: target.docId } } }],
+      "batch update keeps the native LinkedPage reference delta",
+    );
+    const renamedTarget = await call("read_doc", { workspaceId, docId: target.docId });
+    expectEqual(renamedTarget.title, "Formatted title", "batch update renames the linked doc");
     expectEqual(editedRow.cells.Status.value, "Done", "batch update selected the existing option");
+
+    const [unlinkedRowBlockId] = rows.rowBlockIds;
+    const unlinkedChanged = await call("update_database_rows", {
+      ...dbArgs, rows: [{ rowBlockId: unlinkedRowBlockId, cells: { title } }],
+      createOption: false, expectedRevision: revision, return: "minimal",
+    });
+    expectEqual(unlinkedChanged.ok, true, "unlinked row bold title update succeeds");
+    const { rows: [unlinkedEditedRow] } = await call("read_database_cells", { ...dbArgs, rowBlockIds: [unlinkedRowBlockId] });
+    expectEqual(unlinkedEditedRow.linkedDocId, null, "unlinked row remains unlinked");
+    expectEqual(unlinkedEditedRow.title, "Formatted title", "batch update replaces an unlinked row title");
+    expectEqual(unlinkedEditedRow.titleDeltas[0].attributes.bold, true, "title formatting is preserved on an unlinked row");
 
     console.log("\nDatabase Batch Integration Test passed");
   } finally {
