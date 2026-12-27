@@ -10520,19 +10520,23 @@ export function registerDocTools(
     }
 
     // A linked row's text is its LinkedPage reference, and AFFiNE shows the linked doc's title there,
-    // so a title write renames that doc instead of replacing the reference with plain text.
+    // so a plain-text title write renames that doc instead of replacing the reference, while an
+    // explicit LinkedPage reference delta keeps the reference without triggering an empty rename.
+    const normalizedTitleDeltas = Array.isArray(titleValue) ? normalizeLinkedPageReferenceDeltas(titleValue) : null;
+    const titleHasLinkedPageRef = normalizedTitleDeltas !== null
+      && readReferencedText(normalizedTitleDeltas).linkedDocIds.length > 0;
     const linkedDocId = row.linkedDocId || readReferencedText(rowBlock.get("prop:text")).linkedDocIds[0] || null;
-    const linkedTitle = titleValue === null
+    const linkedTitle = titleValue === null || titleHasLinkedPageRef
       ? ""
-      : (typeof titleValue === "string" ? titleValue : titleValue.map(delta => delta.insert).join("")).trim();
-    if (linkedDocId && titleValue !== null && !linkedTitle) {
+      : (typeof titleValue === "string" ? titleValue : normalizedTitleDeltas!.map(delta => delta.insert).join("")).trim();
+    if (linkedDocId && titleValue !== null && !titleHasLinkedPageRef && !linkedTitle) {
       throw new Error(`Row '${row.rowBlockId}' shows the title of document ${linkedDocId}, which cannot be empty; nothing was written. Pass a non-empty title.`);
     }
 
     if (row.linkedDocId) {
       rowBlock.set("prop:text", makeLinkedDocText(row.linkedDocId));
-    } else if (titleValue !== null && !linkedDocId) {
-      rowBlock.set("prop:text", makeText(titleValue));
+    } else if (titleValue !== null && (titleHasLinkedPageRef || !linkedDocId)) {
+      rowBlock.set("prop:text", makeText(normalizedTitleDeltas ?? titleValue));
     }
     return linkedDocId && linkedTitle ? { rowBlockId: row.rowBlockId, linkedDocId, linkedTitle } : null;
   }
