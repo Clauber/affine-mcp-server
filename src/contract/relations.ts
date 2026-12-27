@@ -3,7 +3,7 @@ import * as Y from "yjs";
 import { pageIsTrashed } from "../affine/metadata.js";
 import type { ContractSession } from "../affine/contractSession.js";
 import { children } from "../affine/contractSession.js";
-import { sourceIdMapKey, sourceIdProp, pendingRelationsKey, trashKey } from "./keys.js";
+import { sourceIdMapKey, sourceIdEntryPrefix, sourceIdEntryKey, sourceIdProp, pendingRelationsKey, trashKey } from "./keys.js";
 import { columnsOf } from "./schema.js";
 import { columnType, decodeProperty, plain, type Column, type RelationSlot } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
@@ -70,7 +70,7 @@ function activePageMap(session: ContractSession): Map<string, Y.Map<any>> {
   return indexWorkspacePages(session).activePages;
 }
 
-/** Returns an attached Y.Map for the Notion-to-AFFiNE ID map (attaching plain-object fallback only on create). */
+/** Returns an attached legacy Y.Map if present (creating only when explicitly requested). */
 export function sourceIdMap(session: ContractSession, create = false): Y.Map<string> | undefined {
   const raw = session.meta.get(sourceIdMapKey);
   if (raw instanceof Y.Map) return raw;
@@ -84,18 +84,24 @@ export function sourceIdMap(session: ContractSession, create = false): Y.Map<str
 }
 
 export function readSourceIdMap(session: ContractSession): Record<string, string> {
-  const raw = session.meta.get(sourceIdMapKey);
-  if (!raw) return {};
-  if (raw instanceof Y.Map) {
-    return Object.fromEntries([...raw.entries()].map(([k, v]) => [String(k), String(v)]));
+  const out: Record<string, string> = {};
+  const legacy = session.meta.get(sourceIdMapKey);
+  if (legacy instanceof Y.Map) {
+    for (const [k, v] of legacy.entries()) out[String(k)] = String(v);
+  } else if (legacy && typeof legacy === "object") {
+    for (const [k, v] of Object.entries(legacy)) out[String(k)] = String(v);
   }
-  if (typeof raw === "object") {
-    return Object.fromEntries(Object.entries(raw).map(([k, v]) => [String(k), String(v)]));
+  for (const [k, v] of session.meta.entries()) {
+    if (k.startsWith(sourceIdEntryPrefix) && typeof v === "string") {
+      out[k.slice(sourceIdEntryPrefix.length)] = v;
+    }
   }
-  return {};
+  return out;
 }
 
 function lookupSourceIdOwner(session: ContractSession, normalized: string): string | undefined {
+  const direct = session.meta.get(sourceIdEntryKey(normalized));
+  if (typeof direct === "string") return direct;
   const raw = session.meta.get(sourceIdMapKey);
   if (!raw) return undefined;
   if (raw instanceof Y.Map) {
@@ -107,6 +113,20 @@ function lookupSourceIdOwner(session: ContractSession, normalized: string): stri
     return typeof value === "string" ? value : undefined;
   }
   return undefined;
+}
+
+function deleteLegacySourceIdEntry(session: ContractSession, key: string, expectedDocId?: string) {
+  const legacy = session.meta.get(sourceIdMapKey);
+  if (legacy instanceof Y.Map) {
+    if (expectedDocId === undefined || legacy.get(key) === expectedDocId) legacy.delete(key);
+  } else if (legacy && typeof legacy === "object") {
+    const obj = legacy as Record<string, unknown>;
+    if (Object.hasOwn(obj, key) && (expectedDocId === undefined || obj[key] === expectedDocId)) {
+      const next = { ...obj };
+      delete next[key];
+      session.meta.set(sourceIdMapKey, next);
+    }
+  }
 }
 
 /** Validates that a source_id is not already mapped to a different active page before any mutation occurs. */
@@ -134,8 +154,7 @@ export function recordSourceId(
   pageIndex?: { activePages: Map<string, Y.Map<any>>; byId: Map<string, Y.Map<any>> },
 ): string {
   const normalized = validateSourceIdAvailable(session, sourceId, docId, pageIndex?.activePages);
-  const map = sourceIdMap(session, true)!;
-  const existingDocId = map.get(normalized);
+  const existingDocId = lookupSourceIdOwner(session, normalized);
   if (existingDocId && existingDocId !== docId) {
     const staleEntry = pageIndex
       ? pageIndex.byId.get(existingDocId)
@@ -144,10 +163,16 @@ export function recordSourceId(
   }
   const entry = pageIndex?.byId.get(docId) ?? session.entry(docId, true);
   const previousSource = entry.get(sourceIdProp);
-  if (typeof previousSource === "string" && previousSource !== normalized && map.get(previousSource) === docId) {
-    map.delete(previousSource);
+  if (typeof previousSource === "string" && previousSource !== normalized) {
+    if (session.meta.get(sourceIdEntryKey(previousSource)) === docId) {
+      session.meta.delete(sourceIdEntryKey(previousSource));
+    }
+    deleteLegacySourceIdEntry(session, previousSource, docId);
   }
-  map.set(normalized, docId);
+  // Store each mapping as a flat key on the existing root meta Y.Map so concurrent first imports
+  // never race on creating a competing nested Y.Map under the same key.
+  session.meta.set(sourceIdEntryKey(normalized), docId);
+  deleteLegacySourceIdEntry(session, normalized);
   entry.set(sourceIdProp, normalized);
   return normalized;
 }
@@ -287,27 +312,21 @@ export function warnDualRelationNotSynced(column: Column, warnings: Warning[]) {
   }
 }
 
+function relationSlotIdentityKey(slot: RelationSlot): string {
+  if (slot.kind === "resolved") {
+    return !slot.direct_doc_id && slot.source_id ? `source:${slot.source_id}` : `direct:${slot.id}`;
+  }
+  return slot.direct_doc_id ? `direct:${slot.source_id}` : `source:${slot.source_id}`;
+}
+
 export function dedupeSlots(slots: RelationSlot[]): RelationSlot[] {
-  const seenResolved = new Set<string>();
-  const seenPendingSource = new Set<string>();
-  const seenPendingDirect = new Set<string>();
+  const seen = new Set<string>();
   const out: RelationSlot[] = [];
   for (const slot of slots) {
-    if (slot.kind === "resolved") {
-      if (seenResolved.has(slot.id)) continue;
-      seenResolved.add(slot.id);
-      if (slot.direct_doc_id) seenPendingDirect.add(slot.id);
-      else if (slot.source_id) seenPendingSource.add(slot.source_id);
-      out.push(slot);
-    } else if (slot.direct_doc_id) {
-      if (seenPendingDirect.has(slot.source_id)) continue;
-      seenPendingDirect.add(slot.source_id);
-      out.push(slot);
-    } else {
-      if (seenPendingSource.has(slot.source_id)) continue;
-      seenPendingSource.add(slot.source_id);
-      out.push(slot);
-    }
+    const key = relationSlotIdentityKey(slot);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(slot);
   }
   return out;
 }
@@ -331,10 +350,15 @@ export function writeRelationCell(
     row = new Y.Map();
     cells.set(rowId, row);
   }
-  const resolved = uniqueSlots
-    .filter((slot): slot is Extract<RelationSlot, { kind: "resolved" }> => slot.kind === "resolved")
-    .map((slot) => ({ id: slot.id }));
-  const deltas = relationDeltas(resolved.map((x) => x.id));
+  const resolvedIds = [
+    ...new Set(
+      uniqueSlots
+        .filter((slot): slot is Extract<RelationSlot, { kind: "resolved" }> => slot.kind === "resolved")
+        .map((slot) => slot.id),
+    ),
+  ];
+  const resolved = resolvedIds.map((id) => ({ id }));
+  const deltas = relationDeltas(resolvedIds);
   const cell = new Y.Map<any>();
   cell.set("columnId", column.id);
   row.set(column.id, cell);

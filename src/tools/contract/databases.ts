@@ -9,11 +9,11 @@ import { columnType, optionsFor, plain, propertyCodecs, type Column } from "../.
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
 import { repairDatabaseRelations } from "../../contract/relations.js";
 import {
-  asNativeFilterGroup,
   collectFilterReferences,
   collectNativeFilterReferences,
   compileFilter,
   compileSorts,
+  contractFilterMatchesNative,
 } from "../../contract/filters.js";
 import {
   buildView,
@@ -149,7 +149,23 @@ export function registerDatabaseTools(context: ContractContext) {
         const index = columns.findIndex((c) => c.id === key || c.name === key);
         if (index < 0) invalid(`Property "${key}" not found.`);
         const prev = columns[index],
-          promote = (patch as any)?.type === "title" && columnType(prev) !== "title";
+          requestedType = (patch as any)?.type,
+          promote = requestedType === "title" && columnType(prev) !== "title";
+        // Check saved view filters before columnFromInput rejects a type change so any refusal on a filtered
+        // property always names the saved view.
+        if (requestedType !== undefined && requestedType !== columnType(prev)) {
+          for (const view of (block.get("prop:views") as Y.Array<any>).toArray()) {
+            if (!(view instanceof Y.Map)) continue;
+            const viewName = String(view.get("name") ?? view.get("id") ?? "unnamed view");
+            const rawFilter = plain(view.get("filter"));
+            const rawContractFilter = plain(view.get("contractFilter"));
+            const active = contractFilterMatchesNative(rawContractFilter, rawFilter, old);
+            const refs = active ? collectFilterReferences(rawContractFilter, old) : collectNativeFilterReferences(rawFilter);
+            if (refs.colIds.has(prev.id)) {
+              invalid(`Cannot change the type of property "${prev.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+        }
         // Repair of a database the old tools built without a title: its rich-text column becomes the title in place.
         if (promote && columnType(prev) !== "rich_text")
           invalid(`Only a rich_text property can become the title. "${prev.name}" is ${columnType(prev) ?? prev.type}.`);
@@ -205,15 +221,7 @@ export function registerDatabaseTools(context: ContractContext) {
         const viewName = String(view.get("name") ?? view.get("id") ?? "unnamed view");
         const rawFilter = plain(view.get("filter"));
         const rawContractFilter = plain(view.get("contractFilter"));
-        let contractFilterActive = false;
-        if (rawContractFilter != null) {
-          try {
-            const prevNative = compileFilter(rawContractFilter, old).native();
-            contractFilterActive = same(rawFilter, asNativeFilterGroup(prevNative)) || same(rawFilter, prevNative);
-          } catch {
-            contractFilterActive = false;
-          }
-        }
+        const contractFilterActive = contractFilterMatchesNative(rawContractFilter, rawFilter, old);
         if (contractFilterActive) {
           const refs = collectFilterReferences(rawContractFilter, old);
           for (const col of removedCols) {

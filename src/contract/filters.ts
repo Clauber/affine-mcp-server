@@ -1,3 +1,4 @@
+import { isDeepStrictEqual as same } from "node:util";
 import { invalid } from "./errors.js";
 import { propertyCodecs, type ContractPropertyType, columnType, inputValue, optionsFor, plain, type Column } from "./properties.js";
 export type Filter = {
@@ -168,6 +169,65 @@ export function asNativeFilterGroup(node: any) {
   return node;
 }
 
+/**
+ * Compiles a contract filter using the base-commit (pre-AEK-416) option lookup order (`id || name` in array order)
+ * so views persisted before AEK-416 with an option name matching another option's ID are still recognized as
+ * contract-written filters rather than mistaken for UI edits.
+ */
+function compileLegacyNativeFilter(filter: Filter | undefined, columns: Column[], depth = 0): any {
+  if (!filter) return { type: "group", op: "and", conditions: [] };
+  if (filter.and || filter.or) {
+    const parts = filter.and ?? filter.or ?? [];
+    const compiled = parts.map((part) => compileLegacyNativeFilter(part, columns, depth + 1));
+    return {
+      type: "group",
+      op: filter.and ? "and" : "or",
+      conditions: compiled.filter((node) => node !== null),
+    };
+  }
+  const column = columns.find((c) => c.id === filter.property || c.name === filter.property);
+  if (!column) return null;
+  const type = columnType(column);
+  const condition = type ? filter[type] : null;
+  if (!type || !condition || typeof condition !== "object") return null;
+  const [op, want] = Object.entries(condition)[0] ?? [];
+  if (["select", "status", "multi_select", "people"].includes(type) && !["is_empty", "is_not_empty"].includes(op)) {
+    const opts = optionsFor(column);
+    const multi = type === "multi_select" || type === "people";
+    const legacyFind = (item: any) => opts.find((o) => o.id === item || o.name === item);
+    if (["equals", "does_not_equal", "contains", "does_not_contain"].includes(op)) {
+      const option = legacyFind(want);
+      const fn = multi
+        ? op === "contains" || op === "equals"
+          ? "containsOneOf"
+          : "doesNotContainOneOf"
+        : op === "equals"
+          ? "isOneOf"
+          : "isNotOneOf";
+      return {
+        type: "filter",
+        left: { type: "ref", name: column.id },
+        function: fn,
+        args: [{ type: "literal", value: [option?.id ?? want] }],
+      };
+    }
+  }
+  return compileFilter(filter, columns, depth).native();
+}
+
+/** True when storedNative matches the native filter compiled from contractFilter (current or base-commit encoding). */
+export function contractFilterMatchesNative(contractFilter: any, storedNative: any, columns: Column[]): boolean {
+  if (contractFilter === undefined || contractFilter === null) return false;
+  try {
+    const expected = compileFilter(contractFilter, columns).native();
+    if (same(storedNative, asNativeFilterGroup(expected)) || same(storedNative, expected)) return true;
+    const legacy = compileLegacyNativeFilter(contractFilter, columns);
+    return same(storedNative, asNativeFilterGroup(legacy)) || same(storedNative, legacy);
+  } catch {
+    return false;
+  }
+}
+
 function decodeNativeFilterInternal(rawNode: any, columns: Column[], depth = 0): DecodedNode {
   const node = plain(rawNode);
   if (!node || typeof node !== "object") return null;
@@ -331,11 +391,10 @@ export function collectFilterReferences(rawFilter: any, columns: Column[]): Filt
       if (op === "is_empty" || op === "is_not_empty") return;
       const items = Array.isArray(want) ? want : want == null ? [] : [want];
       for (const item of items) {
-        const match =
-          type === "people"
-            ? (opts.find((o) => o.id === item) ?? opts.find((o) => o.name === item))
-            : (opts.find((o) => o.name === item) ?? opts.find((o) => o.id === item));
-        if (match) addOpt(col.id, match.id);
+        // Record every option matching by name OR id so legacy filters with a name/ID collision stay protected.
+        for (const opt of opts) {
+          if (opt.name === item || opt.id === item) addOpt(col.id, opt.id);
+        }
       }
     }
   };

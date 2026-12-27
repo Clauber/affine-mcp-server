@@ -2032,17 +2032,171 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   });
   assert.equal(readSourceIdMap(session)[normalizeSourceId(releasedSrc)], rowCCreate.pages[0].id);
 
-  // Sol a36fd85 Finding 3: validateSourceIdAvailable performs a keyed Y.Map.get lookup (never iterates full map)!
-  const mapRef = session.meta.get("contract:notionIdMap");
-  const origEntries = mapRef.entries.bind(mapRef);
-  let mapFullScans = 0;
-  mapRef.entries = () => {
-    mapFullScans++;
-    return origEntries();
+  // Sol a36fd85 Finding 3: validateSourceIdAvailable performs a keyed Y.Map.get lookup (never iterates full meta)!
+  const origMetaEntries = session.meta.entries.bind(session.meta);
+  let metaFullScans = 0;
+  session.meta.entries = () => {
+    metaFullScans++;
+    return origMetaEntries();
   };
   validateSourceIdAvailable(session, "99999999-0000-4000-8000-000000000099");
-  mapRef.entries = origEntries;
-  assert.equal(mapFullScans, 0, "validateSourceIdAvailable must use keyed lookup, not full map copy");
+  session.meta.entries = origMetaEntries;
+  assert.equal(metaFullScans, 0, "validateSourceIdAvailable must use keyed lookup, not full meta scan");
+
+  // Sol abeff62 Finding 1: When { source_id: S } and { id: A } BOTH initially resolve to A,
+  // later remapping S -> B and restoring A must yield BOTH [B, A] (direct identity never lost in dedupeSlots)!
+  const sameInitSrc = "dede1111222233334444555566667777";
+  const sameInitA = "99999999-aaaa-4aaa-8aaa-999999999901";
+  const sameInitB = "99999999-aaaa-4aaa-8aaa-999999999902";
+  session.addPage(sameInitA, "SameInit A");
+  session.addPage(sameInitB, "SameInit B");
+  recordSourceId(session, sameInitSrc, sameInitA);
+  const sameInitRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-same-init");
+  attach(host.blocks, srcDb, sameInitRow);
+  setCell(
+    cells,
+    "src-row-same-init",
+    relCol,
+    encodeProperty([{ source_id: sameInitSrc }, { id: sameInitA }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  // Display renders single [A], while logical slots retain BOTH source:S and direct:A!
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-same-init", relCol), relCol).relation, [{ id: sameInitA }]);
+  // Trash A, remap S -> B, repair while A is trashed, restore A, repair again -> must link [B, A]!
+  session.entry(sameInitA).set("trash", true);
+  recordSourceId(session, sameInitSrc, sameInitB);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-same-init"]),
+  );
+  session.entry(sameInitA, true).set("trash", false);
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-same-init"]),
+  );
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-same-init", relCol), relCol).relation, [
+    { id: sameInitB },
+    { id: sameInitA },
+  ]);
+
+  // Sol abeff62 Finding 2: Concurrent first imports on two sessions forked from the exact same workspace snapshot
+  // merge via flat root meta keys without LWW clobber — BOTH source_id mappings survive!
+  {
+    const baseMeta = new Y.Doc();
+    baseMeta.getMap("meta").set("pages", new Y.Array());
+    const baseSnap = Y.encodeStateAsUpdate(baseMeta);
+    const makeFork = () => {
+      const d = new Y.Doc();
+      Y.applyUpdate(d, baseSnap);
+      const m = d.getMap("meta");
+      const ps = m.get("pages");
+      const sFork = {
+        workspaceId: ws,
+        meta: m,
+        ref: (id) => parseContractRef(id, ws),
+        pages: () => ps.toArray(),
+        entry: (docId) => ps.toArray().find((x) => x.get("id") === docId),
+        addPage(docId, title) {
+          ps.push([makeWorkspacePageEntry(docId, title)]);
+        },
+      };
+      return { doc: d, s: sFork };
+    };
+    const f1 = makeFork();
+    const f2 = makeFork();
+    const cDoc1 = "11111111-cccc-4ccc-8ccc-111111111101";
+    const cDoc2 = "11111111-cccc-4ccc-8ccc-111111111102";
+    const cSrc1 = "cafe1111222233334444555566660001";
+    const cSrc2 = "cafe1111222233334444555566660002";
+    f1.s.addPage(cDoc1, "Concurrent 1");
+    recordSourceId(f1.s, cSrc1, cDoc1);
+    f2.s.addPage(cDoc2, "Concurrent 2");
+    recordSourceId(f2.s, cSrc2, cDoc2);
+    const u1 = Y.encodeStateAsUpdate(f1.doc);
+    const u2 = Y.encodeStateAsUpdate(f2.doc);
+    Y.applyUpdate(f1.doc, u2);
+    Y.applyUpdate(f2.doc, u1);
+    for (const merged of [f1.s, f2.s]) {
+      assert.equal(resolveRelationTarget(merged, { source_id: cSrc1 }).id, cDoc1);
+      assert.equal(resolveRelationTarget(merged, { source_id: cSrc2 }).id, cDoc2);
+      assert.equal(readSourceIdMap(merged)[normalizeSourceId(cSrc1)], cDoc1);
+      assert.equal(readSourceIdMap(merged)[normalizeSourceId(cSrc2)], cDoc2);
+    }
+    baseMeta.destroy();
+    f1.doc.destroy();
+    f2.doc.destroy();
+  }
+
+  // Sol abeff62 Finding 3: Base-commit saved filter with option-name/option-ID collision preserves matching row AND refuses column rename!
+  {
+    const legCol = columnFromInput("Col", {
+      type: "select",
+      options: [
+        { id: "opt-b", name: "Beta" },
+        { id: "opt-a", name: "opt-b" },
+      ],
+    });
+    const legDb = newBlock("affine:database", { title: textValue("LegacyCollideDB"), columns: [titleCol, legCol], cells: {}, views: [] }, "leg-col-db");
+    attach(host.blocks, ensureNote(host.blocks), legDb);
+    const legDsId = session.format({ kind: "block", docId: hostId, blockId: "leg-col-db" }).id;
+    const legCells = legDb.get("prop:cells");
+    const rowOptA = "99999999-dddd-4ddd-8ddd-999999999901";
+    const rowOptB = "99999999-dddd-4ddd-8ddd-999999999902";
+    for (const [docId, rowId, title, optId] of [
+      [rowOptA, "leg-r1", "Row Named opt-b", "opt-a"],
+      [rowOptB, "leg-r2", "Row Beta", "opt-b"],
+    ]) {
+      session.addPage(docId, title);
+      const rb = newBlock("affine:paragraph", { type: "text", text: textValue("") }, rowId);
+      rb.set("prop:contractDocId", docId);
+      attach(host.blocks, legDb, rb);
+      session.entry(docId).set("contractParent", { data_source_id: legDsId });
+      session.entry(docId).set("contractRowId", rowId);
+      setCell(legCells, rowId, legCol, optId);
+    }
+    // Simulate exact base-commit saved view where optionsFor(c).find(o => o.id === v || o.name === v) picked "opt-b" natively
+    // while contractFilter holds { equals: "opt-b" } (matching Row Named opt-b)!
+    const legView = buildView(legDb, { name: "LegacyCollideView", type: "table" });
+    legView.set("contractFilter", yValue({ property: "Col", select: { equals: "opt-b" } }));
+    legView.set(
+      "filter",
+      yValue({ type: "filter", left: { type: "ref", name: legCol.id }, function: "isOneOf", args: [{ type: "literal", value: ["opt-b"] }] }),
+    );
+    legDb.get("prop:views").push([legView]);
+    const legViewId = session.format({ kind: "view", docId: hostId, blockId: "leg-col-db", viewId: legView.get("id") }).id;
+    assert.deepEqual((await runTool("affine_fetch_view", { view_id: legViewId })).filter, {
+      property: "Col",
+      select: { equals: "opt-b" },
+    });
+    assert.deepEqual(
+      (await runTool("affine_query_data_source", { view_id: legViewId })).results.map((r) => r.id),
+      [rowOptA],
+      "legacy collision filter must keep matching Row Named opt-b, not switch to Beta",
+    );
+    // Renaming Col must refuse naming LegacyCollideView (not bypass with view_filter_untouched)!
+    const legRenameRes = await runToolRaw("affine_update_data_source", {
+      data_source_id: legDsId,
+      update_properties: { Col: { name: "RenamedCol" } },
+    });
+    assert.equal(legRenameRes.isError, true);
+    assert.equal(legRenameRes.payload.code, "validation_error");
+    assert.ok(legRenameRes.payload.message.includes("LegacyCollideView"), legRenameRes.payload.message);
+
+    // Sol abeff62 Finding 4: Retyping a filtered column must name the saved view in validation_error and leave schema unchanged!
+    const legRetypeRes = await runToolRaw("affine_update_data_source", {
+      data_source_id: legDsId,
+      update_properties: { Col: { type: "rich_text" } },
+    });
+    assert.equal(legRetypeRes.isError, true);
+    assert.equal(legRetypeRes.payload.code, "validation_error");
+    assert.ok(legRetypeRes.payload.message.includes("LegacyCollideView"), legRetypeRes.payload.message);
+    assert.equal(columnsOf(legDb)[1].type, "select");
+  }
 
   // Legacy rich-text files column does NOT emit file_external_url_not_stored warning when writing external URLs!
   const legacyExtWarnings = [];

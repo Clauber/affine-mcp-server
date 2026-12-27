@@ -2,21 +2,22 @@ import { isDeepStrictEqual as same } from "node:util";
 import * as Y from "yjs";
 import { columnsOf, yValue } from "./schema.js";
 import { columnType, optionsFor, propertyCodecs, plain, type Column } from "./properties.js";
-import { asNativeFilterGroup, compileFilter, compileSorts, decodeNativeFilter, decodeNativeSorts } from "./filters.js";
+import {
+  asNativeFilterGroup,
+  compileFilter,
+  compileSorts,
+  contractFilterMatchesNative,
+  decodeNativeFilter,
+  decodeNativeSorts,
+} from "./filters.js";
 import { invalid, missing, type Warning } from "./errors.js";
 import type { ContractSession } from "../affine/contractSession.js";
 
 function effectiveFilter(raw: any, columns?: Column[]) {
   if (!columns) return raw.contractFilter ?? null;
   const storedNative = plain(raw.filter);
-  if (raw.contractFilter !== undefined && raw.contractFilter !== null) {
-    try {
-      const expectedNative = compileFilter(raw.contractFilter, columns).native();
-      if (same(storedNative, asNativeFilterGroup(expectedNative)) || same(storedNative, expectedNative))
-        return raw.contractFilter;
-    } catch {
-      // Schema changed or contractFilter is stale; decode the live native filter instead.
-    }
+  if (contractFilterMatchesNative(raw.contractFilter, storedNative, columns)) {
+    return raw.contractFilter;
   }
   return decodeNativeFilter(storedNative, columns);
 }

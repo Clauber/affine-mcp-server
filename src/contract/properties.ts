@@ -409,9 +409,14 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
             slots.push({ kind: "resolved", id: rawId, direct_doc_id: true });
           }
         }
-        const resolved = slots
-          .filter((slot): slot is Extract<RelationSlot, { kind: "resolved" }> => slot.kind === "resolved")
-          .map((slot) => ({ id: slot.id }));
+        const resolvedIds = [
+          ...new Set(
+            slots
+              .filter((slot): slot is Extract<RelationSlot, { kind: "resolved" }> => slot.kind === "resolved")
+              .map((slot) => slot.id),
+          ),
+        ];
+        const resolved = resolvedIds.map((id) => ({ id }));
         const hasPending = slots.some((slot) => slot.kind === "pending");
         if (
           ctx.warnings &&
@@ -456,15 +461,17 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
       ...(c.data.dualPropertyName ? { dual_property_name: c.data.dualPropertyName } : {}),
     }),
     store: (v: EncodedRelation | Array<{ id: string }>) => {
-      const resolved = Array.isArray(v) ? v : (v?.resolved ?? []);
+      const rawResolved = Array.isArray(v) ? v : (v?.resolved ?? []);
+      const resolvedIds = [...new Set(rawResolved.map((x: any) => x?.id).filter((id: any): id is string => typeof id === "string"))];
+      const resolved = resolvedIds.map((id) => ({ id }));
       const slots: RelationSlot[] = Array.isArray(v)
         ? resolved.map((x) => ({ kind: "resolved" as const, id: x.id, direct_doc_id: true }))
         : (v?.slots ?? []);
       const text = new Y.Text();
       const deltas: any[] = [];
-      resolved.forEach((x: any, idx: number) => {
+      resolvedIds.forEach((id: string, idx: number) => {
         if (idx > 0) deltas.push({ insert: ", " });
-        deltas.push({ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: x.id } } });
+        deltas.push({ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: id } } });
       });
       if (deltas.length) text.applyDelta(deltas);
       return {
