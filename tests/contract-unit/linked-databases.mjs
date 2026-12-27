@@ -1686,17 +1686,19 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   // Root empty native OR group still decodes to null (matching AFFiNE 0.27.5 isShow short-circuit)!
   assert.equal(decodeNativeFilter({ type: "group", op: "or", conditions: [] }, [titleCol, f2MixSel]), null);
 
-  // 14.3d: Real persisted-snapshot failure injection for affine_create_pages + linkRow
-  // (verifies ContractSession.save semantics: push doc FIRST, then saveMeta ONLY on push success!).
+  // 14.3d: Real persisted-snapshot failure injection for affine_create_pages + linkRow across all 3 failure cuts:
+  // Cut A (s.save(id) saveMeta fails), Cut B (linkRow DB doc push fails -> zero-orphan adopt-on-retry),
+  // Cut C (linkRow DB doc push succeeds, linkRow saveMeta fails -> mapping + row ALREADY persisted, repair succeeds, retry refuses duplicate!).
   {
     const persisted = new Map();
     const snap = (doc) => Y.encodeStateAsUpdate(doc);
-    const makePersistedSession = (failPushDocId) => {
+    const makePersistedSession = ({ failPushDocId = null, failMetaOnCall = null } = {}) => {
       const mDoc = new Y.Doc();
       if (persisted.has(ws)) Y.applyUpdate(mDoc, persisted.get(ws));
       const mMap = mDoc.getMap("meta");
       if (!mMap.get("pages")) mMap.set("pages", new Y.Array());
       const loadedMap = new Map();
+      let metaCalls = 0;
       const s2 = {
         workspaceId: ws,
         baseUrl: "http://127.0.0.1:3010",
@@ -1744,6 +1746,8 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
         },
         async saveMeta() {
           s2.writeAttempts++;
+          metaCalls++;
+          if (metaCalls === failMetaOnCall) throw new Error(`injected metadata push timeout on call #${metaCalls}`);
           persisted.set(ws, snap(mDoc));
         },
         close() {
@@ -1754,13 +1758,20 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       return s2;
     };
     const fwdHost = "66666666-ffff-4fff-8fff-666666666601";
-    const seed = makePersistedSession(null);
+    const refHost = "66666666-ffff-4fff-8fff-666666666602";
+    const seed = makePersistedSession();
     const { loaded: fwdL } = await seed.create("FwdHost", fwdHost);
     const tCol = columnFromInput("Name", { type: "title" });
     const fCol = columnFromInput("Related", { type: "relation", relation: { data_source_id: `${fwdHost}:fdb` } });
     const fDb = newBlock("affine:database", { title: textValue("FDB"), columns: [tCol, fCol], cells: {}, views: [] }, "fdb");
     attach(fwdL.blocks, ensureNote(fwdL.blocks), fDb);
     await seed.save(fwdHost);
+    const { loaded: refL } = await seed.create("RefHost", refHost);
+    const refTitle = columnFromInput("Title", { type: "title" });
+    const refLink = columnFromInput("Signals", { type: "relation", relation: { data_source_id: `${fwdHost}:fdb` } });
+    const refDb = newBlock("affine:database", { title: textValue("RefDB"), columns: [refTitle, refLink], cells: {}, views: [] }, "rdb");
+    attach(refL.blocks, ensureNote(refL.blocks), refDb);
+    await seed.save(refHost);
     seed.close();
 
     const runWith = async (sInst, toolName, args) => {
@@ -1774,30 +1785,101 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       }
     };
 
-    // Fail FORWARD database doc push during affine_create_pages -> zero rows, zero contractParent/contractRowId/source_id, clean retry!
-    const cut1Src = "7777777788889999aaaabbbbcccc0001";
-    const cut1 = makePersistedSession(fwdHost);
-    const cut1Res = await runWith(cut1, "affine_create_pages", {
+    // Cut A: s.save(id)'s workspace metadata push fails (#1) -> 0 rows, 0 mappings -> retry succeeds with 1 row & its mapping!
+    const cutASrc = "7777777788889999aaaabbbbcccc000a";
+    const cutA = makePersistedSession({ failMetaOnCall: 1 });
+    const cutARes = await runWith(cutA, "affine_create_pages", {
       parent: { data_source_id: `${fwdHost}:fdb` },
-      pages: [{ source_id: cut1Src, properties: { Name: { title: [{ text: { content: "Cut1 Row" } }] } } }],
+      pages: [{ source_id: cutASrc, properties: { Name: { title: [{ text: { content: "CutA Row" } }] } } }],
     });
-    assert.equal(cut1Res.isError, false, `cut1 must report partial_write cleanly: ${JSON.stringify(cut1Res.payload)}`);
-    assert.ok(cut1Res.payload.warnings?.some((w) => w.code === "partial_write"));
-    const cut1DocId = cut1Res.payload.pages[0].id;
-    cut1.close();
-    const afterCut1 = makePersistedSession(null);
-    const fDbAfter1 = await afterCut1.database(`${fwdHost}:fdb`);
-    assert.equal(fDbAfter1.block.get("sys:children").length, 0);
-    assert.equal(afterCut1.entry(cut1DocId)?.get("contractParent"), undefined, "failed row create must not persist contractParent");
-    assert.equal(afterCut1.entry(cut1DocId)?.get("contractRowId"), undefined, "failed row create must not persist contractRowId");
-    assert.equal(readSourceIdMap(afterCut1)[normalizeSourceId(cut1Src)], undefined);
-    const cut1Retry = await runWith(afterCut1, "affine_create_pages", {
+    assert.equal(cutARes.isError, false);
+    assert.ok(cutARes.payload.warnings?.some((w) => w.code === "partial_write"));
+    cutA.close();
+    const afterCutA = makePersistedSession();
+    assert.equal((await afterCutA.database(`${fwdHost}:fdb`)).block.get("sys:children").length, 0);
+    assert.equal(readSourceIdMap(afterCutA)[normalizeSourceId(cutASrc)], undefined);
+    const cutARetry = await runWith(afterCutA, "affine_create_pages", {
       parent: { data_source_id: `${fwdHost}:fdb` },
-      pages: [{ source_id: cut1Src, properties: { Name: { title: [{ text: { content: "Cut1 Row" } }] } } }],
+      pages: [{ source_id: cutASrc, properties: { Name: { title: [{ text: { content: "CutA Row" } }] } } }],
     });
-    assert.equal(cut1Retry.isError, false);
-    assert.equal(fDbAfter1.block.get("sys:children").length, 1);
-    afterCut1.close();
+    assert.equal(cutARetry.isError, false);
+    assert.equal((await afterCutA.database(`${fwdHost}:fdb`)).block.get("sys:children").length, 1);
+    assert.equal(readSourceIdMap(afterCutA)[normalizeSourceId(cutASrc)], cutARetry.payload.pages[0].id);
+    afterCutA.close();
+
+    // Cut B: s.save(id) succeeds, linkRow's DB doc push fails -> retry ADOPTS existing page+rowId (0 orphan pages, 1 new row, 1 mapping)!
+    const cutBSrc = "7777777788889999aaaabbbbcccc000b";
+    const cutB = makePersistedSession({ failPushDocId: fwdHost });
+    const cutBRes = await runWith(cutB, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{ source_id: cutBSrc, properties: { Name: { title: [{ text: { content: "CutB Row" } }] } } }],
+    });
+    assert.equal(cutBRes.isError, false);
+    assert.ok(cutBRes.payload.warnings?.some((w) => w.code === "partial_write"));
+    const cutBDocId = cutBRes.payload.pages[0].id;
+    cutB.close();
+    const afterCutB = makePersistedSession();
+    const pagesBeforeCutBRetry = afterCutB.pages().length;
+    assert.equal((await afterCutB.database(`${fwdHost}:fdb`)).block.get("sys:children").length, 1);
+    assert.equal(readSourceIdMap(afterCutB)[normalizeSourceId(cutBSrc)], cutBDocId);
+    const cutBRetry = await runWith(afterCutB, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{ source_id: cutBSrc, properties: { Name: { title: [{ text: { content: "CutB Row" } }] } } }],
+    });
+    assert.equal(cutBRetry.isError, false);
+    assert.equal(cutBRetry.payload.pages[0].id, cutBDocId, "retry after Cut B must adopt the unlinked page instead of creating an orphan");
+    assert.equal(afterCutB.pages().length, pagesBeforeCutBRetry, "adopt-on-retry must create zero orphaned pages");
+    assert.equal((await afterCutB.database(`${fwdHost}:fdb`)).block.get("sys:children").length, 2);
+    assert.equal(readSourceIdMap(afterCutB)[normalizeSourceId(cutBSrc)], cutBDocId);
+    afterCutB.close();
+
+    // Cut C (AEK-416 Blocker #1): DB doc push succeeds, then linkRow's workspace metadata push (#2) times out!
+    // Pre-seed a pending relation in RefDB pointing to cutCSrc (late Research Evidence & Signals target).
+    const cutCSrc = "7777777788889999aaaabbbbcccc000c";
+    const seedPending = makePersistedSession();
+    const pendRes = await runWith(seedPending, "affine_create_pages", {
+      parent: { data_source_id: `${refHost}:rdb` },
+      pages: [{ source_id: "7777777788889999aaaabbbbcccc0099", properties: { Title: { title: [{ text: { content: "Waiter" } }] }, Signals: { relation: [{ source_id: cutCSrc }] } } }],
+    });
+    assert.equal(pendRes.isError, false);
+    assert.ok(pendRes.payload.warnings?.some((w) => w.code === "relation_target_missing"));
+    seedPending.close();
+
+    const cutC = makePersistedSession({ failMetaOnCall: 2 });
+    const cutCRes = await runWith(cutC, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{ source_id: cutCSrc, properties: { Name: { title: [{ text: { content: "CutC Late Signal" } }] } } }],
+    });
+    assert.equal(cutCRes.isError, false);
+    assert.ok(cutCRes.payload.warnings?.some((w) => w.code === "partial_write"));
+    const cutCDocId = cutCRes.payload.pages[0].id;
+    cutC.close();
+
+    // Fresh session MUST ALREADY see BOTH the persisted row AND its source_id mapping, repair_relations MUST resolve it,
+    // and retrying the exact same affine_create_pages call MUST refuse to create a duplicate row!
+    const afterCutC = makePersistedSession();
+    const fDbAfterC = await afterCutC.database(`${fwdHost}:fdb`);
+    assert.equal(fDbAfterC.block.get("sys:children").length, 3, "Cut C row must be persisted once");
+    assert.equal(readSourceIdMap(afterCutC)[normalizeSourceId(cutCSrc)], cutCDocId, "Cut C source_id mapping must already be persisted (AC1)");
+    assert.deepEqual(afterCutC.entry(cutCDocId)?.get("contractParent"), { data_source_id: `${fwdHost}:fdb` });
+    assert.ok(typeof afterCutC.entry(cutCDocId)?.get("contractRowId") === "string");
+    const repairAfterC = await runWith(afterCutC, "affine_update_data_source", {
+      data_source_id: `${refHost}:rdb`,
+      repair_relations: true,
+    });
+    assert.equal(repairAfterC.isError, false);
+    assert.equal(repairAfterC.payload.repaired_rows, 1, "repair_relations must immediately resolve Cut C target (AC2)");
+    assert.equal(repairAfterC.payload.resolved_links, 1);
+    assert.deepEqual(repairAfterC.payload.remaining_missing, []);
+    const cutCRetry = await runWith(afterCutC, "affine_create_pages", {
+      parent: { data_source_id: `${fwdHost}:fdb` },
+      pages: [{ source_id: cutCSrc, properties: { Name: { title: [{ text: { content: "CutC Late Signal" } }] } } }],
+    });
+    assert.equal(cutCRetry.isError, true, "retrying same affine_create_pages after Cut C must refuse duplicate row");
+    assert.equal(cutCRetry.payload.code, "validation_error");
+    assert.equal(fDbAfterC.block.get("sys:children").length, 3, "no duplicate row may be created on retry");
+    assert.equal(readSourceIdMap(afterCutC)[normalizeSourceId(cutCSrc)], cutCDocId);
+    afterCutC.close();
   }
 
   // 14.3c (Sol review Finding 3): Attachment order keys must be valid fractional-indexing 3.2.0 keys ("a0", "a1", ..., "az", "b00")

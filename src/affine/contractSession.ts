@@ -32,7 +32,7 @@ export function textValue(value: string) {
 }
 // Detached Y.Maps cannot read sys:id until attach integrates them into the document.
 const blockIds = new WeakMap<Y.Map<any>, string>();
-export function newBlock(flavour: string, props: Record<string, any> = {}, id = randomUUID()): Y.Map<any> {
+export function newBlock(flavour: string, props: Record<string, any> = {}, id: string = randomUUID()): Y.Map<any> {
   const b = new Y.Map<any>();
   blockIds.set(b, id);
   b.set("sys:id", id);

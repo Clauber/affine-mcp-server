@@ -1,5 +1,5 @@
 import { pageIsTrashed } from "../affine/metadata.js";
-import { trashKey } from "./keys.js";
+import { trashKey, sourceIdProp } from "./keys.js";
 import * as Y from "yjs";
 import {
   attach,
@@ -23,7 +23,7 @@ import {
 } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
 import { droppedState, nativeSnapshot } from "./nativeState.js";
-import { recordSourceId, warnDualRelationNotSynced } from "./relations.js";
+import { lookupSourceIdOwner, normalizeSourceId, recordSourceId, warnDualRelationNotSynced } from "./relations.js";
 import { isDeepStrictEqual as same } from "node:util";
 export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
   const row = cells?.get(rowId),
@@ -104,17 +104,19 @@ export async function linkRow(
   encoded: Record<string, any>,
   warnings: Warning[] = [],
   sourceId?: string,
+  existingRowId?: string,
 ) {
   const { ref, loaded, block } = await session.database(input),
     columns = columnsOf(block),
     title = columns.find((c) => columnType(c) === "title")!;
-  const row = newBlock("affine:paragraph", { type: "text", text: textValue("") });
+  const row = newBlock("affine:paragraph", { type: "text", text: textValue("") }, existingRowId);
   const rowId = attach(loaded.blocks, block, row);
   (row.get("prop:text") as Y.Text).applyDelta([
     { insert: " ", attributes: { reference: { type: "LinkedPage", pageId: docId } } },
   ]);
   row.set("prop:contractDocId", docId);
   const cells = block.get("prop:cells") as Y.Map<any>;
+  if (existingRowId) cells.delete(existingRowId);
   const uniqueNumber = Number(block.get("prop:contractUniqueCounter") ?? 0) + 1;
   block.set("prop:contractUniqueCounter", uniqueNumber);
   for (const c of columns) {
@@ -128,14 +130,20 @@ export async function linkRow(
       }
     }
   }
-  // Stage metadata mutations immediately before saving ref.docId so ContractSession.save(ref.docId)
-  // only flushes contractParent, contractRowId, and source_id to workspace metadata if the database
-  // doc push itself succeeds.
-  if (encoded[title.id]) session.entry(docId).set("title", richText(encoded[title.id]));
+  const entry = session.entry(docId);
   const dbId = session.format({ kind: "block", docId: ref.docId, blockId: ref.blockId }).id;
-  session.entry(docId).set("contractParent", { data_source_id: dbId });
-  session.entry(docId).set("contractRowId", rowId);
-  if (sourceId !== undefined) recordSourceId(session, sourceId, docId);
+  if (encoded[title.id]) {
+    const nextTitle = richText(encoded[title.id]);
+    if (entry.get("title") !== nextTitle) entry.set("title", nextTitle);
+  }
+  if (entry.get("contractParent")?.data_source_id !== dbId) entry.set("contractParent", { data_source_id: dbId });
+  if (entry.get("contractRowId") !== rowId) entry.set("contractRowId", rowId);
+  if (sourceId !== undefined) {
+    const normalized = normalizeSourceId(sourceId);
+    if (entry.get(sourceIdProp) !== normalized || lookupSourceIdOwner(session, normalized) !== docId) {
+      recordSourceId(session, sourceId, docId);
+    }
+  }
   await session.save(ref.docId);
 }
 

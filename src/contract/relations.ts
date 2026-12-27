@@ -99,7 +99,7 @@ export function readSourceIdMap(session: ContractSession): Record<string, string
   return out;
 }
 
-function lookupSourceIdOwner(session: ContractSession, normalized: string): string | undefined {
+export function lookupSourceIdOwner(session: ContractSession, normalized: string): string | undefined {
   const direct = session.meta.get(sourceIdEntryKey(normalized));
   if (typeof direct === "string") return direct;
   const raw = session.meta.get(sourceIdMapKey);
