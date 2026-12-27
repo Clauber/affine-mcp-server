@@ -96,11 +96,16 @@ export function readSourceIdMap(session: ContractSession): Record<string, string
 }
 
 /** Validates that a source_id is not already mapped to a different active page before any mutation occurs. */
-export function validateSourceIdAvailable(session: ContractSession, sourceId: string, allowedDocId?: string): string {
+export function validateSourceIdAvailable(
+  session: ContractSession,
+  sourceId: string,
+  allowedDocId?: string,
+  activePagesCache?: Map<string, Y.Map<any>>,
+): string {
   const normalized = normalizeSourceId(sourceId);
   const existingDocId = readSourceIdMap(session)[normalized];
   if (existingDocId && existingDocId !== allowedDocId) {
-    const activePages = activePageMap(session);
+    const activePages = activePagesCache ?? activePageMap(session);
     if (activePages.has(existingDocId)) {
       invalid(`Source ID "${normalized}" is already mapped to active page "${existingDocId}".`);
     }
@@ -108,15 +113,22 @@ export function validateSourceIdAvailable(session: ContractSession, sourceId: st
   return normalized;
 }
 
-export function recordSourceId(session: ContractSession, sourceId: string, docId: string): string {
-  const normalized = validateSourceIdAvailable(session, sourceId, docId);
+export function recordSourceId(
+  session: ContractSession,
+  sourceId: string,
+  docId: string,
+  pageIndex?: { activePages: Map<string, Y.Map<any>>; byId: Map<string, Y.Map<any>> },
+): string {
+  const normalized = validateSourceIdAvailable(session, sourceId, docId, pageIndex?.activePages);
   const map = sourceIdMap(session, true)!;
   const existingDocId = map.get(normalized);
   if (existingDocId && existingDocId !== docId) {
-    const staleEntry = session.pages().find((p) => p.get("id") === existingDocId);
+    const staleEntry = pageIndex
+      ? pageIndex.byId.get(existingDocId)
+      : session.pages().find((p) => p.get("id") === existingDocId);
     if (staleEntry && staleEntry.get(sourceIdProp) === normalized) staleEntry.delete(sourceIdProp);
   }
-  const entry = session.entry(docId, true);
+  const entry = pageIndex?.byId.get(docId) ?? session.entry(docId, true);
   const previousSource = entry.get(sourceIdProp);
   if (typeof previousSource === "string" && previousSource !== normalized && map.get(previousSource) === docId) {
     map.delete(previousSource);
@@ -163,18 +175,15 @@ export function resolveRelationTarget(
           ? input.id
           : invalid("Relation items require an id or source_id.");
   const normalized = normalizeSourceId(raw);
-  const mappedDocId = map[normalized] ?? map[raw.trim()];
-  if (mappedDocId && activePages.has(mappedDocId)) {
-    return { kind: "resolved", id: mappedDocId, source_id: normalized, via_map: true };
-  }
   if (!explicitSource) {
-    // Check if the input directly names an existing AFFiNE page (accepting URLs or 32-hex).
+    // Prefer direct AFFiNE page identity (active or trashed) over source_id map lookups
+    // so an explicit { id: pageId } always binds to that AFFiNE page even if a Notion source_id collides.
     let directDocId = raw.trim();
     try {
       const ref = session.ref(directDocId);
       if (ref.kind === "page") directDocId = ref.docId;
     } catch {
-      // Not an AFFiNE ref; treat as unmigrated source ID below.
+      // Not an AFFiNE ref; fall through to source_id map below.
     }
     if (activePages.has(directDocId)) {
       const pageSource = activePages.get(directDocId)!.get(sourceIdProp);
@@ -190,6 +199,10 @@ export function resolveRelationTarget(
     if (allPageIds.has(directDocId)) {
       return { kind: "pending", source_id: directDocId, direct_doc_id: true };
     }
+  }
+  const mappedDocId = map[normalized] ?? map[raw.trim()];
+  if (mappedDocId && activePages.has(mappedDocId)) {
+    return { kind: "resolved", id: mappedDocId, source_id: normalized, via_map: true };
   }
   return { kind: "pending", source_id: normalized };
 }
@@ -387,6 +400,8 @@ export async function repairDatabaseRelations(
     if (!rowEntry || pageIsTrashed(rowEntry)) continue;
     const curParent = rowEntry.get("contractParent");
     if (curParent !== undefined && curParent?.data_source_id !== dbFormattedId) continue;
+    const missingRowMeta = curParent === undefined || rowEntry.get("contractRowId") === undefined;
+    if (!missingRowMeta) continue;
     let restored = false;
     if (curParent === undefined) {
       rowEntry.set("contractParent", { data_source_id: dbFormattedId });
@@ -400,7 +415,7 @@ export async function repairDatabaseRelations(
     if (typeof rowSourceId === "string" && rowEntry.get(sourceIdProp) === undefined) {
       const existingOwner = fullMap[rowSourceId];
       if (!existingOwner || existingOwner === rowDocId || !activePages.has(existingOwner)) {
-        recordSourceId(session, rowSourceId, rowDocId);
+        recordSourceId(session, rowSourceId, rowDocId, { activePages, byId: pagesById });
         fullMap[rowSourceId] = rowDocId;
         restored = true;
       }

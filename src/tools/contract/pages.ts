@@ -236,7 +236,14 @@ export function registerPageTools(context: ContractContext) {
         if (typeof rSrc === "string" && typeof rDocId === "string") {
           const rEntry = pagesById.get(rDocId);
           const entrySrc = rEntry?.get(sourceIdProp);
-          if ((!rEntry || !pageIsTrashed(rEntry)) && (entrySrc === undefined || entrySrc === rSrc)) {
+          // Only treat prop:contractSourceId as an active uncommitted row claim when workspace row metadata
+          // never committed (contractParent or contractRowId missing), so legitimately released source IDs
+          // on trashed/reassigned/restored rows are never reclaimed from a stale row stamp.
+          const uncommittedRowMeta =
+            !rEntry ||
+            (!pageIsTrashed(rEntry) &&
+              (rEntry.get("contractParent") === undefined || rEntry.get("contractRowId") === undefined));
+          if (uncommittedRowMeta && entrySrc === undefined) {
             dbRowSourceIds.set(rSrc, rDocId);
           }
         }

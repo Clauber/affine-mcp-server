@@ -519,10 +519,12 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
             const mime = explicitMime || info.mime || inferMime(name);
             return { ref: `file://${info.key}`, key: info.key, name, ...(mime ? { mime } : {}) };
           }
-          ctx.warnings?.push({
-            code: "file_external_url_not_stored",
-            message: `Property "${c.name}" has external URL "${source}", which AFFiNE's Attachment column cannot store as a workspace blob. Upload the file first to store it natively.`,
-          });
+          if (c.type !== "rich-text") {
+            ctx.warnings?.push({
+              code: "file_external_url_not_stored",
+              message: `Property "${c.name}" has external URL "${source}", which AFFiNE's Attachment column cannot store as a workspace blob. Upload the file first to store it natively.`,
+            });
+          }
           const urlName = explicitName || source.split("/").pop()?.split("?")[0] || "file";
           return { ref: source, name: urlName, ...(explicitMime ? { mime: explicitMime } : {}) };
         });

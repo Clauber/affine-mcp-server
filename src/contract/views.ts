@@ -2,7 +2,7 @@ import { isDeepStrictEqual as same } from "node:util";
 import * as Y from "yjs";
 import { columnsOf, yValue } from "./schema.js";
 import { columnType, optionsFor, propertyCodecs, plain, type Column } from "./properties.js";
-import { compileFilter, compileSorts, decodeNativeFilter, decodeNativeSorts } from "./filters.js";
+import { asNativeFilterGroup, compileFilter, compileSorts, decodeNativeFilter, decodeNativeSorts } from "./filters.js";
 import { invalid, missing, type Warning } from "./errors.js";
 import type { ContractSession } from "../affine/contractSession.js";
 
@@ -11,8 +11,9 @@ function effectiveFilter(raw: any, columns?: Column[]) {
   const storedNative = plain(raw.filter);
   if (raw.contractFilter !== undefined && raw.contractFilter !== null) {
     try {
-      const compiled = compileFilter(raw.contractFilter, columns);
-      if (same(storedNative, compiled.native())) return raw.contractFilter;
+      const expectedNative = compileFilter(raw.contractFilter, columns).native();
+      if (same(storedNative, asNativeFilterGroup(expectedNative)) || same(storedNative, expectedNative))
+        return raw.contractFilter;
     } catch {
       // Schema changed or contractFilter is stale; decode the live native filter instead.
     }
@@ -206,7 +207,7 @@ export function buildView(block: Y.Map<any>, input: any, id: string = crypto.ran
     name: input.name,
     mode: input.type === "board" ? "kanban" : "table",
     columns: viewColumns,
-    filter: filter.native(),
+    filter: asNativeFilterGroup(filter.native()),
     sort: sorts.native(),
     groupBy: group
       ? { type: "groupBy", columnId: group.column.id, name: group.column.type, sort: { desc: group.desc }, hideEmpty: group.hideEmpty }

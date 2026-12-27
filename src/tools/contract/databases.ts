@@ -8,7 +8,7 @@ import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from ".
 import { columnType, optionsFor, plain, propertyCodecs, type Column } from "../../contract/properties.js";
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
 import { repairDatabaseRelations } from "../../contract/relations.js";
-import { compileFilter, compileSorts, migrateContractFilter, pruneNativeFilter } from "../../contract/filters.js";
+import { asNativeFilterGroup, compileFilter, compileSorts, migrateContractFilter, pruneNativeFilter } from "../../contract/filters.js";
 import {
   buildView,
   viewResult,
@@ -241,7 +241,8 @@ export function registerDatabaseTools(context: ContractContext) {
         let contractFilterActive = false;
         if (rawContractFilter != null) {
           try {
-            contractFilterActive = same(rawFilter, compileFilter(rawContractFilter, old).native());
+            const prevNative = compileFilter(rawContractFilter, old).native();
+            contractFilterActive = same(rawFilter, asNativeFilterGroup(prevNative)) || same(rawFilter, prevNative);
           } catch {
             contractFilterActive = false;
           }
@@ -249,7 +250,7 @@ export function registerDatabaseTools(context: ContractContext) {
         if (contractFilterActive) {
           const nextContract = migrateContractFilter(rawContractFilter, old, columns);
           const nextNative = nextContract
-            ? compileFilter(nextContract, columns).native()
+            ? asNativeFilterGroup(compileFilter(nextContract, columns).native())
             : { type: "group", op: "and", conditions: [] };
           if (!same(nextContract, rawContractFilter)) {
             view.set("contractFilter", nextContract ? yValue(nextContract) : null);

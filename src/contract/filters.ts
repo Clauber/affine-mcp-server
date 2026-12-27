@@ -90,6 +90,11 @@ export function compileFilter(filter: Filter | undefined, columns: Column[], dep
         if (depth === 0 && nonNativeProperties.length > 0) {
           return { type: "group", op: "and", conditions: [] };
         }
+        // AFFiNE 0.27.5 isShow() skips evalFilter when top-level filter.conditions.length === 0,
+        // so encode top-level { or: [] } as a nested empty OR inside AND so AFFiNE UI also matches 0 rows.
+        if (depth === 0 && !conjunction && compiled.length === 0) {
+          return { type: "group", op: "and", conditions: [{ type: "group", op: "or", conditions: [] }] };
+        }
         return {
           type: "group",
           op: conjunction ? "and" : "or",
@@ -161,24 +166,33 @@ const TAUTOLOGY = Symbol("filter_tautology");
 const OMIT = Symbol("filter_omit");
 type DecodedNode = Filter | typeof TAUTOLOGY | typeof OMIT | null;
 
-function decodeNativeFilterInternal(rawNode: any, columns: Column[]): DecodedNode {
+/** Wraps a bare native filter predicate in an AFFiNE FilterGroup so view.filter.conditions always exists. */
+export function asNativeFilterGroup(node: any) {
+  if (!node || typeof node !== "object") return { type: "group", op: "and", conditions: [] };
+  if (node.type === "filter") return { type: "group", op: "and", conditions: [node] };
+  return node;
+}
+
+function decodeNativeFilterInternal(rawNode: any, columns: Column[], depth = 0): DecodedNode {
   const node = plain(rawNode);
   if (!node || typeof node !== "object") return null;
   if (node.type === "group") {
     const groupKey = node.op === "or" ? "or" : "and";
     const rawConditions = Array.isArray(node.conditions) ? node.conditions : [];
-    if (!rawConditions.length) return TAUTOLOGY;
+    // AFFiNE 0.27.5 isShow() short-circuits an empty root group to true, whereas evalFilter()
+    // evaluates nested groups via conditions.every() (and -> true) and conditions.some() (or -> false).
+    if (!rawConditions.length) return depth > 0 && groupKey === "or" ? { or: [] } : TAUTOLOGY;
     const conditions: Filter[] = [];
     let sawTautology = false;
     for (const rawChild of rawConditions) {
-      const child = decodeNativeFilterInternal(rawChild, columns);
+      const child = decodeNativeFilterInternal(rawChild, columns, depth + 1);
       if (child === TAUTOLOGY) {
         if (groupKey === "or") return TAUTOLOGY;
         sawTautology = true;
         continue;
       }
       if (child === OMIT || child === null) continue;
-      if (Array.isArray(child[groupKey])) conditions.push(...child[groupKey]!);
+      if (Array.isArray(child[groupKey]) && child[groupKey]!.length > 0) conditions.push(...child[groupKey]!);
       else conditions.push(child);
     }
     if (!conditions.length) return sawTautology ? TAUTOLOGY : OMIT;
@@ -329,7 +343,9 @@ export function pruneNativeFilter(rawNode: any, columns: Column[]): any {
     return p;
   };
   const result = pruneNode(rawNode);
-  return result === TAUTOLOGY || result === OMIT ? { type: "group", op: "and", conditions: [] } : result;
+  return result === TAUTOLOGY || result === OMIT
+    ? { type: "group", op: "and", conditions: [] }
+    : asNativeFilterGroup(result);
 }
 
 /** Migrates a stored contractFilter across schema edits (option renames/deletions and column renames/removals) losslessly. */
