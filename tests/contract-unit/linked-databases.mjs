@@ -1436,6 +1436,191 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.equal(r12Retry.repairedRows, 1);
   assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r12-b", backCol), backCol).relation, [{ id: r12DocS }]);
   assert.deepEqual(decodeProperty(readCell(tCells, "target-row-r12-a", backCol), backCol).relation, []);
+
+  // 13. Manual group_by order (`sort: "manual"`, `order: [...]`, `hide_empty: true`, `mergeGroupProperties`, `resetGroupPropertiesOrder`)
+  const { mergeGroupProperties, resetGroupPropertiesOrder } = await import("../../dist/contract/views.js");
+  const { plain } = await import("../../dist/contract/properties.js");
+  const { ContractSession } = await import("../../dist/affine/contractSession.js");
+  const { registerDatabaseTools } = await import("../../dist/tools/contract/databases.js");
+  const { registerReadTools } = await import("../../dist/tools/contract/read.js");
+  const bsCol = columnFromInput("Brief Status", {
+    type: "select",
+    options: [
+      { name: "Idea", color: "red" },
+      { name: "Upcoming", color: "blue" },
+      { name: "Briefing Shared", color: "yellow" },
+      { name: "Creatives Made", color: "purple" },
+      { name: "Needs Review", color: "orange" },
+      { name: "Approved", color: "green" },
+      { name: "Archived", color: "pink" },
+    ],
+  });
+  const cbDb = newBlock("affine:database", { title: textValue("Creative Briefs"), columns: [titleCol, bsCol], cells: {}, views: [] }, "cb-manual-db");
+  attach(host.blocks, ensureNote(host.blocks), cbDb);
+  const manualOrder = ["Idea", "Upcoming", "Briefing Shared", "Creatives Made", "Needs Review", "Approved", "Archived", null];
+  const manualView = buildView(cbDb, {
+    name: "In Progress",
+    type: "table",
+    group_by: { property: "Brief Status", hide_empty: true, sort: "manual", order: manualOrder },
+  });
+  cbDb.get("prop:views").push([manualView]);
+  const manualFetched = viewResult(session, hostId, "cb-manual-db", manualView, cbDb);
+  assert.deepEqual(manualFetched.group_by, {
+    property: bsCol.id,
+    hide_empty: true,
+    sort: "manual",
+    order: manualOrder,
+  });
+  assert.equal(manualView.get("groupProperties").length, 8);
+  assert.equal(manualView.get("groupProperties").get(7).get("key"), "Ungroups");
+  assert.equal(manualView.get("groupBy").get("hideEmpty"), true);
+  assert.equal(manualView.get("groupBy").get("sort").get("desc"), false);
+
+  // Unknown option, duplicate entry, empty order, or non-manual sort + order must reject cleanly
+  for (const badGroupBy of [
+    { property: "Brief Status", order: ["NoSuch"] },
+    { property: "Brief Status", order: ["Idea", "Idea"] },
+    { property: "Brief Status", order: [] },
+    { property: "Brief Status", sort: "descending", order: ["Idea"] },
+    { property: "Brief Status", sort: "ascending", order: ["Idea"] },
+  ]) {
+    assert.throws(
+      () => buildView(cbDb, { name: "Bad", type: "table", group_by: badGroupBy }),
+      (e) => e.code === "validation_error",
+    );
+  }
+
+  // Option literally named "Ungroups" must not collide with `null` (which maps to AFFiNE's reserved "Ungroups" key)
+  const ungroupsCol = columnFromInput("Bucket", {
+    type: "select",
+    options: [{ name: "Ungroups", color: "gray" }, { name: "Alpha", color: "blue" }],
+  });
+  const ungroupsOptId = ungroupsCol.data.options[0].id;
+  const ungroupsDb = newBlock("affine:database", { title: textValue("Buckets"), columns: [titleCol, ungroupsCol], cells: {}, views: [] }, "ug-db");
+  attach(host.blocks, ensureNote(host.blocks), ungroupsDb);
+  const ugView = buildView(ungroupsDb, {
+    name: "Manual Buckets",
+    type: "table",
+    group_by: { property: "Bucket", sort: "manual", order: ["Ungroups", "Alpha", null] },
+  });
+  ungroupsDb.get("prop:views").push([ugView]);
+  assert.deepEqual(
+    plain(ugView.get("groupProperties")).map((g) => g.key),
+    [ungroupsOptId, ungroupsCol.data.options[1].id, "Ungroups"],
+  );
+  assert.deepEqual(viewResult(session, hostId, "ug-db", ugView, ungroupsDb).group_by.order, ["Ungroups", "Alpha", null]);
+
+  // mergeGroupProperties preserves existing hidden groups and manuallyCardSort while dropping pure-order tail entries
+  const ideaId = bsCol.data.options.find((o) => o.value === "Idea").id;
+  const upcomingId = bsCol.data.options.find((o) => o.value === "Upcoming").id;
+  const approvedId = bsCol.data.options.find((o) => o.value === "Approved").id;
+  const mergedProps = mergeGroupProperties(
+    [
+      { key: approvedId, hide: true, manuallyCardSort: ["r1", "r2"] },
+      { key: upcomingId, hide: false, manuallyCardSort: [] },
+      { key: "hidden-extra", hide: true, manuallyCardSort: [] },
+    ],
+    [
+      { key: ideaId, hide: false, manuallyCardSort: [] },
+      { key: approvedId, hide: false, manuallyCardSort: [] },
+    ],
+  );
+  assert.deepEqual(mergedProps, [
+    { key: ideaId, hide: false, manuallyCardSort: [] },
+    { key: approvedId, hide: true, manuallyCardSort: ["r1", "r2"] },
+    { key: "hidden-extra", hide: true, manuallyCardSort: [] },
+  ]);
+
+  // resetGroupPropertiesOrder drops pure-order entries and restores schema order for retained stateful entries
+  assert.deepEqual(
+    resetGroupPropertiesOrder(
+      [
+        { key: approvedId, hide: false, manuallyCardSort: ["r1"] },
+        { key: upcomingId, hide: false, manuallyCardSort: [] },
+        { key: ideaId, hide: true, manuallyCardSort: [] },
+        { key: "Ungroups", hide: true, manuallyCardSort: [] },
+      ],
+      [titleCol, bsCol],
+      bsCol.id,
+    ),
+    [
+      { key: "Ungroups", hide: true, manuallyCardSort: [] },
+      { key: ideaId, hide: true, manuallyCardSort: [] },
+      { key: approvedId, hide: false, manuallyCardSort: ["r1"] },
+    ],
+  );
+
+  // End-to-end affine_update_view transitions: preserve custom order on sort:"manual" without order,
+  // omit order when switching to sort:"descending" (so viewResult round-trips cleanly), and clear pure-order entries on sort:"ascending"
+  const registered = new Map();
+  const toolCtx = {
+    server: {
+      registerTool(name, _config, handler) {
+        registered.set(name, handler);
+      },
+    },
+    workspaceId: session.workspaceId,
+    uploads: { resolve: (v) => v, resolveInfo: () => null },
+  };
+  registerDatabaseTools(toolCtx);
+  registerReadTools(toolCtx);
+  session.close = () => {};
+  const runTool = async (name, args) => {
+    const prevOpen = ContractSession.open;
+    ContractSession.open = async () => session;
+    try {
+      const res = await registered.get(name)(args);
+      assert.equal(res.isError, undefined, `${name} failed: ${res.content?.[0]?.text}`);
+      return res.structuredContent ?? JSON.parse(res.content[0].text);
+    } finally {
+      ContractSession.open = prevOpen;
+    }
+  };
+  const manualViewId = session.format({ kind: "view", docId: hostId, blockId: "cb-manual-db", viewId: manualView.get("id") }).id;
+  // Reorder to ["Approved", "Idea"]
+  await runTool("affine_update_view", {
+    view_id: manualViewId,
+    group_by: { property: "Brief Status", hide_empty: true, sort: "manual", order: ["Approved", "Idea"] },
+  });
+  let fetchedV = await runTool("affine_fetch_view", { view_id: manualViewId });
+  assert.deepEqual(fetchedV.group_by, { property: bsCol.id, hide_empty: true, sort: "manual", order: ["Approved", "Idea"] });
+  // Updating sort:"manual" without order on the same property must NOT clobber ["Approved", "Idea"]!
+  await runTool("affine_update_view", {
+    view_id: manualViewId,
+    group_by: { property: "Brief Status", hide_empty: false, sort: "manual" },
+  });
+  fetchedV = await runTool("affine_fetch_view", { view_id: manualViewId });
+  assert.deepEqual(fetchedV.group_by, { property: bsCol.id, hide_empty: false, sort: "manual", order: ["Approved", "Idea"] });
+  // Switching to sort:"descending" preserves groupProperties natively while omitting `order` from viewResult so it round-trips cleanly!
+  await runTool("affine_update_view", {
+    view_id: manualViewId,
+    group_by: { property: "Brief Status", hide_empty: false, sort: "descending" },
+  });
+  fetchedV = await runTool("affine_fetch_view", { view_id: manualViewId });
+  assert.deepEqual(fetchedV.group_by, { property: bsCol.id, hide_empty: false, sort: "descending" });
+  // Passing viewResult.group_by straight back to affine_update_view must succeed (round-trip)!
+  await runTool("affine_update_view", { view_id: manualViewId, group_by: fetchedV.group_by });
+  // Switching to sort:"ascending" clears pure-order entries so viewResult cleanly reports sort:"ascending" with no stale order!
+  await runTool("affine_update_view", {
+    view_id: manualViewId,
+    group_by: { property: "Brief Status", hide_empty: true, sort: "ascending" },
+  });
+  fetchedV = await runTool("affine_fetch_view", { view_id: manualViewId });
+  assert.deepEqual(fetchedV.group_by, { property: bsCol.id, hide_empty: true, sort: "ascending" });
+  assert.deepEqual(plain(manualView.get("groupProperties")), []);
+
+  // child_page entries in affine_get_block_children expose block_id alongside page id
+  const childDocId = "99999999-9999-4999-8999-999999999998";
+  session.addPage(childDocId, "Child Subpage");
+  session.pages().find((p) => p.get("id") === childDocId).set("contractParent", { type: "page_id", page_id: hostId });
+  const childDoc = await session.load(childDocId);
+  ensureNote(childDoc.blocks);
+  const linkBlock = newBlock("affine:embed-linked-doc", { pageId: childDocId }, "child-link-block");
+  attach(host.blocks, ensureNote(host.blocks), linkBlock);
+  const hostChildren = await runTool("affine_get_block_children", { block_id: hostId });
+  const childPageEntry = hostChildren.results.find((entry) => entry.type === "child_page" && entry.id === childDocId);
+  assert.ok(childPageEntry, "child_page entry must appear in affine_get_block_children");
+  assert.equal(childPageEntry.block_id, `${hostId}:child-link-block`);
   metaDoc.destroy();
 }
 

@@ -125,6 +125,7 @@ export function registerReadTools(context: ContractContext) {
           const childIds = child ? pageChildren(child.blocks) : [];
           results.push({
             ...s.format(isChild ? { kind: "page", docId: pageId } : { kind: "block", docId, blockId: id }),
+            ...(isChild ? { block_id: s.format({ kind: "block", docId, blockId: id }).id } : {}),
             type: isChild ? "child_page" : "link_to_page",
             has_children: childIds.length > 0,
             content: { title: entry.get("title") ?? "", page_id: pageId },

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual as same } from "node:util";
 import * as Y from "yjs";
 import { columnsOf, yValue } from "./schema.js";
-import { columnType, propertyCodecs, plain, type Column } from "./properties.js";
+import { columnType, optionsFor, propertyCodecs, plain, type Column } from "./properties.js";
 import { compileFilter, compileSorts, decodeNativeFilter, decodeNativeSorts } from "./filters.js";
 import { invalid, missing, type Warning } from "./errors.js";
 import type { ContractSession } from "../affine/contractSession.js";
@@ -33,6 +33,33 @@ function effectiveSorts(raw: any, columns?: Column[]) {
   return decodeNativeSorts(storedNative, columns);
 }
 
+function decodeGroupBy(raw: any, columns?: Column[]) {
+  if (!raw.groupBy) return null;
+  const colId = raw.groupBy.columnId;
+  const hideEmpty = raw.groupBy.hideEmpty ?? true;
+  const desc = raw.groupBy.sort?.desc === true;
+  const rawProps = Array.isArray(raw.groupProperties) ? raw.groupProperties : [];
+  const col = columns?.find((c) => c.id === colId);
+  const type = col ? columnType(col) : undefined;
+  const opts = col ? optionsFor(col) : [];
+  const sort = desc ? "descending" : rawProps.length > 0 ? "manual" : "ascending";
+  const order =
+    sort === "manual"
+      ? rawProps.map((entry: any) => {
+          const key = entry?.key;
+          if (key === "Ungroups") return null;
+          if (type === "people") return opts.find((o) => o.id === key)?.id ?? String(key);
+          return opts.find((o) => o.id === key)?.name ?? String(key);
+        })
+      : undefined;
+  return {
+    property: colId,
+    hide_empty: hideEmpty,
+    sort,
+    ...(order ? { order } : {}),
+  };
+}
+
 export function viewResult(s: ContractSession, docId: string, blockId: string, v: any, block?: Y.Map<any>) {
   const raw = plain(v),
     ref = s.format({ kind: "view", docId, blockId, viewId: raw.id }),
@@ -44,9 +71,7 @@ export function viewResult(s: ContractSession, docId: string, blockId: string, v
     type: raw.mode === "kanban" ? "board" : raw.mode,
     filter: effectiveFilter(raw, columns),
     sorts: effectiveSorts(raw, columns),
-    group_by: raw.groupBy
-      ? { property: raw.groupBy.columnId, hide_empty: raw.groupBy.hideEmpty ?? true, sort: raw.groupBy.sort?.desc ? "descending" : "ascending" }
-      : null,
+    group_by: decodeGroupBy(raw, columns),
     properties: (raw.columns ?? []).map((c: any) => ({ property_id: c.id, visible: !(c.hide ?? false) })),
   };
 }
@@ -118,24 +143,103 @@ export function buildView(block: Y.Map<any>, input: any, id: string = crypto.ran
       ? { type: "groupBy", columnId: group.column.id, name: group.column.type, sort: { desc: group.desc }, hideEmpty: group.hideEmpty }
       : null,
     // AFFiNE KanbanSingleView maps groupProperties with no fallback; a missing list hides the database.
-    groupProperties: [],
+    // Manual group order uses AFFiNE's native groupProperties key sequence.
+    groupProperties: group?.groupProperties ?? [],
     header: { titleColumn: columns.find((c) => columnType(c) === "title")?.id ?? null, iconColumn: "type" },
     contractFilter: input.filter ?? null,
     contractSorts: input.sorts ?? [],
   };
   return yValue(raw) as Y.Map<any>;
 }
-// group_by is a property name or ID, or {property, hide_empty?, sort?: "ascending" | "descending"}.
+
+function hasGroupState(entry: any) {
+  return entry?.hide === true || (Array.isArray(entry?.manuallyCardSort) && entry.manuallyCardSort.length > 0);
+}
+
+/** Merges requested manual groupProperties order with existing entries so hidden groups and manual card sort survive. */
+export function mergeGroupProperties(existing: any[] = [], requested: any[] = []) {
+  const byKey = new Map<string, any>();
+  for (const entry of existing) {
+    if (entry && typeof entry.key === "string") byKey.set(entry.key, entry);
+  }
+  const merged: any[] = [];
+  const seen = new Set<string>();
+  for (const entry of requested) {
+    const prior = byKey.get(entry.key);
+    merged.push(prior ? { ...prior } : entry);
+    seen.add(entry.key);
+  }
+  for (const entry of existing) {
+    if (entry && typeof entry.key === "string" && !seen.has(entry.key) && hasGroupState(entry)) {
+      merged.push({ ...entry });
+    }
+  }
+  return merged;
+}
+
+/** Resets manual group ordering when switching back to ascending sort while preserving hidden groups and card sort. */
+export function resetGroupPropertiesOrder(existing: any[] = [], columns: Column[] = [], columnId?: string) {
+  const retained = existing.filter((entry) => entry && typeof entry.key === "string" && hasGroupState(entry)).map((e) => ({ ...e }));
+  if (retained.length <= 1) return retained;
+  const col = columns.find((c) => c.id === columnId);
+  const rank = new Map<string, number>([["Ungroups", 0]]);
+  (col ? optionsFor(col) : []).forEach((opt, i) => rank.set(opt.id, i + 1));
+  return retained.sort((a, b) => (rank.get(a.key) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.key) ?? Number.MAX_SAFE_INTEGER));
+}
+
+// group_by is a property name or ID, or {property, hide_empty?, sort?: "ascending" | "descending" | "manual", order?: Array<string | null>}.
 // Empty groups stay hidden unless hide_empty is false, as in AFFiNE when the flag is absent.
 function groupByOf(columns: Column[], input: any) {
   if (input == null) return null;
   const spec = typeof input === "string" ? { property: input } : input;
-  if (typeof spec !== "object" || Array.isArray(spec)) invalid("group_by must be a property or {property, hide_empty, sort}.");
+  if (typeof spec !== "object" || Array.isArray(spec))
+    invalid("group_by must be a property or {property, hide_empty, sort, order}.");
   const key = spec.property ?? spec.property_id;
   const column = columns.find((c) => c.id === key || c.name === key);
   if (!column) invalid(`Unknown view property "${key}".`);
   if (spec.hide_empty !== undefined && typeof spec.hide_empty !== "boolean") invalid("group_by.hide_empty must be a boolean.");
-  if (spec.sort !== undefined && !["ascending", "descending"].includes(spec.sort))
-    invalid("group_by.sort must be ascending or descending.");
-  return { column, hideEmpty: spec.hide_empty ?? true, desc: spec.sort === "descending" };
+  if (spec.sort !== undefined && !["ascending", "descending", "manual"].includes(spec.sort))
+    invalid("group_by.sort must be ascending, descending, or manual.");
+  const type = columnType(column);
+  const opts = optionsFor(column);
+  let groupProperties: Array<{ key: string; hide: boolean; manuallyCardSort: string[] }> = [];
+  if (spec.order !== undefined) {
+    if (!Array.isArray(spec.order) || spec.order.length === 0) invalid("group_by.order must be a non-empty array.");
+    if (spec.sort !== undefined && spec.sort !== "manual")
+      invalid('group_by.order requires sort: "manual" (or omit sort).');
+    const seen = new Set<string>();
+    groupProperties = spec.order.map((item: any) => {
+      let groupKey: string;
+      if (item === null) {
+        groupKey = "Ungroups";
+      } else if (typeof item === "string") {
+        if (propertyCodecs[type!]?.acceptsOptions) {
+          const match =
+            type === "people"
+              ? (opts.find((o) => o.id === item) ?? opts.find((o) => o.name === item))
+              : (opts.find((o) => o.name === item) ?? opts.find((o) => o.id === item));
+          if (!match) invalid(`Unknown option "${item}" in group_by.order on "${column.name}".`);
+          groupKey = match.id;
+        } else {
+          groupKey = item;
+        }
+      } else {
+        invalid(`group_by.order entries must be strings or null.`);
+      }
+      if (seen.has(groupKey)) invalid(`Duplicate entry "${String(item)}" in group_by.order.`);
+      seen.add(groupKey);
+      return { key: groupKey, hide: false, manuallyCardSort: [] };
+    });
+  } else if (spec.sort === "manual" && propertyCodecs[type!]?.acceptsOptions) {
+    groupProperties = [
+      ...opts.map((o) => ({ key: o.id, hide: false, manuallyCardSort: [] })),
+      { key: "Ungroups", hide: false, manuallyCardSort: [] },
+    ];
+  }
+  return {
+    column,
+    hideEmpty: spec.hide_empty ?? true,
+    desc: spec.sort === "descending",
+    groupProperties,
+  };
 }

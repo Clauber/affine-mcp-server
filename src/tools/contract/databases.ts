@@ -9,7 +9,15 @@ import { columnType, optionsFor, plain, type Column } from "../../contract/prope
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
 import { repairDatabaseRelations } from "../../contract/relations.js";
 import { compileFilter, compileSorts } from "../../contract/filters.js";
-import { buildView, viewResult, findView, orderViewColumns, setTitleColumn } from "../../contract/views.js";
+import {
+  buildView,
+  viewResult,
+  findView,
+  orderViewColumns,
+  setTitleColumn,
+  mergeGroupProperties,
+  resetGroupPropertiesOrder,
+} from "../../contract/views.js";
 import { paginate } from "../../contract/pagination.js";
 import { invalid, type Warning } from "../../contract/errors.js";
 import { confirmed, checkParent } from "./pages.js";
@@ -331,8 +339,13 @@ export function registerDatabaseTools(context: ContractContext) {
     async (s, a) => {
       const { ref, block, view, views } = await findView(s, a.view_id),
         current = viewResult(s, ref.docId, ref.blockId, view, block),
+        preservedGroupBy =
+          current.group_by && !Object.hasOwn(a, "group_by")
+            ? { property: current.group_by.property, hide_empty: current.group_by.hide_empty, sort: current.group_by.sort }
+            : current.group_by,
         merged = {
           ...current,
+          group_by: preservedGroupBy,
           ...Object.fromEntries(
             Object.entries(a).filter(([k, v]) => k !== "workspace_id" && k !== "view_id" && v !== undefined),
           ),
@@ -343,8 +356,11 @@ export function registerDatabaseTools(context: ContractContext) {
       const preview = new Y.Doc();
       preview.getArray("view").push([next]);
       // Hidden groups and manual card order are keyed by the grouping property's options, so they
-      // reset only when the grouping moves to another property.
+      // reset only when the grouping moves to another property. When explicit manual order is given
+      // on the same property, reorder while preserving existing hidden flags and card sort.
       const regrouped = plain(view.get("groupBy"))?.columnId !== plain(next.get("groupBy"))?.columnId;
+      const groupSpec =
+        Object.hasOwn(a, "group_by") && typeof a.group_by === "object" && a.group_by !== null ? a.group_by : null;
       const fields: Record<string, string[]> = {
         name: ["name"],
         filter: ["filter", "contractFilter"],
@@ -355,6 +371,20 @@ export function registerDatabaseTools(context: ContractContext) {
         if (Object.hasOwn(a, key))
           for (const nativeKey of nativeKeys)
             view.set(nativeKey, next.get(nativeKey)?.clone?.() ?? next.get(nativeKey));
+      if (!regrouped && groupSpec) {
+        const existingGroups = plain(view.get("groupProperties")) ?? [];
+        const nextGroups = plain(next.get("groupProperties")) ?? [];
+        if (groupSpec.order !== undefined) {
+          view.set("groupProperties", yValue(mergeGroupProperties(existingGroups, nextGroups)));
+        } else if (groupSpec.sort === "manual" && existingGroups.length === 0) {
+          view.set("groupProperties", yValue(nextGroups));
+        } else if (groupSpec.sort === "ascending") {
+          view.set(
+            "groupProperties",
+            yValue(resetGroupPropertiesOrder(existingGroups, columnsOf(block), plain(next.get("groupBy"))?.columnId)),
+          );
+        }
+      }
       // Repairs a board an older version wrote without groupProperties, which AFFiNE cannot render.
       if (!view.has("groupProperties")) view.set("groupProperties", next.get("groupProperties").clone());
       // Versions before AEK-415 kept group_by in contractGroupBy; groupBy is now the only source.
