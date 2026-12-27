@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
@@ -36,10 +36,12 @@ function sse(response, message, headers = {}) {
 
 async function startServer() {
   const requests = [];
+  const protocolVersions = [];
   let deleteCount = 0;
   const server = createServer(async (request, response) => {
     const authorization = request.headers.authorization;
     assert.equal(authorization, `Bearer ${TOKEN}`, "proxy must keep the bearer token in the HTTP boundary");
+    protocolVersions.push(request.headers["mcp-protocol-version"]);
 
     if (request.method === "DELETE") {
       assert.equal(request.headers["mcp-session-id"], SESSION_ID, "proxy must close its own HTTP session");
@@ -85,6 +87,7 @@ async function startServer() {
   return {
     endpoint: `http://127.0.0.1:${address.port}/mcp`,
     requests,
+    protocolVersions,
     deleteCount: () => deleteCount,
     close: () => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
   };
@@ -147,6 +150,8 @@ async function main() {
     const [exitCode] = await once(child, "exit");
     assert.equal(exitCode, 0, `proxy exit: ${stderr}`);
     assert.equal(stub.deleteCount(), 1, "proxy must delete its HTTP MCP session on stdio EOF");
+    assert.deepEqual(stub.protocolVersions, [undefined, "2025-03-26", "2025-03-26", "2025-03-26"],
+      "proxy must use the negotiated protocol version for each subsequent request including DELETE");
     assert.deepEqual(
       stub.requests.map((message) => message.method),
       ["initialize", "notifications/initialized", "tools/list"],
@@ -196,5 +201,12 @@ await delay(30);
 assert.equal(polls, completedPolls, "timed-out waits must stop polling");
 
 await main();
+for (const endpoint of ["http://127.0.0.9:3000/mcp", "http://[::1]:3000/mcp"]) {
+  const proxy = spawnSync(process.execPath, [PROXY_PATH], {
+    cwd: PROJECT_DIR, input: "", encoding: "utf8", timeout: 4_000,
+    env: { ...process.env, AFFINE_MCP_HTTP_PROXY_URL: endpoint, AFFINE_MCP_HTTP_TOKEN: TOKEN },
+  });
+  assert.equal(proxy.status, 0, "proxy accepts the same loopback addresses as the HTTP server");
+}
 await testNativeStdioEof();
 console.log("stdio HTTP proxy tests passed");

@@ -105,7 +105,7 @@ function textSnapshot(deltas: { insert?: any; attributes?: Record<string, any> }
   const state: Snapshot = new Map();
   const add = (item: string, value: unknown, count = 1) => {
     const values = state.get(prefix + item) ?? new Map<string, number>(),
-      json = JSON.stringify(value);
+      json = canonicalJson(value);
     values.set(json, (values.get(json) ?? 0) + count);
     state.set(prefix + item, values);
   };
@@ -157,13 +157,13 @@ export function nativeSnapshot(
     // The contract plays a stored video inline and shows any other file as a card, so only the other choice is state.
     if (flavour === "affine:attachment" && prop === "embed") {
       if (json !== isPlayableVideo(block.get("prop:type"), block.get("prop:size")))
-        state.set("property " + key, new Map([[JSON.stringify(json), 1]]));
+        state.set("property " + key, new Map([[canonicalJson(json), 1]]));
       continue;
     }
     if (contractProps[flavour]?.has(prop)) continue;
     if (prop === "comments" && json && typeof json === "object" && !Object.keys(json).length) continue;
     if (fallback && Object.hasOwn(fallback, prop) && same(json, fallback[prop])) continue;
-    state.set("property " + key, new Map([[JSON.stringify(json), 1]]));
+    state.set("property " + key, new Map([[canonicalJson(json), 1]]));
   }
   return state;
 }
@@ -184,6 +184,9 @@ const sortedKeys = (value: unknown): unknown =>
             .map((key) => [key, sortedKeys((value as Record<string, unknown>)[key])]),
         )
       : value;
+
+/** Canonical JSON with sorted object keys so Yjs/Rust map compaction cannot alter comparisons. */
+export const canonicalJson = (value: unknown): string => JSON.stringify(sortedKeys(value));
 
 // Rich text at any depth keeps its formatted ranges, which toJSON flattens to a plain string.
 const exactValue = (value: unknown): unknown =>

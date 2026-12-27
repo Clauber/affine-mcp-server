@@ -67,6 +67,11 @@ export type MarkdownOperation =
       caption?: string;
     }
   | {
+      type: "image";
+      sourceId: string;
+      caption?: string;
+    }
+  | {
       type: "latex";
       latex: string;
     };
@@ -96,6 +101,8 @@ export type MarkdownRenderableBlock = {
   url: string | null;
   sourceId: string | null;
   caption: string | null;
+  /** File name of an affine:attachment block (prop:name). */
+  name?: string | null;
   tableData: string[][] | null;
   latex?: string | null;
   /** Target doc of a linked-doc or synced-doc card, and that doc's title when known. */

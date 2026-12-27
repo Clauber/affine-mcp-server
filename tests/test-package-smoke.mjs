@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
@@ -11,6 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { extractRelativeMarkdownTargets } from "../scripts/docs-drift-lib.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDirectory = path.resolve(__dirname, "..");
@@ -65,6 +67,60 @@ function run(command, args, options = {}) {
   return result;
 }
 
+function verifyMinimumVersion(dependency, version, minimumVersion) {
+  assert.match(version, /^\d+\.\d+\.\d+(?:\+.+)?$/, `Expected a stable ${dependency} version`);
+  const actual = version.split("+")[0].split(".").map(Number);
+  const difference = actual.map((part, index) => part - minimumVersion[index]).find(value => value !== 0) ?? 0;
+  assert.ok(difference >= 0, `${dependency} version ${version} is below ${minimumVersion.join(".")}`);
+}
+
+function verifyResolvedVersion(requireFromParent, dependency, minimumVersion) {
+  const entryPoint = requireFromParent.resolve(dependency);
+  let directory = path.dirname(entryPoint);
+  for (;;) {
+    const manifestPath = path.join(directory, "package.json");
+    if (fs.existsSync(manifestPath)) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (manifest.name === dependency) {
+        verifyMinimumVersion(dependency, manifest.version, minimumVersion);
+        return;
+      }
+    }
+    const parent = path.dirname(directory);
+    assert.notEqual(directory, parent, `Could not identify the package for ${entryPoint}`);
+    directory = parent;
+  }
+}
+
+function verifyInstalledSecurityDependencies(distEntry, dependencies) {
+  const requireFromServer = createRequire(distEntry);
+  const requireFromSdk = createRequire(requireFromServer.resolve("@modelcontextprotocol/sdk/client/stdio.js"));
+  const requireFromSocketIo = createRequire(requireFromServer.resolve("socket.io-client"));
+  const requireFromEngineIo = createRequire(requireFromSocketIo.resolve("engine.io-client"));
+
+  verifyResolvedVersion(requireFromSdk, "cross-spawn", [7, 1, 2]);
+  verifyResolvedVersion(requireFromEngineIo, "ws", [8, 23, 1]);
+  // Existing consumers can reuse any version allowed by the published range.
+  // A clean install alone would miss a range that still allows an older copy.
+  for (const [name, minimum] of Object.entries({
+    "form-data": [4, 0, 7],
+    jose: [6, 3, 1],
+    undici: [7, 30, 5],
+  })) {
+    verifyMinimumVersion(`Declared ${name}`, dependencies[name].replace(/^\^/, ""), minimum);
+    verifyResolvedVersion(requireFromServer, name, minimum);
+  }
+}
+
+function verifyInstalledGuides(installedDirectory) {
+  const readme = fs.readFileSync(path.join(rootDirectory, "README.md"), "utf8");
+  for (const target of ["README.md", ...extractRelativeMarkdownTargets(readme)]) {
+    const installed = fs.readFileSync(path.join(installedDirectory, target));
+    const source = fs.readFileSync(path.join(rootDirectory, target));
+    assert.ok(installed.equals(source), `Installed ${target} differs from the validated source`);
+  }
+}
+
 async function verifyServerSurface(installedDirectory, installedManifest) {
   const entryPoint = path.join(installedDirectory, "dist", "index.js");
   const client = new Client(
@@ -75,7 +131,10 @@ async function verifyServerSurface(installedDirectory, installedManifest) {
     command: process.execPath,
     args: [entryPoint],
     cwd: temporaryDirectory,
-    env: serverEnvironment,
+    env: {
+      ...serverEnvironment, AFFINE_MCP_MODE: "hybrid", AFFINE_WORKSPACE_ID: "fixture",
+      AFFINE_NATIVE_MCP_TOKEN: "aff_mcp_v1.fixture.smoke",
+    },
     stderr: "pipe",
   });
 
@@ -94,6 +153,19 @@ async function verifyServerSurface(installedDirectory, installedManifest) {
       response.tools.every(tool => tool.description && tool.inputSchema),
       "every packed tool must expose a description and input schema"
     );
+    // This example is an offline conversion. Run it through the installed
+    // MCP server so mismatched source headers or mappings fail packaging.
+    const guide = fs.readFileSync(path.join(installedDirectory, "docs/integration-rows.md"), "utf8");
+    const example = /```json\s+([\s\S]*?)```/.exec(guide);
+    assert.ok(example, "Missing JSON row import example");
+    const args = JSON.parse(example[1]);
+    const result = await client.callTool({ name: "prepare_external_import", arguments: args });
+    assert.ok(!result.isError, result.content[0]?.text);
+    assert.deepEqual(result.structuredContent.warnings, []);
+    const rows = result.structuredContent.rows;
+    assert.deepEqual(rows.map(row => [row.title, row["estimated-hours"]]),
+      args.payload.values.slice(1).map(([, title, hours]) => [title, hours]));
+    assert.equal(new Set(rows.map(row => row[args.options.keyColumn])).size, rows.length);
   } finally {
     await transport.close();
   }
@@ -111,6 +183,9 @@ async function verifyProxySurface(installedDirectory, installedManifest) {
     cwd: temporaryDirectory,
     env: {
       ...serverEnvironment,
+      AFFINE_MCP_MODE: "hybrid",
+      AFFINE_WORKSPACE_ID: "fixture",
+      AFFINE_NATIVE_MCP_TOKEN: "aff_mcp_v1.fixture.smoke",
       MCP_TRANSPORT: "http",
       PORT: String(port),
       AFFINE_MCP_HTTP_HOST: "127.0.0.1",
@@ -196,9 +271,11 @@ try {
   assert.equal(installedPackage.version, expectedPackage.version);
   assert.equal(installedManifest.version, expectedPackage.version);
   assert.deepEqual(installedManifest, expectedManifest, "packed tool manifest must match the validated source");
+  verifyInstalledGuides(installedDirectory);
 
   const binEntry = path.join(installedDirectory, "bin", "affine-mcp");
   const distEntry = path.join(installedDirectory, "dist", "index.js");
+  verifyInstalledSecurityDependencies(distEntry, installedPackage.dependencies);
   const binVersion = run(process.execPath, [binEntry, "--version"]);
   const distVersion = run(process.execPath, [distEntry, "--version"]);
   const help = run(process.execPath, [binEntry, "--help"]);
@@ -223,7 +300,7 @@ try {
     tarball: tarballPath,
     package: `${installedPackage.name}@${installedPackage.version}`,
     tools: installedManifest.tools.length,
-    checks: ["installed package", "bin version", "dist version", "CLI help", "installed CLI onboarding", "installed CLI TTY login", "MCP tools/list", "installed proxy to HTTP tools/list"],
+    checks: ["installed package", "installed README and linked guides", "patched runtime dependencies", "bin version", "dist version", "CLI help", "installed CLI onboarding", "installed CLI TTY login", "MCP tools/list", "documented row import", "installed proxy to HTTP tools/list"],
   }, null, 2));
 } finally {
   fs.rmSync(temporaryDirectory, { recursive: true, force: true });

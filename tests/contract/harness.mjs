@@ -87,7 +87,7 @@ const INHERITED_AUTH = [
   "AFFINE_TOOL_PROFILE", "AFFINE_DISABLED_GROUPS", "AFFINE_DISABLED_TOOLS", "MCP_TRANSPORT",
 ];
 
-export async function startServer({ label = "main", workspaceId, email = config.email, password = config.password, loginAtStart = "sync" } = {}) {
+export async function startServer({ label = "main", workspaceId, email = config.email, password = config.password, loginAtStart = "sync", extraEnv = {} } = {}) {
   if (!existsSync(config.entry)) {
     throw new Error(`Server entry not found: ${config.entry}. Build it (npm run build) or set AFFINE_MCP_ENTRY.`);
   }
@@ -100,7 +100,7 @@ export async function startServer({ label = "main", workspaceId, email = config.
     AFFINE_PASSWORD: password,
     AFFINE_LOGIN_AT_START: loginAtStart,
     XDG_CONFIG_HOME: testTempPath(`xdg-${label}`),
-  });
+  }, extraEnv);
   if (workspaceId) childEnv.AFFINE_WORKSPACE_ID = workspaceId;
 
   const transport = new StdioClientTransport({

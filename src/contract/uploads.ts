@@ -24,14 +24,35 @@ export type PendingUpload = {
   blobKey?: string;
 };
 const LIMIT = 20 * 1024 * 1024;
+const MAX_CACHED_UPLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_CACHED_UPLOAD_BYTES = 16 * 1024 * 1024;
 type UploadRecord = PendingUpload & {
   workspaceId: string;
   gql: GraphQLClient;
   uploading?: boolean;
+  data?: Buffer;
 };
 const pending = new Map<string, UploadRecord>();
+function cacheUploadBytes(record: UploadRecord, bytes: Buffer) {
+  if (bytes.length > MAX_CACHED_UPLOAD_BYTES) return;
+  record.data = Buffer.from(bytes);
+  let total = 0;
+  for (const item of pending.values()) total += item.data?.length ?? 0;
+  for (const item of pending.values()) {
+    if (total <= MAX_TOTAL_CACHED_UPLOAD_BYTES) break;
+    if (item === record || !item.data) continue;
+    total -= item.data.length;
+    item.data = undefined;
+  }
+}
 export function blobUrl(gql: GraphQLClient, workspaceId: string, key: string) {
   return `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/${encodeURIComponent(key)}`;
+}
+export function blobV1Url(gql: GraphQLClient, workspaceId: string, key: string, docId: string) {
+  const url = new URL(`${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/v1/${encodeURIComponent(key)}`);
+  url.searchParams.set("sourceType", "currentDoc");
+  url.searchParams.set("docId", docId);
+  return url.href;
 }
 export async function uploadBlob(gql: GraphQLClient, workspaceId: string, data: Buffer, contentType: string) {
   if (data.length > LIMIT) invalid("Files are limited to 20 MiB.");
@@ -256,6 +277,7 @@ export async function handleContractUpload(req: IncomingMessage, res: ServerResp
       return;
     }
     item.blobKey = await uploadBlob(item.gql, item.workspaceId, fileParts[0], item.content_type);
+    cacheUploadBytes(item, fileParts[0]);
     const session = await ContractSession.open(item.gql, item.workspaceId);
     try {
       session.meta.set(fileKey(item.id), item.blobKey);
@@ -308,6 +330,9 @@ export class UploadStore {
     this.listener?.close();
     this.listener = undefined;
     this.listenerUrl = undefined;
+    for (const item of pending.values()) {
+      if (item.gql === this.gql) item.data = undefined;
+    }
   }
 
   get(id: string, workspaceId: string) {
@@ -343,7 +368,21 @@ export class UploadStore {
     const created = await this.create(workspaceId, filename, contentType, false),
       item = this.get(created.file_upload_id, workspaceId);
     item.blobKey = await uploadBlob(this.gql, workspaceId, data, contentType);
+    cacheUploadBytes(item, data);
     return { file_upload_id: item.id, suggested_markdown: `![${filename}](file://${item.blobKey})` };
+  }
+  cachedUpload(workspaceId: string, key: string): { data: Buffer; contentType: string } | undefined {
+    const now = Date.now();
+    for (const [id, item] of pending) {
+      if (item.expiresAt < now) {
+        pending.delete(id);
+        continue;
+      }
+      if (item.workspaceId === workspaceId && item.blobKey === key && item.data) {
+        return { data: item.data, contentType: item.content_type };
+      }
+    }
+    return undefined;
   }
   resolve(ref: string, workspaceId: string, meta?: import("yjs").Map<any>) {
     const key = ref.startsWith("file://") ? ref.slice(7) : ref;

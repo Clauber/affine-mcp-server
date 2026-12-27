@@ -1,11 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GraphQLClient } from "../graphqlClient.js";
-import { text } from "../util/mcp.js";
+import { text, ToolFailure } from "../util/mcp.js";
 
 export function registerUserTools(server: McpServer, gql: GraphQLClient) {
   const currentUserHandler = async () => {
     const query = `query Me { currentUser { id name email emailVerified avatarUrl disabled } }`;
-    const data = await gql.request<{ currentUser: any }>(query);
+    const data = await gql.request<{ currentUser?: { id?: unknown } | null }>(query);
+    if (data?.currentUser === null) {
+      throw new ToolFailure("AFFiNE did not return a signed-in user.", "auth_required");
+    }
+    if (typeof data?.currentUser?.id !== "string" || !data.currentUser.id.trim()) {
+      throw new ToolFailure("AFFiNE returned an invalid current user profile.", "invalid_response");
+    }
     return text(data.currentUser);
   };
 

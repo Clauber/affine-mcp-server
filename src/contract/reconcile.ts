@@ -32,6 +32,7 @@ import {
 import { normalized, siblingMatches, textOperations, type Operation } from "./textDiff.js";
 
 import {
+  canonicalJson,
   exactState,
   markdownProps,
   nativeBlockState,
@@ -745,7 +746,7 @@ function operationPlan(
     const plannedBackground = (id: string): string | undefined => {
       for (let at: string | undefined = id; at; at = plannedParent.get(at)) {
         const block = blocks.get(at) ?? source.get(at);
-        if (block?.get("sys:flavour") === "affine:note") return JSON.stringify(noteBackground(block));
+        if (block?.get("sys:flavour") === "affine:note") return canonicalJson(noteBackground(block));
         if (!created.has(at) && shownBefore.has(at)) return shownBefore.get(at);
       }
     };

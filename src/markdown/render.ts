@@ -59,9 +59,15 @@ function listStarts(rootBlockIds: string[], blocksById: Map<string, MarkdownRend
   return starts;
 }
 
+type Container = "callout" | "quote" | "list";
+type RenderChild = [id: string, indent: number, container?: Container];
 type RenderChunk = {
-  lines: string[];
+  lines: Array<string | RenderChunk>;
   isList: boolean;
+  quote?: boolean;
+  omitBlank?: boolean;
+  indent?: number;
+  blankBefore?: boolean;
 };
 
 function addWarning(state: RenderState, warning: string): void {
@@ -186,37 +192,32 @@ function supportedInlineAttributes(
 }
 
 function trimTextDeltas(deltas: TextDelta[]): TextDelta[] {
-  const trimmed = deltas.map(delta => ({
-    insert: delta.insert,
-    attributes: delta.attributes ? { ...delta.attributes } : undefined,
-  }));
+  let start = 0, end = deltas.length;
+  while (start < end && !isInlineEmbedDelta(deltas[start]) && !deltas[start].insert.trim()) start++;
+  while (end > start && !isInlineEmbedDelta(deltas[end - 1]) && !deltas[end - 1].insert.trim()) end--;
+  if (start === end) return [];
 
-  while (trimmed.length > 0) {
-    if (isInlineEmbedDelta(trimmed[0])) break;
-    trimmed[0].insert = trimmed[0].insert.replace(/^\s+/, "");
-    if (trimmed[0].insert.length > 0) break;
-    trimmed.shift();
+  // Keep the input immutable. Only the outer runs can need different text.
+  const trimmed = deltas.slice(start, end);
+  const last = trimmed.length - 1;
+  if (!isInlineEmbedDelta(trimmed[0])) {
+    trimmed[0] = { ...trimmed[0], insert: trimmed[0].insert.trimStart() };
   }
-  while (trimmed.length > 0) {
-    const last = trimmed[trimmed.length - 1];
-    if (isInlineEmbedDelta(last)) break;
-    last.insert = last.insert.replace(/\s+$/, "");
-    if (last.insert.length > 0) break;
-    trimmed.pop();
+  if (!isInlineEmbedDelta(trimmed[last])) {
+    trimmed[last] = { ...trimmed[last], insert: trimmed[last].insert.trimEnd() };
   }
   return trimmed;
 }
 
 function inlineCodeFence(text: string): string {
-  const longestRun = Math.max(0, ...Array.from(text.matchAll(/`+/g), match => match[0].length));
-  const fence = "`".repeat(Math.max(1, longestRun + 1));
+  let longestRun = 0;
+  for (const match of text.matchAll(/`+/g)) {
+    longestRun = Math.max(longestRun, match[0].length);
+  }
+  const fence = "`".repeat(longestRun + 1);
   const hasBoundarySpaces = /^\s/.test(text) && /\s$/.test(text) && /\S/.test(text);
   const needsPadding = text.startsWith("`") || text.endsWith("`") || hasBoundarySpaces;
   return `${fence}${needsPadding ? ` ${text} ` : text}${fence}`;
-}
-
-function canRenderInlineCode(text: string, options: RenderInlineOptions): boolean {
-  return !/[\r\n\u2028\u2029]/.test(text) && !(options.tableCell && text.includes("|"));
 }
 
 function sameSupportedInlineAttributes(
@@ -302,13 +303,13 @@ function renderTextDelta(
     }
   }
 
-  const renderAsCode = attributes.code && canRenderInlineCode(text, options);
+  const renderAsCode = attributes.code && !/[\r\n\u2028\u2029]/.test(text);
   if (attributes.code && !renderAsCode) {
     recordInlineLoss(
       state,
       context,
       "code",
-      options.tableCell ? "table delimiters or line breaks are unsafe in inline code" : "line breaks are unsafe in inline code",
+      "line breaks are unsafe in inline code",
     );
   }
   const hasFormatting =
@@ -331,8 +332,9 @@ function renderTextDelta(
   }
 
   const escapeOptions = { escapeDollars: options.escapeDollars };
+  // The table parser removes the pipe escape before parsing inline code.
   const rendered = renderAsCode
-    ? inlineCodeFence(content)
+    ? inlineCodeFence(options.tableCell ? content.replace(/\|/g, "\\|") : content)
     : options.tableCell
       ? escapeMarkdownTableCell(content, escapeOptions)
       : escapeMarkdownPlainText(content, escapeOptions);
@@ -386,13 +388,6 @@ function renderTextDeltas(
 function formatQuote(text: string): string[] {
   const lines = text.split("\n");
   return lines.map(line => `> ${line}`);
-}
-
-function formatCallout(lines: string[]): string[] {
-  return [
-    "> [!NOTE]",
-    ...lines.map(line => line.length > 0 ? `> ${line}` : ">"),
-  ];
 }
 
 function renderTable(
@@ -449,12 +444,12 @@ function childList(block: MarkdownRenderableBlock): string[] {
   return Array.isArray(block.childIds) ? block.childIds : [];
 }
 
-function renderBlock(
+function* renderBlock(
   blockId: string,
   listIndent: number,
   state: RenderState,
-  container?: "callout" | "quote" | "list",
-): RenderChunk {
+  container?: Container,
+): Generator<RenderChild, RenderChunk, RenderChunk> {
   if (state.visited.has(blockId)) {
     return { lines: [], isList: false };
   }
@@ -477,7 +472,7 @@ function renderBlock(
 
   switch (flavour) {
     case "affine:paragraph": {
-      let lines: string[] = [];
+      let lines: RenderChunk["lines"] = [];
 
       if (/^h[1-6]$/.test(type)) {
         const level = Number(type.slice(1));
@@ -495,13 +490,15 @@ function renderBlock(
       }
 
       const childContainer = container === "callout" || type !== "quote" ? container : "quote";
-      lines = lines.filter(line => line.length > 0);
+      lines = lines.filter(line => line !== "");
       for (const childId of children) {
-        const blankBefore = state.listStarts.get(childId)?.blankBefore;
-        lines.push(...renderBlock(childId, listIndent, state, childContainer).lines.filter((line, i) => line.length > 0 || (blankBefore && i === 0)));
+        const child = yield [childId, listIndent, childContainer];
+        if (child.lines.length > 0) {
+          lines.push(child);
+        }
       }
 
-      return { lines, isList: false };
+      return { lines, isList: false, omitBlank: true };
     }
 
     case "affine:list": {
@@ -519,26 +516,25 @@ function renderBlock(
       // for bullet/task lists. Accumulate columns, not a fixed two per level.
       const contentIndent = listIndent + (style === "numbered" ? marker.length + 1 : 2);
       const [firstLine, ...continuationLines] = text.split(/\r\n|\r|\n/);
-      const lines: string[] = [
-        ...(state.listStarts.get(blockId)?.blankBefore ? [""] : []),
+      const lines: RenderChunk["lines"] = [
         `${indent}${marker}${firstLine ? ` ${firstLine}` : ""}`,
         ...continuationLines.map(line => `${" ".repeat(contentIndent)}${line}`),
       ];
 
       for (const childId of children) {
         const isList = state.blocksById.get(childId)?.flavour === "affine:list";
-        const rendered = renderBlock(childId, isList ? contentIndent : 0, state, container === "callout" ? container : "list");
+        const rendered = yield [childId, isList ? contentIndent : 0, container === "callout" ? container : "list"];
         if (rendered.lines.length === 0) continue;
         if (isList) {
-          lines.push(...rendered.lines);
+          lines.push(rendered);
         } else {
           // Other child blocks sit at the item's content column after a blank line, so
           // re-import keeps them inside the item instead of ending the list.
-          lines.push("", ...rendered.lines.map(line => line ? " ".repeat(contentIndent) + line : line));
+          lines.push("", { ...rendered, indent: contentIndent });
         }
       }
 
-      return { lines, isList: true };
+      return { lines, isList: true, blankBefore: state.listStarts.get(blockId)?.blankBefore };
     }
 
     case "affine:code": {
@@ -625,7 +621,7 @@ function renderBlock(
         addWarning(state, `Image block '${blockId}' had no sourceId and was skipped.`);
         return { lines: [], isList: false };
       }
-      const alt = (block.caption ?? "").trim() || "image";
+      const alt = block.caption ?? "";
       let sourceUrl: string;
       try {
         sourceUrl = blobSourceIdToUrl(source);
@@ -640,7 +636,41 @@ function renderBlock(
         addWarning(state, `Image block '${blockId}' had an unsafe source URL and was skipped.`);
         return { lines: [], isList: false };
       }
+      // The exported reference alone cannot restore the native image in a new document.
+      state.unsupportedCount += 1;
+      if (container) {
+        addWarning(state, `Image block '${blockId}' is inside a ${container} and cannot be restored as a native image through Markdown.`);
+      } else {
+        addWarning(state, "Markdown exports image references without embedding their files. Re-import can restore native images from the current document or a template source in the same workspace. Fresh imports use bookmarks.");
+      }
       return { lines: [markdownImage], isList: false };
+    }
+
+    case "affine:attachment": {
+      const source = block.sourceId ?? "";
+      if (!source.trim()) {
+        state.unsupportedCount += 1;
+        addWarning(state, `Attachment block '${blockId}' had no sourceId and was skipped.`);
+        return { lines: [], isList: false };
+      }
+      let sourceUrl: string;
+      try {
+        sourceUrl = blobSourceIdToUrl(source);
+      } catch {
+        state.unsupportedCount += 1;
+        addWarning(state, `Attachment block '${blockId}' had an invalid sourceId and was skipped.`);
+        return { lines: [], isList: false };
+      }
+      const label = (block.name ?? "").trim() || (block.caption ?? "").trim() || "attachment";
+      const markdownLink = renderMarkdownLink(label, sourceUrl);
+      if (markdownLink === null) {
+        state.unsupportedCount += 1;
+        addWarning(state, `Attachment block '${blockId}' had an unsafe source URL and was skipped.`);
+        return { lines: [], isList: false };
+      }
+      state.unsupportedCount += 1;
+      addWarning(state, `Attachment block '${blockId}' was exported as a link. Markdown re-import cannot restore the attachment block or its metadata.`);
+      return { lines: [markdownLink], isList: false };
     }
 
     case "affine:table": {
@@ -655,40 +685,23 @@ function renderBlock(
       };
     }
 
-    case "affine:callout": {
-      const contentLines: string[] = [];
-      for (const childId of children) {
-        const child = renderBlock(childId, listIndent, state, "callout");
-        if (child.lines.length > 0) {
-          if (contentLines.length > 0 && !child.isList) {
-            contentLines.push("");
-          }
-          contentLines.push(...child.lines);
-        }
-      }
-      if (contentLines.length === 0 && text.length > 0) {
-        contentLines.push(text);
-      }
-      return {
-        lines: formatCallout(contentLines),
-        isList: false,
-      };
-    }
-
+    case "affine:callout":
     case "affine:note":
     case "affine:page":
     case "affine:surface": {
-      const chunks: string[] = [];
+      const quote = flavour === "affine:callout";
+      const lines: RenderChunk["lines"] = [];
       for (const childId of children) {
-        const child = renderBlock(childId, listIndent, state, container);
-        if (child.lines.length > 0) {
-          if (chunks.length > 0 && !child.isList) {
-            chunks.push("");
-          }
-          chunks.push(...child.lines);
-        }
+        const child = yield [childId, listIndent, quote ? "callout" : container];
+        if (child.lines.length === 0) continue;
+        if (lines.length > 0 && !child.isList) lines.push("");
+        lines.push(child);
       }
-      return { lines: chunks, isList: false };
+      if (quote) {
+        if (!lines.length && text) lines.push(text);
+        lines.unshift("[!NOTE]");
+      }
+      return { lines, isList: false, quote };
     }
 
     default: {
@@ -700,6 +713,54 @@ function renderBlock(
         lines: [`<!-- unsupported: flavour=${safeFlavour} blockId=${safeBlockId} -->`],
         isList: false,
       };
+    }
+  }
+}
+
+// Resume a parent only after its child has been rendered. This preserves
+// traversal and warning order without consuming one JS stack frame per block.
+function renderTree(root: string, state: RenderState): RenderChunk {
+  const stack = [renderBlock(root, 0, state)];
+  let result: RenderChunk = { lines: [], isList: false };
+  while (stack.length) {
+    const next = stack[stack.length - 1]!.next(result);
+    if (next.done) {
+      result = next.value;
+      stack.pop();
+    } else {
+      const [id, indent, container] = next.value;
+      stack.push(renderBlock(id, indent, state, container));
+    }
+  }
+  return result;
+}
+
+// Flatten each line once. Copying all descendant lines into every ancestor
+// grows quadratically, and spreading a wide subtree can exceed the argument limit.
+function appendLines(root: RenderChunk, output: string[]) {
+  const pending = [{ chunk: root, index: 0, prefix: "", omitBlank: false }];
+  while (pending.length) {
+    const frame = pending[pending.length - 1]!;
+    if (frame.index === 0) {
+      if (frame.chunk.blankBefore) output.push(frame.prefix.trimEnd());
+      if (frame.chunk.quote) {
+        frame.prefix += "> ";
+        frame.omitBlank = false;
+      }
+      if (frame.chunk.indent) frame.prefix += " ".repeat(frame.chunk.indent);
+      if (frame.chunk.omitBlank) frame.omitBlank = true;
+    }
+    if (frame.index >= frame.chunk.lines.length) {
+      pending.pop();
+      continue;
+    }
+    const line = frame.chunk.lines[frame.index++]!;
+    if (typeof line !== "string") {
+      pending.push({ chunk: line, index: 0, prefix: frame.prefix, omitBlank: frame.omitBlank });
+    } else if (line) {
+      output.push(frame.prefix + line);
+    } else if (!frame.omitBlank) {
+      output.push(frame.prefix.trimEnd());
     }
   }
 }
@@ -719,26 +780,14 @@ export function renderBlocksToMarkdown(input: {
     listStarts: listStarts(input.rootBlockIds, input.blocksById),
   };
 
-  const chunks: RenderChunk[] = [];
-
-  for (const rootId of input.rootBlockIds) {
-    const rendered = renderBlock(rootId, 0, state);
-    if (rendered.lines.length > 0) {
-      chunks.push(rendered);
-    }
-  }
-
   const lines: string[] = [];
-  for (let i = 0; i < chunks.length; i += 1) {
-    const chunk = chunks[i];
-    if (i > 0) {
-      const previous = chunks[i - 1];
-      const shouldInsertBlank = !(previous.isList && chunk.isList);
-      if (shouldInsertBlank) {
-        lines.push("");
-      }
-    }
-    lines.push(...chunk.lines);
+  let previousList = false;
+  for (const rootId of input.rootBlockIds) {
+    const chunk = renderTree(rootId, state);
+    if (!chunk.lines.length) continue;
+    if (lines.length && !(previousList && chunk.isList)) lines.push("");
+    appendLines(chunk, lines);
+    previousList = chunk.isList;
   }
 
   return {

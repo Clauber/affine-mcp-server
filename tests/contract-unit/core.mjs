@@ -13,6 +13,8 @@ import { registerDatabaseTools } from "../../dist/tools/contract/databases.js";
 import { buildView } from "../../dist/contract/views.js";
 import { registerPageTools, withSession } from "../../dist/tools/contract/pages.js";
 import { fetchAttachment, privateAddress, UploadStore } from "../../dist/contract/uploads.js";
+import { findBlobSourceDocs, listWorkspaceBlobs } from "../../dist/contract/attachments.js";
+import { registerFileTools } from "../../dist/tools/contract/files.js";
 import * as Y from "yjs";
 import { parseContractRef, formatContractRef } from "../../dist/contract/ids.js";
 import { paginate } from "../../dist/contract/pagination.js";
@@ -850,6 +852,118 @@ remoteUploads.close();
   } finally {
     ContractSession.open = previous;
     await server.close();
+  }
+}
+{
+  // AFFiNE 0.27.5 source-scoped blob v1 unit checks: 429/500 propagation, complete HTTP 200 checks, and unattached URLs.
+  let manifestStatus = 200;
+  let manifestEntries = [];
+  let blobStatus = 200;
+  let blobHeaders = { "content-type": "application/octet-stream" };
+  let blobBody = Buffer.from("ok");
+  let gqlStatus = 200;
+  const stub = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/graphql") {
+      res.statusCode = gqlStatus;
+      if (gqlStatus === 429) res.setHeader("retry-after", "3");
+      res.setHeader("content-type", "application/json");
+      res.end(gqlStatus === 200 ? JSON.stringify({ data: { workspace: { blobs: [{ key: "unattached-key", size: 2, mime: "text/plain" }] } } }) : JSON.stringify({ message: "error" }));
+      return;
+    }
+    if (url.pathname.endsWith("/readable-blob-manifest/v1")) {
+      res.statusCode = manifestStatus;
+      if (manifestStatus === 429) res.setHeader("retry-after", "4");
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ version: 1, entries: manifestEntries }));
+      return;
+    }
+    if (url.pathname.includes("/blobs/v1/")) {
+      res.statusCode = blobStatus;
+      if (blobStatus === 429) res.setHeader("retry-after", "5");
+      for (const [k, v] of Object.entries(blobHeaders)) res.setHeader(k, v);
+      res.end(req.method === "HEAD" ? undefined : blobBody);
+      return;
+    }
+    res.statusCode = 403;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ name: "UNSUPPORTED_CLIENT_VERSION", data: { requiredVersion: ">=0.27.0 (source-scoped blob protocol)" } }));
+  });
+  await new Promise((resolve) => stub.listen(0, "127.0.0.1", resolve));
+  const { port } = stub.address();
+  const gql = new GraphQLClient({ endpoint: `http://127.0.0.1:${port}/graphql`, bearer: "stub-token" });
+  const handlers = {};
+  const uploads = new UploadStore(gql);
+  const stubDoc = new Y.Doc();
+  const previous = ContractSession.open;
+  ContractSession.open = async () => ({ workspaceId: ws, meta: stubDoc.getMap("meta"), writeAttempts: 0, close: () => {} });
+  registerFileTools({
+    server: { registerTool: (name, _config, handler) => { handlers[name] = handler; } },
+    gql,
+    workspaceId: ws,
+    uploads,
+  });
+  try {
+    manifestStatus = 429;
+    await assert.rejects(
+      findBlobSourceDocs(gql, ws, new Set(["k1"])),
+      (err) => err instanceof ContractError && err.code === "rate_limited" && err.retry_after_seconds === 4,
+    );
+    manifestStatus = 500;
+    await assert.rejects(findBlobSourceDocs(gql, ws, new Set(["k1"])), /HTTP 500/);
+    gqlStatus = 429;
+    await assert.rejects(
+      listWorkspaceBlobs(gql, ws),
+      (err) => err instanceof ContractError && err.code === "rate_limited",
+    );
+    gqlStatus = 401;
+    await assert.rejects(
+      listWorkspaceBlobs(gql, ws),
+      (err) => err instanceof ContractError && err.code === "unauthorized",
+    );
+    gqlStatus = 503;
+    manifestStatus = 200;
+    manifestEntries = [];
+    await assert.rejects(
+      handlers.affine_get_file_content({ file_ref: "file://unattached-key" }),
+      /503|upstream_unavailable/i,
+    );
+    gqlStatus = 200;
+    manifestStatus = 200;
+    manifestEntries = [{ key: "attached-key", mime: "text/plain", size: 2, source: { type: "currentDoc", workspaceId: ws, docId } }];
+    // Unattached key must stay unresolved on source-scoped 0.27.5; attached key resolves to /blobs/v1/.
+    const urls = await handlers.affine_get_file_download_urls({ references: ["file://attached-key", "file://unattached-key"] });
+    assert.equal(urls.isError, undefined);
+    assert.equal(urls.structuredContent.files.length, 1);
+    assert.equal(urls.structuredContent.files[0].reference, "file://attached-key");
+    assert.ok(urls.structuredContent.files[0].url.includes(`/blobs/v1/attached-key?sourceType=currentDoc&docId=${docId}`));
+    assert.deepEqual(urls.structuredContent.unresolved, ["file://unattached-key"]);
+    // Incomplete downloads (204, 206, ranged 200) must be rejected; complete 200 succeeds.
+    for (const [status, headers] of [[204, {}], [206, { "content-range": "bytes 0-0/2" }], [200, { "content-range": "bytes 0-1/2" }]]) {
+      blobStatus = status;
+      blobHeaders = headers;
+      await assert.rejects(
+        handlers.affine_get_file_content({ file_ref: "file://attached-key" }),
+        new RegExp(`Blob download failed with HTTP ${status}`),
+      );
+    }
+    blobStatus = 429;
+    blobHeaders = {};
+    const limited = await handlers.affine_get_file_content({ file_ref: "file://attached-key" });
+    assert.equal(limited.isError, true);
+    assert.equal(limited.structuredContent.code, "rate_limited");
+    assert.equal(limited.structuredContent.retry_after_seconds, 5);
+    blobStatus = 200;
+    blobHeaders = { "content-type": "text/plain" };
+    blobBody = Buffer.from("ok");
+    const good = await handlers.affine_get_file_content({ file_ref: "file://attached-key" });
+    assert.equal(good.isError, undefined);
+    assert.equal(good.structuredContent.content, "ok");
+  } finally {
+    ContractSession.open = previous;
+    stubDoc.destroy();
+    uploads.close();
+    stub.close();
   }
 }
 console.log(

@@ -1,4 +1,5 @@
 import { pageIsTrashed } from "../../affine/metadata.js";
+import { isDeepStrictEqual as same } from "node:util";
 import { z } from "zod";
 import * as Y from "yjs";
 import { ContractTools, str, any, object, parent, paging, type ContractContext } from "./context.js";
@@ -108,11 +109,11 @@ export function registerDatabaseTools(context: ContractContext) {
         const previous = plain(raw.get(i)),
           next = columns.find((c) => c.id === previous.id);
         if (!next) raw.delete(i, 1);
-        else if (JSON.stringify(previous) !== JSON.stringify(next)) {
+        else if (!same(previous, next)) {
           const target = raw.get(i);
           if (target instanceof Y.Map) {
             for (const [key, value] of Object.entries(next))
-              if (JSON.stringify(plain(target.get(key))) !== JSON.stringify(value)) target.set(key, yValue(value));
+              if (!same(plain(target.get(key)), value)) target.set(key, yValue(value));
           } else {
             raw.delete(i, 1);
             raw.insert(i, [yValue(next)]);
@@ -281,7 +282,7 @@ export function registerDatabaseTools(context: ContractContext) {
         const rawColumns = view.get("columns") as Y.Array<any>,
           current = rawColumns.toArray().map(plain),
           ordered = orderViewColumns(columnsOf(block), a.properties, current);
-        if (JSON.stringify(current) !== JSON.stringify(ordered)) {
+        if (!same(current, ordered)) {
           rawColumns.delete(0, rawColumns.length);
           rawColumns.insert(0, ordered.map(yValue));
         }

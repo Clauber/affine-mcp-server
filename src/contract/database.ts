@@ -34,7 +34,7 @@ export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
   if (cached !== undefined && type) {
     const snapshot = get("contractNativeValue");
     const current = native instanceof Y.Text ? native.toDelta() : plain(native);
-    if (snapshot !== undefined && JSON.stringify(plain(snapshot)) === JSON.stringify(current)) return plain(cached);
+    if (snapshot !== undefined && same(plain(snapshot), current)) return plain(cached);
     // Legacy date copies retain the end date only while their native timestamp still matches.
     if (snapshot === undefined && type === "date" && Date.parse(plain(cached)?.start) === native) return plain(cached);
   }

@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 
 import { GraphQLClient } from "../graphqlClient.js";
-import { text, toolError } from "../util/mcp.js";
+import { text, toolError, ToolFailure } from "../util/mcp.js";
 
 const MAX_NOTIFICATION_PAGE_SIZE = 100;
 const MAX_GRAPHQL_OFFSET = 2_147_483_647;
@@ -30,6 +30,9 @@ const NotificationListInputShape = {
   unreadOnly: z.boolean()
     .optional()
     .describe("Return only unread notifications from the fetched server page; this is not a server-wide unread query."),
+  includeBody: z.boolean()
+    .optional()
+    .describe("Set false to omit notification bodies when only metadata or unread counts are needed. Defaults to true."),
 };
 
 const NotificationListInput = z.object(NotificationListInputShape)
@@ -85,6 +88,9 @@ function responseContractError(message: string): NotificationResponseContractErr
 
 function isAuthenticationError(error: unknown): boolean {
   if (error instanceof NotificationAuthenticationError) return true;
+  if (error instanceof ToolFailure && (error.code === "auth_required" || error.code === "access_denied")) {
+    return true;
+  }
   const message = error instanceof Error ? error.message : String(error);
   return /GraphQL HTTP (?:401|403)\b|\b(?:unauthenticated|unauthorized|forbidden|authentication required|login required|not authenticated|not logged in|not signed in|must be signed in|permission denied|access denied)\b/i.test(
     message,
@@ -140,6 +146,9 @@ function requireNotificationConnection(data: unknown): NotificationConnection {
     if (typeof edge.node.id !== "string" || edge.node.id.length === 0) {
       throw responseContractError(`notifications.edges[${index}].node.id is missing or malformed`);
     }
+    if (typeof edge.node.read !== "boolean") {
+      throw responseContractError(`notifications.edges[${index}].node.read is missing or malformed`);
+    }
     return {
       cursor: edge.cursor,
       node: edge.node as NotificationNode,
@@ -165,6 +174,12 @@ function requireNotificationConnection(data: unknown): NotificationConnection {
     typeof connection.pageInfo.endCursor !== "string"
   ) {
     throw responseContractError("notifications.pageInfo.endCursor is malformed");
+  }
+
+  if (connection.pageInfo.hasNextPage && (
+    typeof connection.pageInfo.endCursor !== "string" || !connection.pageInfo.endCursor.trim()
+  )) {
+    throw responseContractError("notifications.pageInfo.endCursor is missing or malformed for the next page");
   }
 
   return {
@@ -243,7 +258,7 @@ export function registerNotificationTools(server: McpServer, gql: GraphQLClient)
 
     try {
       const query = `
-        query GetNotifications($pagination: PaginationInput!) {
+        query GetNotifications($pagination: PaginationInput!, $includeBody: Boolean!) {
           currentUser {
             notifications(pagination: $pagination) {
               edges {
@@ -251,7 +266,7 @@ export function registerNotificationTools(server: McpServer, gql: GraphQLClient)
                 node {
                   id
                   type
-                  body
+                  body @include(if: $includeBody)
                   read
                   level
                   createdAt
@@ -272,8 +287,19 @@ export function registerNotificationTools(server: McpServer, gql: GraphQLClient)
         ...(parsed.offset !== undefined ? { offset: parsed.offset } : {}),
         ...(parsed.after !== undefined ? { after: parsed.after } : {}),
       };
-      const data = await gql.request<unknown>(query, { pagination });
+      const data = await gql.request<unknown>(query, {
+        pagination,
+        includeBody: parsed.includeBody ?? true,
+      });
       const connection = requireNotificationConnection(data);
+      if (connection.edges.length > first || connection.edges.length > connection.totalCount) {
+        throw responseContractError("notification page contains more edges than the requested or total count");
+      }
+      if (connection.pageInfo.hasNextPage && (
+        connection.edges.length === 0 || connection.pageInfo.endCursor === parsed.after
+      )) {
+        throw responseContractError("notification page did not advance the cursor");
+      }
 
       return text(normalizeNotificationConnection(connection, {
         first,
@@ -344,11 +370,12 @@ export function registerNotificationTools(server: McpServer, gql: GraphQLClient)
         serverResult,
         message: "AFFiNE reported that all notifications were marked as read.",
       });
-    } catch (error: any) {
-      const failure = notificationFailure(error);
+    } catch (error) {
+      // A timed-out write may have applied. Retrying could mark notifications
+      // that arrived after the original call as read too.
       return toolError(error, {
         code: "notification_update_failed",
-        retryable: failure.retryable,
+        retryable: false,
         data: {
           kind: "notification.read_all",
           applied: false,

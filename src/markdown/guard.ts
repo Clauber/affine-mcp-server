@@ -301,6 +301,9 @@ function written(operations: MarkdownOperation[]) {
       case "bookmark":
         Object.assign(block, { flavour: "affine:bookmark", url: operation.url, caption: operation.caption ?? null });
         break;
+      case "image":
+        Object.assign(block, { flavour: "affine:image", sourceId: operation.sourceId, caption: operation.caption ?? null });
+        break;
       case "latex":
         Object.assign(block, { flavour: "affine:latex", latex: operation.latex });
         break;

@@ -9,6 +9,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
  * - read_doc preserves those reference page ids in each block row
  * - plain blocks expose an empty linkedDocIds array for backward-safe scanning
  */
+import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -45,11 +46,7 @@ function expectTruthy(value, message) {
 }
 
 function expectDeepEqual(actual, expected, message) {
-  const actualJson = JSON.stringify(actual);
-  const expectedJson = JSON.stringify(expected);
-  if (actualJson !== expectedJson) {
-    throw new Error(`${message}: expected ${expectedJson}, got ${actualJson}`);
-  }
+  assert.deepEqual(actual, expected, message);
 }
 
 async function delay(ms) {
@@ -272,6 +269,29 @@ async function main() {
     const plainBlock = read.blocks.find(block => block.id === plainParagraph.blockId);
     expectTruthy(plainBlock, "plain paragraph block");
     expectDeepEqual(plainBlock.linkedDocIds, [], "plain paragraph linkedDocIds");
+
+    const targeted = await call("read_doc", {
+      workspaceId,
+      docId: hostDocId,
+      blockIds: [plainParagraph.blockId, linkedParagraph.blockId, "missing-block-id"],
+    });
+    expectDeepEqual(
+      targeted.blocks.map(block => block.id),
+      [linkedParagraph.blockId, plainParagraph.blockId],
+      "targeted read keeps document order and omits unselected blocks",
+    );
+    expectDeepEqual(targeted.missingBlockIds, ["missing-block-id"], "targeted read reports missing ids");
+    expectDeepEqual(
+      targeted.blocks.find(block => block.id === linkedParagraph.blockId).deltas,
+      linkedBlock.deltas,
+      "targeted read preserves native rich-text deltas",
+    );
+    expectTruthy(targeted.plainText.includes("Plain paragraph"), "targeted plainText includes selected text");
+    expectTruthy(!targeted.plainText.includes("placeholder list"), "targeted plainText excludes unselected text");
+    expectTruthy(!targeted.plainText.includes("host body"), "targeted plainText excludes other document text");
+    expectTruthy(targeted.title === null, "targeted read omits an unselected document title");
+    expectTruthy(!("markdown" in targeted), "targeted read does not return rendered markdown");
+    expectTruthy(targeted.revision === read.revision, "targeted read includes the document revision");
 
     // AEK-415: linked-doc and synced-doc cards name their target page and its title in place.
     const linkedCard = await call("append_block", { workspaceId, docId: hostDocId, type: "embed_linked_doc", pageId: firstTargetDocId });

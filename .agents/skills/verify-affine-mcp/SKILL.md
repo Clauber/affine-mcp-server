@@ -1,6 +1,6 @@
 ---
 name: verify-affine-mcp
-description: Verify affine-mcp-server's affine_* Notion contract tools (the St. Paul Client Brain workflow) against a disposable AFFiNE 0.27.4 stack over MCP stdio, at an exact git SHA, with JSON receipts. Use before merging or shipping any change to the affine_* tools, docs/notion-contract.md, or docs/notion-contract-affine-mapping.md.
+description: Verify affine-mcp-server's affine_* Notion contract tools (the St. Paul Client Brain workflow) against a disposable AFFiNE 0.27.5 stack over MCP stdio, at an exact git SHA, with JSON receipts. Use before merging or shipping any change to the affine_* tools, docs/notion-contract.md, or docs/notion-contract-affine-mapping.md.
 ---
 
 # Verify the affine_* contract tools
@@ -10,14 +10,14 @@ The user of this surface is an MCP client agent. It starts `dist/index.js` over 
 - `tests/contract/client-brain-acceptance.mjs` runs the 7-step Client Brain acceptance test from `docs/notion-contract.md`, in one fresh workspace.
 - `tests/contract/contract-conformance.mjs` checks every one of the 30 tools' result shapes, plus the error, warning, schema, pagination and ID rules.
 - `tests/contract/contract-regressions.mjs` replays each data-loss and block-identity bug the branch audits found (W06 and up), each in its own page of a fresh workspace.
-- `tests/contract/notion-migration.mjs` migrates the VibeGate feature database (AEK-415, `tests/contract/fixtures/notion-vibegate-features.json`): native title and linked rows, property order and values, Notion option colors with the brown fallback, view name, order and visibility, in-place repair of a database built with the old tools, the old `update_database_row` title write, nested lists and HTML blocks. `tests/contract/notion-migration-ui.mjs` then opens the same databases in the AFFiNE web app, starting signed out, and checks the title column, column order, hidden columns, view name and each option chip's rendered color after a reload. It reads the IDs the API suite wrote to `RECEIPTS_DIR` and saves screenshots and a video to `OUT`.
+- `tests/contract/notion-migration.mjs` migrates the VibeGate feature database (AEK-415, `tests/contract/fixtures/notion-vibegate-features.json`): native title and linked rows, property order and values, Notion option colors with the brown fallback, view name, order and visibility, in-place repair of a database built with the old tools, the old `update_database_row` title write, nested lists, HTML blocks, and `S03` (`space:join-batch` protocol 1 write/readback plus protocol 2 write fail-closed on AFFiNE 0.27.5). `tests/contract/notion-migration-ui.mjs` then opens the same databases in the AFFiNE web app, starting signed out, and checks the title column, column order, hidden columns, view name and each option chip's rendered color after a reload. It reads the IDs the API suite wrote to `RECEIPTS_DIR` and saves screenshots and a video to `OUT`.
 - `tests/contract/doctor.mjs` is the read-only health check. `tests/contract/harness.mjs` is shared by all of them.
 
 The binding sources are `docs/notion-contract.md`, `docs/notion-contract-affine-mapping.md` and the AEK-412 and AEK-415 specs. Assert only what they promise. A failing check is a finding against the implementation. Never weaken a check to make it pass.
 
 ## Launch
 
-Each suite needs a running AFFiNE 0.27.4 on a loopback port and that stack's private env file. The file holds `PORT`, `AFFINE_ADMIN_EMAIL` and `AFFINE_ADMIN_PASSWORD`. The harness refuses non-loopback targets.
+Each suite needs a running AFFiNE 0.27.5 on a loopback port and that stack's private env file. The file holds `PORT`, `AFFINE_ADMIN_EMAIL` and `AFFINE_ADMIN_PASSWORD`. The harness refuses non-loopback targets.
 
 To reuse a running stack, point `AFFINE_ENV_FILE` at its env file. For AEK-412 that is compose project `aek412_affine` on port 3412, with env file `~/.local/state/aek412/affine.env`. Never stop, restart or remove a stack you did not start.
 
@@ -27,14 +27,16 @@ To start a fresh stack from an empty data dir, run this from the repo root. Pick
 export PORT=3413 COMPOSE_PROJECT_NAME=verify_affine_mcp_3413
 export AFFINE_TEST_ENV_FILE="$HOME/.local/state/verify-affine-mcp/affine-$PORT.env"
 mkdir -p "$(dirname "$AFFINE_TEST_ENV_FILE")"
+export AFFINE_REVISION=0.27.5
 bash -c '. tests/generate-test-env.sh'          # random admin and DB passwords, file mode 600
 docker compose --env-file "$AFFINE_TEST_ENV_FILE" -p "$COMPOSE_PROJECT_NAME" -f docker/docker-compose.yml up -d
 (set -a; . "$AFFINE_TEST_ENV_FILE"; set +a; AFFINE_BASE_URL=http://localhost:$PORT node tests/acquire-credentials.mjs)
+(set -a; . "$AFFINE_TEST_ENV_FILE"; set +a; AFFINE_BASE_URL=http://localhost:$PORT node tests/configure-test-instance.mjs)
 ```
 
-`up -d` runs the migration job before the app starts. `acquire-credentials.mjs` waits for health and creates the admin user. The stack is ready when the doctor prints only `OK` lines. A healthy container alone does not mean ready. Postgres can be healthy while migrations still run.
+`up -d` runs the migration job before the app starts. `acquire-credentials.mjs` waits for health and creates the admin user. `configure-test-instance.mjs` disables AFFiNE 0.27.5 throttling, clears `auth.newAccountActionDelay`, and raises `auth.signInRateLimit` (`ipLimit` and `emailLimit` to at least 1,000, preserving `ttl`) for multi-process test runs. The stack is ready when the doctor prints only `OK` lines. A healthy container alone does not mean ready. Postgres can be healthy while migrations still run.
 
-The image tag defaults to `stable`. The doctor fails unless `/info` reports `0.27.4`. Set `AFFINE_REVISION` before `generate-test-env.sh` to pin another tag, and set `AFFINE_EXPECT_VERSION` only when the contract target itself changes.
+The image tag defaults to `stable`. The doctor fails unless `/info` reports `0.27.5`. Set `AFFINE_REVISION` before `generate-test-env.sh` to pin another tag, and set `AFFINE_EXPECT_VERSION` only when the contract target itself changes.
 
 ## Doctor
 
@@ -42,7 +44,7 @@ The image tag defaults to `stable`. The doctor fails unless `/info` reports `0.2
 AFFINE_ENV_FILE=~/.local/state/aek412/affine.env .agents/skills/verify-affine-mcp/verify.sh doctor
 ```
 
-It checks four things. `/info` must report `0.27.4`. The admin sign-in must return 200. The server entry must exist, and it prints that entry's git SHA. All 30 `affine_*` tools must be registered. It changes nothing and writes no receipts. Run it first, and again whenever a run looks wrong.
+It checks four things. `/info` must report `0.27.5`. The admin sign-in must return 200. The server entry must exist, and it prints that entry's git SHA. All 30 `affine_*` tools must be registered. It changes nothing and writes no receipts. Run it first, and again whenever a run looks wrong.
 
 ## Drive
 

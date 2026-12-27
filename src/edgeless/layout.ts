@@ -97,11 +97,13 @@ export function encloseBounds(
     maxX = Math.max(maxX, c.x + c.w);
     maxY = Math.max(maxY, c.y + c.h);
   }
+  const x = Math.floor(minX - padding);
+  const y = Math.floor(minY - padding - titleBand);
   return {
-    x: Math.floor(minX - padding),
-    y: Math.floor(minY - padding - titleBand),
-    w: Math.max(1, Math.ceil(maxX - minX + padding * 2)),
-    h: Math.max(1, Math.ceil(maxY - minY + padding * 2 + titleBand)),
+    x,
+    y,
+    w: Math.max(1, Math.ceil(maxX + padding) - x),
+    h: Math.max(1, Math.ceil(maxY + padding) - y),
   };
 }
 
@@ -127,15 +129,21 @@ export function parseXywhString(
   value: unknown
 ): { x: number; y: number; width: number; height: number } | null {
   if (typeof value !== "string") return null;
-  const m = value.match(
-    /^\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*$/
-  );
-  if (!m) return null;
-  return { x: Number(m[1]), y: Number(m[2]), width: Number(m[3]), height: Number(m[4]) };
+  const tuple = value.trim();
+  if (!tuple.startsWith("[") || !tuple.endsWith("]")) return null;
+  const parts = tuple.slice(1, -1).split(",").map(part => part.trim());
+  if (parts.length !== 4 || parts.some(part => !/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(part))) return null;
+  const [x, y, width, height] = parts.map(Number);
+  if (![x, y, width, height, x + width, y + height].every(Number.isFinite) || width < 0 || height < 0) return null;
+  return { x, y, width, height };
 }
 
 /** Inverse of `parseXywhString`. */
 export function formatXywhString(x: number, y: number, width: number, height: number): string {
+  if (![x, y, width, height, x + width, y + height].every(Number.isFinite)) {
+    throw new RangeError("Canvas bounds and their extents must be finite.");
+  }
+  if (width < 0 || height < 0) throw new RangeError("Canvas bounds must have non-negative dimensions.");
   return `[${x},${y},${width},${height}]`;
 }
 
@@ -245,10 +253,11 @@ export function estimateConnectorLabelXYWH(
   midpoint: { x: number; y: number } | null,
   maxWidth: number
 ): [number, number, number, number] {
-  const charWidth = fontSize * 0.55;
-  const estimatedW = Math.max(16, Math.ceil(labelText.length * charWidth));
-  const w = Math.min(estimatedW, maxWidth);
-  const h = Math.ceil(fontSize + 4);
+  const widths = labelText.split("\n").map(line => [...line].reduce((length, char) =>
+    length + fontSize * (/\p{ASCII}/u.test(char) ? 0.55 : 1), 0));
+  const w = Math.min(maxWidth, Math.ceil(widths.reduce((max, width) => Math.max(max, width), 16)));
+  const lines = widths.reduce((count, width) => count + Math.max(1, Math.ceil(width / w)), 0);
+  const h = Math.ceil((fontSize + 4) * lines);
   if (!midpoint) return [0, 0, Math.max(w, 16), Math.max(h, 16)];
   return [Math.round(midpoint.x - w / 2), Math.round(midpoint.y - h / 2), w, h];
 }

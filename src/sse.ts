@@ -9,6 +9,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
+import { callerForRequest, loadCallerPolicies, type AccessPolicy } from "./callerPolicy.js";
 import type { ServerConfig } from "./config.js";
 import { registerHttpDiagnosticsRoutes } from "./httpDiagnostics.js";
 import { createHttpAuthState, registerHttpAuthRoutes } from "./httpAuth.js";
@@ -25,6 +26,7 @@ type HttpTransport = StreamableHTTPServerTransport | SSEServerTransport;
 
 type TrackedSession = {
   activeRequests: number;
+  identity?: string;
   kind: "streamable" | "legacy-sse";
   lastActivityAt: number;
   transport: HttpTransport;
@@ -85,10 +87,11 @@ function closeHttpServer(server: HttpServer): Promise<void> {
 }
 
 export async function startHttpMcpServer(
-  createMcpServer: () => Promise<McpServer>,
+  createMcpServer: (beginToolCall?: () => () => void, callerPolicy?: AccessPolicy, callerSubject?: string) => Promise<McpServer>,
   config: ServerConfig,
 ): Promise<HttpMcpServerHandle> {
   const runtimeConfig: HttpRuntimeConfig = loadHttpRuntimeConfig();
+  const callerPolicies = loadCallerPolicies(process.env, config.authMode, config.defaultWorkspaceId, config.baseUrl);
   const { host, port, authToken: httpAuthToken, allowedOrigins, allowAllOrigins } = config.http;
 
   // --- Bearer Token guard (AFFINE_MCP_HTTP_TOKEN) ---
@@ -185,7 +188,7 @@ export async function startHttpMcpServer(
       return (
         hostname === "localhost" ||
         hostname === "127.0.0.1" ||
-        hostname === "::1"
+        hostname === "[::1]"
       );
     } catch {
       return false;
@@ -207,7 +210,7 @@ export async function startHttpMcpServer(
         : callback(new Error("Origin not allowed"));
     },
     methods: ["GET", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "mcp-session-id"],
+    allowedHeaders: ["Content-Type", "Authorization", "mcp-session-id", "mcp-protocol-version"],
     exposedHeaders: ["mcp-session-id"],
   };
 
@@ -235,6 +238,13 @@ export async function startHttpMcpServer(
   // The auth scheme match is case-insensitive for client compatibility.
   // OPTIONS is allowed through so CORS preflight can complete before auth is checked.
   const { authMiddleware } = authState;
+  const requireCaller = (req: Request, res: Response, next: NextFunction) => {
+    if (callerPolicies && req.method !== "OPTIONS" && !callerForRequest(req, callerPolicies)) {
+      sendJsonRpcError(res, 403, -32003, "This OAuth caller is not allowed.");
+      return;
+    }
+    next();
+  };
   registerHttpAuthRoutes(app, authState, corsMiddleware);
   registerHttpDiagnosticsRoutes(app, config, authState, corsMiddleware);
 
@@ -278,9 +288,11 @@ export async function startHttpMcpServer(
     sessionId: string,
     transport: HttpTransport,
     kind: TrackedSession["kind"],
+    identity?: string,
   ) => {
     sessions.set(sessionId, {
       activeRequests: 0,
+      identity,
       kind,
       lastActivityAt: Date.now(),
       transport,
@@ -336,7 +348,7 @@ export async function startHttpMcpServer(
   // Single endpoint /mcp (GET / POST / DELETE) replaces the old two-endpoint SSE
   // pattern. Use this for all new integrations.
   // ===========================================================================
-  app.all("/mcp", corsMiddleware, authMiddleware, async (req, res) => {
+  app.all("/mcp", corsMiddleware, authMiddleware, requireCaller, async (req, res) => {
     console.error(`[affine-mcp] Received ${req.method} request to /mcp`);
     let newTransport: StreamableHTTPServerTransport | undefined;
     let releaseReservation: (() => void) | undefined;
@@ -353,7 +365,14 @@ export async function startHttpMcpServer(
       const sessionId = Array.isArray(sidHeader) ? sidHeader[0] : sidHeader;
 
       let transport: StreamableHTTPServerTransport;
+      const caller = callerForRequest(req, callerPolicies);
+      const identity = authState.sessionIdentity(req);
       const existing = sessionId ? sessions.get(sessionId) : undefined;
+
+      if (existing && existing.identity !== identity) {
+        sendJsonRpcError(res, 404, -32001, "Session not found");
+        return;
+      }
 
       if (existing?.transport instanceof StreamableHTTPServerTransport) {
         transport = existing.transport;
@@ -361,6 +380,11 @@ export async function startHttpMcpServer(
       } else if (!sessionId && req.method === "POST") {
         // Parse body only for the initialize POST (lazy — avoids consuming the stream early).
         if (!(await parseJsonBody(req, res))) return;
+        if (res.destroyed) return;
+        if (shutdownPromise) {
+          rejectUnavailable(res, "Server is shutting down");
+          return;
+        }
 
         if (!isInitializeRequest(req.body)) {
           sendJsonRpcError(res, 400, -32000, "Bad Request: Not an initialize request");
@@ -381,7 +405,10 @@ export async function startHttpMcpServer(
             console.error(
               `[affine-mcp] StreamableHTTP session initialized: ${sid}`,
             );
-            registerSession(sid, transport, "streamable");
+            registerSession(sid, transport, "streamable", identity);
+            res.once("close", () => {
+              if (!res.writableFinished) void closeSession(sid, "initialize response disconnected");
+            });
             endSessionRequest = beginSessionRequest(sid, req.method);
           },
         });
@@ -395,7 +422,12 @@ export async function startHttpMcpServer(
           }
         };
 
-        const mcpServer = await createMcpServer();
+        const mcpServer = await createMcpServer(undefined, caller?.policy, caller?.subject);
+        if (res.destroyed || shutdownPromise) {
+          await transport.close();
+          if (!res.destroyed) rejectUnavailable(res, "Server is shutting down");
+          return;
+        }
         await mcpServer.connect(transport);
       } else if (sessionId && !existing) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
@@ -443,14 +475,20 @@ export async function startHttpMcpServer(
   // migrated to the Streamable HTTP transport above.
   // @deprecated — SSEServerTransport is deprecated by the SDK; use /mcp for new clients.
   // ===========================================================================
-  app.get("/sse", corsMiddleware, authMiddleware, async (req, res) => {
+  app.get("/sse", corsMiddleware, authMiddleware, requireCaller, async (req, res) => {
     let transport: SSEServerTransport | undefined;
+    let releaseReservation: (() => void) | undefined;
     try {
       if (shutdownPromise) {
         rejectUnavailable(res, "Server is shutting down");
         return;
       }
-      if (!hasSessionCapacity()) {
+      if (req.method !== "GET") {
+        res.set("Allow", "GET, OPTIONS").status(405).end();
+        return;
+      }
+      releaseReservation = reserveSessionSlot() || undefined;
+      if (!releaseReservation) {
         rejectSessionCapacity(res);
         return;
       }
@@ -458,14 +496,25 @@ export async function startHttpMcpServer(
       // @ts-ignore — intentional: SSEServerTransport retained for backward compat only
       transport = new SSEServerTransport("/messages", res);
       const sessionId = transport.sessionId;
-      registerSession(sessionId, transport, "legacy-sse");
+      const caller = callerForRequest(req, callerPolicies);
+      // Legacy SSE acknowledges POSTs before their dispatched tools settle.
+      const mcpServer = await createMcpServer(
+        () => beginSessionRequest(sessionId, "POST"),
+        caller?.policy, caller?.subject,
+      );
+      if (res.destroyed) return;
+      if (shutdownPromise) {
+        rejectUnavailable(res, "Server is shutting down");
+        return;
+      }
+      releaseReservation();
+      registerSession(sessionId, transport, "legacy-sse", authState.sessionIdentity(req));
 
       res.on("close", () => {
         console.error(`[affine-mcp] Legacy SSE session closed: ${sessionId}`);
         removeSession(sessionId, transport!);
       });
 
-      const mcpServer = await createMcpServer();
       await mcpServer.connect(transport);
       console.error(
         `[affine-mcp] Legacy SSE session established: ${sessionId}`,
@@ -480,6 +529,8 @@ export async function startHttpMcpServer(
       console.error("[affine-mcp] Error establishing legacy SSE stream:", e);
       if (!res.headersSent)
         res.status(500).send("Error establishing SSE stream");
+    } finally {
+      releaseReservation?.();
     }
   });
 
@@ -487,6 +538,7 @@ export async function startHttpMcpServer(
     "/messages",
     corsMiddleware,
     authMiddleware,
+    requireCaller,
     async (req, res) => {
       if (shutdownPromise) {
         rejectUnavailable(res, "Server is shutting down");
@@ -504,6 +556,10 @@ export async function startHttpMcpServer(
       }
 
       const session = sessions.get(sessionId);
+      if ((config.authMode === "oauth" && !session) || (session && session.identity !== authState.sessionIdentity(req))) {
+        sendJsonRpcError(res, 404, -32001, "Session not found");
+        return;
+      }
       if (!(session?.transport instanceof SSEServerTransport)) {
         sendJsonRpcError(
           res,
