@@ -900,4 +900,101 @@ await run.check("W67-table-header-deltas-and-rejected-linkedpage", "append_block
   r.assert(afterRejected?.[1]?.[0]?.[0]?.attributes?.reference?.pageId === targetId, `post-rejection LinkedPage pageId mismatch: ${JSON.stringify(afterRejected)}`);
 });
 
+await run.check("W68-linked-row-reference-title-update", "AEK-427: writing a linked row's own LinkedPage reference delta back in cells.Title succeeds through update_database_row and update_database_rows without altering the reference or linked doc title, while empty titles and mismatched LinkedPage references are refused with nothing written", async r => {
+  const host = await newPage(r, "AEK-427 Linked Row Host", "Host page.\n");
+  const target = await r.tool("create_doc", { title: "AEK-427 Target Title", content: "" }, undefined, "create linked target doc");
+  const otherTarget = await r.tool("create_doc", { title: "AEK-427 Other Target", content: "" }, undefined, "create alternate target doc");
+  const db = await r.tool("compose_database_from_intent", {
+    docId: host.id,
+    intent: "table",
+    title: "AEK-427 DB",
+    columns: [{ name: "Notes", type: "rich-text" }],
+  }, undefined, "create database for linked-row title checks");
+
+  const linkedTitleDelta = [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: target.docId } } }];
+  const mismatchedTitleDelta = [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: otherTarget.docId } } }];
+  const added = await r.tool("add_database_row", {
+    docId: host.id,
+    databaseBlockId: db.databaseBlockId,
+    cells: { Title: linkedTitleDelta, Notes: "initial" },
+  }, undefined, "add linked row");
+
+  const readState = async label => {
+    const cellsRes = await r.tool("read_database_cells", {
+      docId: host.id,
+      databaseBlockId: db.databaseBlockId,
+      rowBlockIds: [added.rowBlockId],
+    }, undefined, `read row (${label})`);
+    const targetDoc = await r.tool("read_doc", { docId: target.docId }, undefined, `read target doc (${label})`);
+    return { row: cellsRes.rows[0], targetTitle: targetDoc.title };
+  };
+
+  const singleRes = await r.call("update_database_row", {
+    docId: host.id,
+    databaseBlockId: db.databaseBlockId,
+    rowBlockId: added.rowBlockId,
+    cells: { Title: linkedTitleDelta, Notes: "single-updated" },
+  });
+  const afterSingle = await readState("after single update");
+
+  const batchRes = await r.call("update_database_rows", {
+    docId: host.id,
+    databaseBlockId: db.databaseBlockId,
+    rows: [{ rowBlockId: added.rowBlockId, cells: { Title: linkedTitleDelta, Notes: "batch-updated" } }],
+  });
+  const afterBatch = await readState("after batch update");
+
+  const emptyRes = await r.call("update_database_row", {
+    docId: host.id,
+    databaseBlockId: db.databaseBlockId,
+    rowBlockId: added.rowBlockId,
+    cells: { Title: "", Notes: "should-not-write-empty" },
+  });
+  const spacesRes = await r.call("update_database_row", {
+    docId: host.id,
+    databaseBlockId: db.databaseBlockId,
+    rowBlockId: added.rowBlockId,
+    cells: { Title: "   ", Notes: "should-not-write-spaces" },
+  });
+  const mismatchedRes = await r.call("update_database_row", {
+    docId: host.id,
+    databaseBlockId: db.databaseBlockId,
+    rowBlockId: added.rowBlockId,
+    cells: { Title: mismatchedTitleDelta, Notes: "should-not-relink" },
+  });
+  const afterRejected = await readState("after rejected updates");
+
+  r.output("aek427", {
+    targetDocId: target.docId,
+    single: { isError: singleRes.isError, payload: singleRes.payload, afterSingle },
+    batch: { isError: batchRes.isError, payload: batchRes.payload, afterBatch },
+    rejected: {
+      empty: { isError: emptyRes.isError, payload: emptyRes.payload },
+      spaces: { isError: spacesRes.isError, payload: spacesRes.payload },
+      mismatched: { isError: mismatchedRes.isError, payload: mismatchedRes.payload },
+      afterRejected,
+    },
+  });
+
+  r.assert(!singleRes.isError, `update_database_row rejected own LinkedPage title delta: ${JSON.stringify(singleRes.payload)}`);
+  r.assert(afterSingle.row?.linkedDocId === target.docId, `linkedDocId changed after single update: ${JSON.stringify(afterSingle.row)}`);
+  r.assert(isDeepStrictEqual(afterSingle.row?.titleDeltas, linkedTitleDelta), `titleDeltas changed after single update: ${JSON.stringify(afterSingle.row?.titleDeltas)}`);
+  r.assert(afterSingle.row?.cells?.Notes?.value === "single-updated", `Notes not updated on single update: ${JSON.stringify(afterSingle.row?.cells)}`);
+  r.assert(afterSingle.targetTitle === "AEK-427 Target Title", `linked doc title changed after single update: ${JSON.stringify(afterSingle.targetTitle)}`);
+
+  r.assert(!batchRes.isError, `update_database_rows rejected own LinkedPage title delta: ${JSON.stringify(batchRes.payload)}`);
+  r.assert(afterBatch.row?.linkedDocId === target.docId, `linkedDocId changed after batch update: ${JSON.stringify(afterBatch.row)}`);
+  r.assert(isDeepStrictEqual(afterBatch.row?.titleDeltas, linkedTitleDelta), `titleDeltas changed after batch update: ${JSON.stringify(afterBatch.row?.titleDeltas)}`);
+  r.assert(afterBatch.row?.cells?.Notes?.value === "batch-updated", `Notes not updated on batch update: ${JSON.stringify(afterBatch.row?.cells)}`);
+  r.assert(afterBatch.targetTitle === "AEK-427 Target Title", `linked doc title changed after batch update: ${JSON.stringify(afterBatch.targetTitle)}`);
+
+  r.assert(emptyRes.isError && /cannot be empty; nothing was written/.test(JSON.stringify(emptyRes.payload)), `empty title was not refused: ${JSON.stringify(emptyRes.payload)}`);
+  r.assert(spacesRes.isError && /cannot be empty; nothing was written/.test(JSON.stringify(spacesRes.payload)), `whitespace title was not refused: ${JSON.stringify(spacesRes.payload)}`);
+  r.assert(mismatchedRes.isError && /pass linkedDocId to relink/.test(JSON.stringify(mismatchedRes.payload)), `mismatched LinkedPage title was not refused: ${JSON.stringify(mismatchedRes.payload)}`);
+  r.assert(afterRejected.row?.linkedDocId === target.docId, `linkedDocId mutated by rejected updates: ${JSON.stringify(afterRejected.row)}`);
+  r.assert(isDeepStrictEqual(afterRejected.row?.titleDeltas, linkedTitleDelta), `titleDeltas mutated by rejected updates: ${JSON.stringify(afterRejected.row?.titleDeltas)}`);
+  r.assert(afterRejected.row?.cells?.Notes?.value === "batch-updated", `rejected updates mutated Notes: ${JSON.stringify(afterRejected.row?.cells)}`);
+  r.assert(afterRejected.targetTitle === "AEK-427 Target Title", `rejected updates mutated target doc title: ${JSON.stringify(afterRejected.targetTitle)}`);
+});
+
 process.exit(await run.finish({ workspaceId }));
