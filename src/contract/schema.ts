@@ -78,7 +78,13 @@ export function columnFromInput(name: string, spec: any, existing?: Column, warn
       message: `Property "${spec.name ?? name}" is stored as ordered page links in a rich-text column because AFFiNE has no native relation column; links do not auto-sync.`,
     });
   }
-  return { ...existing, id: existing?.id ?? randomUUID(), name: spec.name ?? name, type: codec.affineType, data };
+  return {
+    ...existing,
+    id: existing?.id ?? randomUUID(),
+    name: spec.name ?? name,
+    type: existing?.type ?? codec.affineType,
+    data,
+  };
 }
 // requireTitle is false only for a database the old tools left without a title column.
 export function validateColumns(columns: Column[], requireTitle = true) {

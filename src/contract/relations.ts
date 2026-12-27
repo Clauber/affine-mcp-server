@@ -1,10 +1,11 @@
+import { isDeepStrictEqual as same } from "node:util";
 import * as Y from "yjs";
 import { pageIsTrashed } from "../affine/metadata.js";
 import type { ContractSession } from "../affine/contractSession.js";
 import { children } from "../affine/contractSession.js";
 import { sourceIdMapKey, sourceIdProp, pendingRelationsKey } from "./keys.js";
 import { columnsOf } from "./schema.js";
-import { columnType, plain, type Column, type RelationSlot } from "./properties.js";
+import { columnType, decodeProperty, plain, type Column, type RelationSlot } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
 
 const HEX32 = /^[0-9a-f]{32}$/i;
@@ -33,32 +34,60 @@ export function normalizeSourceId(raw: string): string {
   return candidate;
 }
 
+function activePageMap(session: ContractSession): Map<string, Y.Map<any>> {
+  return new Map(
+    session
+      .pages()
+      .filter((p) => !pageIsTrashed(p) && !p.get("contractHolding"))
+      .map((p) => [String(p.get("id")), p]),
+  );
+}
+
+/** Returns an attached Y.Map for the Notion-to-AFFiNE ID map (attaching plain-object fallback only on create). */
 export function sourceIdMap(session: ContractSession, create = false): Y.Map<string> | undefined {
-  let map = session.meta.get(sourceIdMapKey);
-  if (map instanceof Y.Map) return map;
-  if (map && typeof map === "object") {
-    const converted = new Y.Map<string>(Object.entries(map));
-    if (create) session.meta.set(sourceIdMapKey, converted);
-    return converted;
-  }
+  const raw = session.meta.get(sourceIdMapKey);
+  if (raw instanceof Y.Map) return raw;
   if (!create) return undefined;
-  map = new Y.Map<string>();
+  const map = new Y.Map<string>();
   session.meta.set(sourceIdMapKey, map);
+  if (raw && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) map.set(String(k), String(v));
+  }
   return map;
+}
+
+export function readSourceIdMap(session: ContractSession): Record<string, string> {
+  const raw = session.meta.get(sourceIdMapKey);
+  if (!raw) return {};
+  if (raw instanceof Y.Map) {
+    return Object.fromEntries([...raw.entries()].map(([k, v]) => [String(k), String(v)]));
+  }
+  if (typeof raw === "object") {
+    return Object.fromEntries(Object.entries(raw).map(([k, v]) => [String(k), String(v)]));
+  }
+  return {};
 }
 
 export function recordSourceId(session: ContractSession, sourceId: string, docId: string): string {
   const normalized = normalizeSourceId(sourceId);
   const map = sourceIdMap(session, true)!;
+  const activePages = activePageMap(session);
+  const existingDocId = map.get(normalized);
+  if (existingDocId && existingDocId !== docId) {
+    if (activePages.has(existingDocId)) {
+      invalid(`Source ID "${normalized}" is already mapped to active page "${existingDocId}".`);
+    }
+    const staleEntry = session.pages().find((p) => p.get("id") === existingDocId);
+    if (staleEntry && staleEntry.get(sourceIdProp) === normalized) staleEntry.delete(sourceIdProp);
+  }
+  const entry = session.entry(docId, true);
+  const previousSource = entry.get(sourceIdProp);
+  if (typeof previousSource === "string" && previousSource !== normalized && map.get(previousSource) === docId) {
+    map.delete(previousSource);
+  }
   map.set(normalized, docId);
-  session.entry(docId, true).set(sourceIdProp, normalized);
+  entry.set(sourceIdProp, normalized);
   return normalized;
-}
-
-export function readSourceIdMap(session: ContractSession): Record<string, string> {
-  const map = sourceIdMap(session, false);
-  if (!map) return {};
-  return Object.fromEntries([...map.entries()].map(([k, v]) => [String(k), String(v)]));
 }
 
 export type ResolvedRelationTarget =
@@ -70,12 +99,7 @@ export function resolveRelationTarget(
   session: ContractSession,
   input: string | { id?: string; source_id?: string },
 ): ResolvedRelationTarget {
-  const activePages = new Map(
-    session
-      .pages()
-      .filter((p) => !pageIsTrashed(p) && !p.get("contractHolding"))
-      .map((p) => [String(p.get("id")), p]),
-  );
+  const activePages = activePageMap(session);
   const explicitSource = typeof input === "object" && input !== null && typeof input.source_id === "string";
   const raw =
     typeof input === "string"
@@ -86,8 +110,8 @@ export function resolveRelationTarget(
           ? input.id
           : invalid("Relation items require an id or source_id.");
   const normalized = normalizeSourceId(raw);
-  const map = sourceIdMap(session, false);
-  const mappedDocId = map?.get(normalized) ?? map?.get(raw.trim());
+  const map = readSourceIdMap(session);
+  const mappedDocId = map[normalized] ?? map[raw.trim()];
   if (mappedDocId && activePages.has(mappedDocId)) {
     return { kind: "resolved", id: mappedDocId, source_id: normalized, via_map: true };
   }
@@ -122,10 +146,75 @@ export function relationDeltas(ids: string[]) {
   return deltas;
 }
 
-export function readPendingSlots(cells: Y.Map<any>, rowId: string, columnId: string): RelationSlot[] | undefined {
+function getCellObj(cells: Y.Map<any> | undefined, rowId: string, columnId: string) {
   const row = cells?.get(rowId);
-  const cell = row instanceof Y.Map ? row.get(columnId) : row?.[columnId];
-  const raw = cell instanceof Y.Map ? cell.get(pendingRelationsKey) : cell?.[pendingRelationsKey];
+  return row instanceof Y.Map ? row.get(columnId) : row?.[columnId];
+}
+
+function getCellField(cell: any, key: string) {
+  return cell instanceof Y.Map ? cell.get(key) : cell?.[key];
+}
+
+/** True when the cell's live native Yjs value diverged from the last contractNativeValue snapshot. */
+export function cellHasNativeEdits(cells: Y.Map<any> | undefined, rowId: string, columnId: string): boolean {
+  const cell = getCellObj(cells, rowId, columnId);
+  if (!cell) return false;
+  const snapshot = getCellField(cell, "contractNativeValue");
+  if (snapshot === undefined) return false;
+  const native = getCellField(cell, "value");
+  const current = native instanceof Y.Text ? native.toDelta() : plain(native);
+  return !same(plain(snapshot), current);
+}
+
+/** Reads live relation target IDs from a cell, honoring native UI edits over stale contract copies. */
+export function decodeLiveRelationIds(
+  cells: Y.Map<any> | undefined,
+  rowId: string,
+  column: Column,
+): { ok: true; ids: string[] } | { ok: false } {
+  const cell = getCellObj(cells, rowId, column.id);
+  if (!cell) return { ok: true, ids: [] };
+  const native = getCellField(cell, "value");
+  const cached = getCellField(cell, "contractValue");
+  const snapshot = getCellField(cell, "contractNativeValue");
+  let raw: any;
+  if (cached !== undefined && snapshot !== undefined) {
+    const current = native instanceof Y.Text ? native.toDelta() : plain(native);
+    raw = same(plain(snapshot), current) ? plain(cached) : native instanceof Y.Text ? native : (plain(native) ?? null);
+  } else {
+    raw = native instanceof Y.Text ? native : (plain(native) ?? null);
+  }
+  const decoded: any = decodeProperty(raw, column);
+  if (decoded?.read_only) return { ok: false };
+  const list = Array.isArray(decoded?.relation) ? decoded.relation : [];
+  return {
+    ok: true,
+    ids: list.map((x: any) => x?.id).filter((id: any): id is string => typeof id === "string"),
+  };
+}
+
+export function dedupeSlots(slots: RelationSlot[]): RelationSlot[] {
+  const seenResolved = new Set<string>();
+  const seenPending = new Set<string>();
+  const out: RelationSlot[] = [];
+  for (const slot of slots) {
+    if (slot.kind === "resolved") {
+      if (seenResolved.has(slot.id)) continue;
+      seenResolved.add(slot.id);
+      if (slot.source_id) seenPending.add(slot.source_id);
+      out.push(slot);
+    } else {
+      if (seenPending.has(slot.source_id)) continue;
+      seenPending.add(slot.source_id);
+      out.push(slot);
+    }
+  }
+  return out;
+}
+
+export function readPendingSlots(cells: Y.Map<any>, rowId: string, columnId: string): RelationSlot[] | undefined {
+  const cell = getCellObj(cells, rowId, columnId);
+  const raw = getCellField(cell, pendingRelationsKey);
   const list = plain(raw);
   return Array.isArray(list) ? list : undefined;
 }
@@ -136,15 +225,16 @@ export function writeRelationCell(
   column: Column,
   slots: RelationSlot[],
 ) {
+  const uniqueSlots = dedupeSlots(slots);
   let row = cells.get(rowId);
   if (!(row instanceof Y.Map)) {
     row = new Y.Map();
     cells.set(rowId, row);
   }
-  const resolved = slots
+  const resolved = uniqueSlots
     .filter((slot): slot is Extract<RelationSlot, { kind: "resolved" }> => slot.kind === "resolved")
     .map((slot) => ({ id: slot.id }));
-  const hasPending = slots.some((slot) => slot.kind === "pending");
+  const hasPending = uniqueSlots.some((slot) => slot.kind === "pending");
   const deltas = relationDeltas(resolved.map((x) => x.id));
   const cell = new Y.Map<any>();
   cell.set("columnId", column.id);
@@ -154,7 +244,7 @@ export function writeRelationCell(
   if (deltas.length) text.applyDelta(deltas);
   cell.set("contractValue", resolved);
   cell.set("contractNativeValue", deltas);
-  if (hasPending) cell.set(pendingRelationsKey, slots);
+  if (hasPending) cell.set(pendingRelationsKey, uniqueSlots);
 }
 
 export function databaseSourceIdSummary(session: ContractSession, block: Y.Map<any>, loadedBlocks: Y.Map<any>) {
@@ -174,7 +264,8 @@ export function databaseSourceIdSummary(session: ContractSession, block: Y.Map<a
     }
     for (const col of relCols) {
       const slots = readPendingSlots(cells, rowId, col.id);
-      if (slots) {
+      const diverged = cellHasNativeEdits(cells, rowId, col.id);
+      if (slots && !diverged) {
         const missing = slots.filter((s) => s.kind === "pending").map((s) => s.source_id);
         if (missing.length) {
           pending.push({ row_id: typeof docId === "string" ? docId : rowId, property: col.name, missing_source_ids: missing });
@@ -184,11 +275,10 @@ export function databaseSourceIdSummary(session: ContractSession, block: Y.Map<a
           else if (s.kind === "resolved" && reverse.has(s.id)) mapEntries[reverse.get(s.id)!] = s.id;
         }
       } else {
-        const rowCell = cells?.get(rowId)?.get?.(col.id);
-        const val = plain(rowCell?.get?.("contractValue"));
-        if (Array.isArray(val)) {
-          for (const item of val) {
-            if (item?.id && reverse.has(item.id)) mapEntries[reverse.get(item.id)!] = item.id;
+        const live = decodeLiveRelationIds(cells, rowId, col);
+        if (live.ok) {
+          for (const targetId of live.ids) {
+            if (reverse.has(targetId)) mapEntries[reverse.get(targetId)!] = targetId;
           }
         }
       }
@@ -201,61 +291,152 @@ export function databaseSourceIdSummary(session: ContractSession, block: Y.Map<a
 }
 
 /**
- * Ensures any target row referenced by a dual relation column also links back to sourceDocId
- * without changing existing IDs or removing existing reverse links.
+ * Synchronizes a dual reverse relation column for both added and removed target rows.
+ * Resolves matching pending reverse slots in place (preventing duplicates), removes backlinks
+ * from unlinked targets, and refuses to overwrite native UI edits when a conflict exists.
  */
 export async function syncDualRelationTargets(
   session: ContractSession,
   column: Column,
   sourceDocId: string,
-  resolvedTargetDocIds: string[],
+  previousTargetDocIds: string[],
+  nextTargetDocIds: string[],
   dirtyDocs: Set<string>,
+  warnings: Warning[] = [],
 ) {
   const dualName = column.data?.dualPropertyName;
   const targetDbId = column.data?.relationTarget;
-  if (!dualName || !targetDbId || !resolvedTargetDocIds.length) return;
+  if (!dualName || !targetDbId) return;
+  const nextUnique = [...new Set(nextTargetDocIds)];
+  const nextSet = new Set(nextUnique);
+  const removedUnique = [...new Set(previousTargetDocIds)].filter((id) => !nextSet.has(id));
+  if (!nextUnique.length && !removedUnique.length) return;
+
   let targetDb: Awaited<ReturnType<ContractSession["database"]>>;
   try {
     targetDb = await session.database(targetDbId);
   } catch {
     return;
   }
+  if (!targetDb?.block) return;
   const reverseCol = columnsOf(targetDb.block).find((c) => columnType(c) === "relation" && c.name === dualName);
   if (!reverseCol) return;
+  const targetDbFormattedId = session.format({ kind: "block", docId: targetDb.ref.docId, blockId: targetDb.ref.blockId }).id;
   const cells = targetDb.block.get("prop:cells") as Y.Map<any>;
-  let changed = false;
-  for (const targetDocId of resolvedTargetDocIds) {
-    let targetRowId: string | undefined;
+  const sourceEntry = session.pages().find((p) => p.get("id") === sourceDocId);
+  const sourceRowSourceId = typeof sourceEntry?.get(sourceIdProp) === "string" ? String(sourceEntry.get(sourceIdProp)) : undefined;
+
+  const rowIdForTarget = (targetDocId: string): string | undefined => {
     try {
       const entry = session.entry(targetDocId);
-      if (entry.get("contractParent")?.data_source_id === session.format({ kind: "block", docId: targetDb.ref.docId, blockId: targetDb.ref.blockId }).id) {
-        targetRowId = entry.get("contractRowId");
+      if (entry.get("contractParent")?.data_source_id === targetDbFormattedId) {
+        return entry.get("contractRowId");
       }
     } catch {
-      continue;
+      return undefined;
     }
+    return undefined;
+  };
+
+  let changed = false;
+
+  // 1. Add or resolve reverse links for all current targets.
+  for (const targetDocId of nextUnique) {
+    const targetRowId = rowIdForTarget(targetDocId);
     if (!targetRowId) continue;
     const existingSlots = readPendingSlots(cells, targetRowId, reverseCol.id);
+    const diverged = cellHasNativeEdits(cells, targetRowId, reverseCol.id);
+    if (existingSlots && diverged) {
+      warnings.push({
+        code: "relation_sync_conflict",
+        message: `Skipped dual relation sync on property "${reverseCol.name}" of row "${targetDocId}" because the cell was edited natively in AFFiNE after pending migration slots were recorded.`,
+      });
+      continue;
+    }
     if (existingSlots) {
       if (existingSlots.some((s) => s.kind === "resolved" && s.id === sourceDocId)) continue;
-      writeRelationCell(cells, targetRowId, reverseCol, [...existingSlots, { kind: "resolved", id: sourceDocId }]);
+      let resolvedInPlace = false;
+      const updated: RelationSlot[] = existingSlots.map((slot) => {
+        if (!resolvedInPlace && slot.kind === "pending" && sourceRowSourceId && slot.source_id === sourceRowSourceId) {
+          resolvedInPlace = true;
+          return { kind: "resolved", id: sourceDocId, source_id: sourceRowSourceId };
+        }
+        return slot;
+      });
+      if (!resolvedInPlace) {
+        updated.push({
+          kind: "resolved",
+          id: sourceDocId,
+          ...(sourceRowSourceId ? { source_id: sourceRowSourceId } : {}),
+        });
+      }
+      writeRelationCell(cells, targetRowId, reverseCol, updated);
       changed = true;
       continue;
     }
-    const existingCell = cells?.get(targetRowId)?.get?.(reverseCol.id);
-    const current = plain(existingCell?.get?.("contractValue"));
-    const currentIds: string[] = Array.isArray(current)
-      ? current.map((x: any) => x?.id).filter((id: any): id is string => typeof id === "string")
-      : [];
-    if (currentIds.includes(sourceDocId)) continue;
+    const live = decodeLiveRelationIds(cells, targetRowId, reverseCol);
+    if (!live.ok) {
+      warnings.push({
+        code: "relation_sync_conflict",
+        message: `Skipped dual relation sync on property "${reverseCol.name}" of row "${targetDocId}" because the cell contains non-link native text.`,
+      });
+      continue;
+    }
+    if (live.ids.includes(sourceDocId)) continue;
     writeRelationCell(
       cells,
       targetRowId,
       reverseCol,
-      [...currentIds, sourceDocId].map((id) => ({ kind: "resolved" as const, id })),
+      [...live.ids, sourceDocId].map((id) => ({ kind: "resolved" as const, id })),
     );
     changed = true;
   }
+
+  // 2. Remove stale reverse links for targets removed from the forward relation.
+  for (const removedDocId of removedUnique) {
+    const targetRowId = rowIdForTarget(removedDocId);
+    if (!targetRowId) continue;
+    const existingSlots = readPendingSlots(cells, targetRowId, reverseCol.id);
+    const diverged = cellHasNativeEdits(cells, targetRowId, reverseCol.id);
+    if (existingSlots && diverged) {
+      warnings.push({
+        code: "relation_sync_conflict",
+        message: `Skipped dual relation unlink on property "${reverseCol.name}" of row "${removedDocId}" because the cell was edited natively in AFFiNE after pending migration slots were recorded.`,
+      });
+      continue;
+    }
+    if (existingSlots) {
+      const filtered = existingSlots.filter(
+        (s) =>
+          !(s.kind === "resolved" && s.id === sourceDocId) &&
+          !(s.kind === "pending" && sourceRowSourceId && s.source_id === sourceRowSourceId),
+      );
+      if (filtered.length !== existingSlots.length) {
+        writeRelationCell(cells, targetRowId, reverseCol, filtered);
+        changed = true;
+      }
+      continue;
+    }
+    const live = decodeLiveRelationIds(cells, targetRowId, reverseCol);
+    if (!live.ok) {
+      warnings.push({
+        code: "relation_sync_conflict",
+        message: `Skipped dual relation unlink on property "${reverseCol.name}" of row "${removedDocId}" because the cell contains non-link native text.`,
+      });
+      continue;
+    }
+    const filtered = live.ids.filter((id) => id !== sourceDocId);
+    if (filtered.length !== live.ids.length) {
+      writeRelationCell(
+        cells,
+        targetRowId,
+        reverseCol,
+        filtered.map((id) => ({ kind: "resolved" as const, id })),
+      );
+      changed = true;
+    }
+  }
+
   if (changed) dirtyDocs.add(targetDb.ref.docId);
 }
 
@@ -266,6 +447,7 @@ export async function repairDatabaseRelations(
 ) {
   const columns = columnsOf(db.block).filter((c) => columnType(c) === "relation");
   const cells = db.block.get("prop:cells") as Y.Map<any>;
+  const activePages = activePageMap(session);
   const warnings: Warning[] = [];
   const dirtyDocs = new Set<string>();
   let repairedRows = 0;
@@ -276,37 +458,74 @@ export async function repairDatabaseRelations(
     if (onlyRowIds && !onlyRowIds.has(rowId)) continue;
     const rowBlock = db.loaded.blocks.get(rowId);
     const rowDocId = rowBlock?.get("prop:contractDocId");
+    const rowLabel = typeof rowDocId === "string" ? rowDocId : rowId;
     let rowChanged = false;
     for (const col of columns) {
       const slots = readPendingSlots(cells, rowId, col.id);
       if (!slots) continue;
+      if (cellHasNativeEdits(cells, rowId, col.id)) {
+        warnings.push({
+          code: "relation_repair_conflict",
+          message: `Skipped relation repair on property "${col.name}" of row "${rowLabel}" because the cell was edited natively in AFFiNE; preserved user edits.`,
+        });
+        continue;
+      }
       let cellChanged = false;
       const newlyResolvedIds: string[] = [];
-      const nextSlots: RelationSlot[] = slots.map((slot) => {
-        if (slot.kind !== "pending") return slot;
-        const resolved = resolveRelationTarget(session, { source_id: slot.source_id });
+      const removedResolvedIds: string[] = [];
+      const mappedSlots: RelationSlot[] = slots.map((slot) => {
+        if (slot.kind === "resolved") {
+          if (activePages.has(slot.id)) return slot;
+          // Target was trashed or deleted since initial migration.
+          if (slot.source_id) {
+            const reResolved = resolveRelationTarget(session, { source_id: slot.source_id });
+            if (reResolved.kind === "resolved") {
+              cellChanged = true;
+              resolvedLinks++;
+              removedResolvedIds.push(slot.id);
+              newlyResolvedIds.push(reResolved.id);
+              return { kind: "resolved", id: reResolved.id, source_id: slot.source_id };
+            }
+          }
+          cellChanged = true;
+          removedResolvedIds.push(slot.id);
+          const missingId = slot.source_id ?? slot.id;
+          remainingMissing.push({ row_id: rowLabel, property: col.name, source_id: missingId });
+          warnings.push({
+            code: "relation_target_missing",
+            message: `Property "${col.name}" on row "${rowLabel}" previously linked to trashed or missing target "${missingId}"; link was deferred until an active target is available.`,
+          });
+          return { kind: "pending", source_id: missingId };
+        }
+        const resolved = resolveRelationTarget(session, slot.source_id);
         if (resolved.kind === "resolved") {
           cellChanged = true;
           resolvedLinks++;
           newlyResolvedIds.push(resolved.id);
           return { kind: "resolved", id: resolved.id, source_id: slot.source_id };
         }
-        remainingMissing.push({
-          row_id: typeof rowDocId === "string" ? rowDocId : rowId,
-          property: col.name,
-          source_id: slot.source_id,
-        });
+        remainingMissing.push({ row_id: rowLabel, property: col.name, source_id: slot.source_id });
         warnings.push({
           code: "relation_target_missing",
-          message: `Property "${col.name}" on row "${typeof rowDocId === "string" ? rowDocId : rowId}" still references unmigrated target "${slot.source_id}".`,
+          message: `Property "${col.name}" on row "${rowLabel}" still references unmigrated target "${slot.source_id}".`,
         });
         return slot;
       });
+      const nextSlots = dedupeSlots(mappedSlots);
+      if (nextSlots.length !== slots.length) cellChanged = true;
       if (cellChanged) {
         writeRelationCell(cells, rowId, col, nextSlots);
         rowChanged = true;
-        if (typeof rowDocId === "string" && newlyResolvedIds.length) {
-          await syncDualRelationTargets(session, col, rowDocId, newlyResolvedIds, dirtyDocs);
+        if (typeof rowDocId === "string" && (newlyResolvedIds.length || removedResolvedIds.length)) {
+          await syncDualRelationTargets(
+            session,
+            col,
+            rowDocId,
+            removedResolvedIds,
+            newlyResolvedIds,
+            dirtyDocs,
+            warnings,
+          );
         }
       }
     }

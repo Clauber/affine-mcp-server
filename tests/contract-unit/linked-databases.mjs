@@ -324,7 +324,271 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     decodeNativeSorts(compileSorts([{ property: "Brief", direction: "descending" }], cols).native(), cols),
     [{ property: "Brief", direction: "descending" }],
   );
+
+  // is_not_one_of executable assertion
+  const notCompleted = compileFilter({ property: "Launch State", select: { is_not_one_of: ["Live", "Complete"] } }, cols);
+  assert.equal(notCompleted.test({ "Launch State": { select: { name: "Not Launched" } } }), true);
+  assert.equal(notCompleted.test({ "Launch State": { select: null } }), true);
+  assert.equal(notCompleted.test({ "Launch State": { select: { name: "Live" } } }), false);
+  assert.equal(notCompleted.native().function, "isNotOneOf");
+
+  // m3: mixed relation OR status filter keeps empty native UI filter while API query evaluates both branches
+  const mixedRelFilter = {
+    or: [
+      { property: "Persona", relation: { contains: docId } },
+      { property: "Launch State", select: { equals: "Live" } },
+    ],
+  };
+  const compiledMixed = compileFilter(mixedRelFilter, cols);
+  assert.deepEqual(compiledMixed.nonNativeProperties, ["Persona"]);
+  assert.deepEqual(compiledMixed.native(), { type: "group", op: "and", conditions: [] });
+  assert.equal(
+    compiledMixed.test({ Persona: { relation: [{ id: docId }] }, "Launch State": { select: { name: "Not Launched" } } }),
+    true,
+  );
+  assert.equal(
+    compiledMixed.test({ Persona: { relation: [] }, "Launch State": { select: { name: "Live" } } }),
+    true,
+  );
+  assert.equal(
+    compiledMixed.test({ Persona: { relation: [] }, "Launch State": { select: { name: "Not Launched" } } }),
+    false,
+  );
+
+  // M7: native two-level AND/OR filter containing multi-select containsOneOf with 2 options decodes & recompiles without exceeding 2 nesting levels
+  const tagsCol = columnFromInput("Tags", {
+    type: "multi_select",
+    options: [{ name: "Urgent" }, { name: "Brand" }, { name: "Video" }],
+  });
+  const colsWithTags = [...cols, tagsCol];
+  const optUrgent = tagsCol.data.options.find((o) => o.value === "Urgent").id;
+  const optBrand = tagsCol.data.options.find((o) => o.value === "Brand").id;
+  const optLive = launchCol.data.options.find((o) => o.value === "Live").id;
+  const optDraft = statusCol.data.options.find((o) => o.value === "Draft").id;
+  const nestedNativeMulti = {
+    type: "group",
+    op: "and",
+    conditions: [
+      { type: "filter", left: { type: "ref", name: statusCol.id }, function: "isOneOf", args: [{ type: "literal", value: [optDraft] }] },
+      {
+        type: "group",
+        op: "or",
+        conditions: [
+          { type: "filter", left: { type: "ref", name: launchCol.id }, function: "isOneOf", args: [{ type: "literal", value: [optLive] }] },
+          { type: "filter", left: { type: "ref", name: tagsCol.id }, function: "containsOneOf", args: [{ type: "literal", value: [optUrgent, optBrand] }] },
+        ],
+      },
+    ],
+  };
+  const decodedNested = decodeNativeFilter(nestedNativeMulti, colsWithTags);
+  const recompiledNested = compileFilter(decodedNested, colsWithTags);
+  assert.deepEqual(recompiledNested.native(), nestedNativeMulti);
+  assert.equal(
+    recompiledNested.test({
+      "Brief Status": { status: { name: "Draft" } },
+      "Launch State": { select: { name: "Not Launched" } },
+      Tags: { multi_select: [{ name: "Brand" }] },
+    }),
+    true,
+  );
+  assert.equal(
+    recompiledNested.test({
+      "Brief Status": { status: { name: "Draft" } },
+      "Launch State": { select: { name: "Not Launched" } },
+      Tags: { multi_select: [{ name: "Video" }] },
+    }),
+    false,
+  );
   metaDoc.destroy();
 }
 
-console.log("PASS linked-databases: relation ID map, ordered links, missing-target repair, attachment column, is_one_of filters, and UI-drift view readback");
+// 5. Regressions for review findings B1, M1, M3, M6, m1, m2
+{
+  const { session, metaDoc } = fakeSession();
+  const hostId = "77777777-7777-4777-8777-777777777777";
+  const docA = "88888888-8888-4888-8888-888888888881";
+  const docB = "88888888-8888-4888-8888-888888888882";
+  const docX = "88888888-8888-4888-8888-888888888883";
+  const docP = "88888888-8888-4888-8888-888888888884";
+  const srcA = "11111111222233334444555555555501";
+  const srcX = "11111111222233334444555555555502";
+  const srcP = "11111111222233334444555555555503";
+  const srcP2 = "11111111222233334444555555555504";
+
+  // m1: plain object in meta["contract:notionIdMap"] reads cleanly with no detached Y.Map
+  session.meta.set("contract:notionIdMap", { [normalizeSourceId(srcA)]: docA });
+  assert.equal(readSourceIdMap(session)[normalizeSourceId(srcA)], docA);
+
+  const host = session.addPage(hostId, "Host");
+  session.addPage(docA, "Target A");
+  session.addPage(docB, "Target B");
+  session.addPage(docP, "Row P");
+
+  // m2: duplicate active source_id rejected, reassigning cleans old key
+  recordSourceId(session, srcA, docA);
+  assert.throws(() => recordSourceId(session, srcA, docB), (e) => e.code === "validation_error");
+  recordSourceId(session, srcP, docP);
+  recordSourceId(session, srcP2, docP);
+  assert.equal(readSourceIdMap(session)[normalizeSourceId(srcP)], undefined);
+  assert.equal(readSourceIdMap(session)[normalizeSourceId(srcP2)], docP);
+
+  // M3: renaming a legacy rich-text files column keeps its native type "rich-text"
+  const legacyFilesCol = {
+    id: "col-legacy-files",
+    name: "Old Files",
+    type: "rich-text",
+    data: { contractType: "files" },
+  };
+  const renamedLegacy = columnFromInput("Old Files", { name: "Renamed Files" }, legacyFilesCol);
+  assert.equal(renamedLegacy.type, "rich-text");
+  assert.equal(renamedLegacy.name, "Renamed Files");
+
+  // B1: native UI edit on a cell with pending slots must NOT be overwritten by repairDatabaseRelations
+  const titleCol = columnFromInput("Name", { type: "title" });
+  const relCol = columnFromInput("Links", {
+    type: "relation",
+    relation: { data_source_id: `${hostId}:target-db`, dual_property_name: "Backlinks" },
+  });
+  const srcDb = newBlock("affine:database", { title: textValue("Src"), columns: [titleCol, relCol], cells: {}, views: [] }, "src-db");
+  attach(host.blocks, ensureNote(host.blocks), srcDb);
+  const row1 = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-1");
+  row1.set("prop:contractDocId", docP);
+  attach(host.blocks, srcDb, row1);
+
+  const encPending = encodeProperty([{ source_id: srcA }, { source_id: srcX }], relCol, {
+    resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+    warnings: [],
+    isMigrationWrite: true,
+  });
+  const cells = srcDb.get("prop:cells");
+  setCell(cells, "src-row-1", relCol, encPending);
+
+  // Simulate user editing the native Y.Text in AFFiNE UI to replace A with B
+  const yText = cells.get("src-row-1").get(relCol.id).get("value");
+  yText.delete(0, yText.length);
+  yText.applyDelta([{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: docB } } }]);
+
+  session.addPage(docX, "Target X");
+  recordSourceId(session, srcX, docX);
+  const conflictRep = await repairDatabaseRelations(session, {
+    ref: { docId: hostId, blockId: "src-db" },
+    loaded: host,
+    block: srcDb,
+  });
+  assert.equal(conflictRep.repairedRows, 0);
+  assert.ok(conflictRep.warnings.some((w) => w.code === "relation_repair_conflict"));
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-1", relCol), relCol).relation, [{ id: docB }]);
+
+  // M6: trashed resolved target is NOT preserved as a working link on repair
+  const row2 = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-2");
+  row2.set("prop:contractDocId", docB);
+  attach(host.blocks, srcDb, row2);
+  const srcY = "11111111222233334444555555555505";
+  const encRow2 = encodeProperty([{ source_id: srcA }, { source_id: srcY }], relCol, {
+    resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+    warnings: [],
+    isMigrationWrite: true,
+  });
+  setCell(cells, "src-row-2", relCol, encRow2);
+  // Trash docA and migrate docY
+  session.entry(docA).set("trash", true);
+  const docY = "88888888-8888-4888-8888-888888888885";
+  session.addPage(docY, "Target Y");
+  recordSourceId(session, srcY, docY);
+  const trashRep = await repairDatabaseRelations(session, {
+    ref: { docId: hostId, blockId: "src-db" },
+    loaded: host,
+    block: srcDb,
+  });
+  assert.equal(trashRep.repairedRows, 1);
+  assert.ok(trashRep.warnings.some((w) => w.code === "relation_target_missing" && w.message.includes(normalizeSourceId(srcA))));
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-2", relCol), relCol).relation, [{ id: docY }]);
+
+  // M1: dual relation resolves matching pending reverse slot in place (no duplicate [X, X]) and removes unlinked backlinks
+  const { syncDualRelationTargets } = await import("../../dist/contract/relations.js");
+  const targetTitle = columnFromInput("Name", { type: "title" });
+  const backCol = columnFromInput("Backlinks", {
+    type: "relation",
+    relation: { data_source_id: `${hostId}:src-db`, dual_property_name: "Links" },
+  });
+  const targetDb = newBlock("affine:database", { title: textValue("Target"), columns: [targetTitle, backCol], cells: {}, views: [] }, "target-db");
+  attach(host.blocks, ensureNote(host.blocks), targetDb);
+  const tRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-x");
+  tRow.set("prop:contractDocId", docX);
+  attach(host.blocks, targetDb, tRow);
+  session.entry(docX).set("contractParent", { data_source_id: `${hostId}:target-db` });
+  session.entry(docX).set("contractRowId", "target-row-x");
+
+  // Seed target row with pending slot pointing to srcUnmigrated (later migrated as docP3)
+  const srcP3 = "11111111222233334444555555555506";
+  const docP3 = "88888888-8888-4888-8888-888888888886";
+  const tCells = targetDb.get("prop:cells");
+  setCell(
+    tCells,
+    "target-row-x",
+    backCol,
+    encodeProperty([{ source_id: srcP3 }], backCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  // Migrate docP3 and trigger forward dual sync -> must resolve pending slot IN PLACE without leaving a pending copy!
+  session.addPage(docP3, "Row P3");
+  recordSourceId(session, srcP3, docP3);
+  const dirtyDocs = new Set();
+  await syncDualRelationTargets(session, relCol, docP3, [], [docX], dirtyDocs, []);
+  const afterForward = decodeProperty(readCell(tCells, "target-row-x", backCol), backCol).relation;
+  assert.deepEqual(afterForward, [{ id: docP3 }]);
+  // Running repair on targetDb afterwards must NOT create duplicate [docP3, docP3]
+  const repTarget = await repairDatabaseRelations(session, {
+    ref: { docId: hostId, blockId: "target-db" },
+    loaded: host,
+    block: targetDb,
+  });
+  assert.equal(repTarget.repairedRows, 0);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-x", backCol), backCol).relation, [{ id: docP3 }]);
+
+  // Clearing forward relation must remove the backlink on docX!
+  await syncDualRelationTargets(session, relCol, docP3, [docX], [], dirtyDocs, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-x", backCol), backCol).relation, []);
+
+  // B1 (dual sync conflict): native non-link UI edit on target reverse cell is preserved with relation_sync_conflict
+  const tRowText = new Y.Text();
+  const conflictCell = new Y.Map();
+  conflictCell.set("columnId", backCol.id);
+  tCells.get("target-row-x").set(backCol.id, conflictCell);
+  conflictCell.set("value", tRowText);
+  tRowText.insert(0, "Manual user note in reverse cell");
+  const syncWarnings = [];
+  await syncDualRelationTargets(session, relCol, docP3, [], [docX], dirtyDocs, syncWarnings);
+  assert.ok(syncWarnings.some((w) => w.code === "relation_sync_conflict"));
+  assert.equal(tCells.get("target-row-x").get(backCol.id).get("value").toString(), "Manual user note in reverse cell");
+
+  // M2: native UI row (no prop:contractDocId) resolves relation targets, defers missing source_id without dangling LinkedPage, and repairs cleanly
+  const nativeRowBlock = newBlock("affine:paragraph", { type: "text", text: textValue("UI Row") }, "native-ui-row");
+  attach(host.blocks, srcDb, nativeRowBlock);
+  const srcLate = "11111111222233334444555555555507";
+  const docLate = "88888888-8888-4888-8888-888888888887";
+  const m2Warnings = [];
+  const encodedNative = encodeProperty([{ source_id: srcLate }], relCol, {
+    resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+    warnings: m2Warnings,
+    isMigrationWrite: false,
+  });
+  assert.ok(m2Warnings.some((w) => w.code === "relation_target_missing"));
+  setCell(cells, "native-ui-row", relCol, encodedNative);
+  assert.deepEqual(cells.get("native-ui-row").get(relCol.id).get("value").toDelta(), []);
+  session.addPage(docLate, "Late Target");
+  recordSourceId(session, srcLate, docLate);
+  const nativeRep = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["native-ui-row"]),
+  );
+  assert.equal(nativeRep.repairedRows, 1);
+  assert.deepEqual(decodeProperty(readCell(cells, "native-ui-row", relCol), relCol).relation, [{ id: docLate }]);
+  metaDoc.destroy();
+}
+
+console.log("PASS linked-databases: relation ID map, ordered links, missing-target repair, attachment column, is_one_of filters, UI-drift readback, and review regressions");

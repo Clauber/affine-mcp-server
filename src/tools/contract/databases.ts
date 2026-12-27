@@ -65,10 +65,29 @@ export function registerDatabaseTools(context: ContractContext) {
             invalid(`Anchor block "${rawAnchor}" is not on the parent page.`);
           anchorBlockId = anchorRef.blockId;
         }
+        const ALLOWED_DB_PARENTS = new Set(["affine:note", "affine:list", "affine:paragraph"]);
         const hostParent = [...blocks.values()].find(
           (b) => b.get("sys:flavour") !== "affine:page" && children(b).includes(anchorBlockId),
         );
         if (!hostParent) invalid(`Anchor block "${rawAnchor}" was not found in a page container.`);
+        if (!ALLOWED_DB_PARENTS.has(String(hostParent.get("sys:flavour") ?? ""))) {
+          invalid(
+            `Anchor block "${rawAnchor}" sits inside "${hostParent.get("sys:flavour")}", which cannot host an inline database.`,
+          );
+        }
+        // Reject anchors nested anywhere inside another database or edgeless surface.
+        let cursorId = String(hostParent.get("sys:id") ?? "");
+        const visited = new Set<string>();
+        while (cursorId && !visited.has(cursorId)) {
+          visited.add(cursorId);
+          const parentBlock = [...blocks.values()].find((b) => children(b).includes(cursorId));
+          if (!parentBlock) break;
+          const parentFlavour = String(parentBlock.get("sys:flavour") ?? "");
+          if (parentFlavour === "affine:database" || parentFlavour === "affine:surface") {
+            invalid(`Anchor block "${rawAnchor}" is nested inside "${parentFlavour}", which cannot host an inline database.`);
+          }
+          cursorId = String(parentBlock.get("sys:id") ?? "");
+        }
         const idx = children(hostParent).indexOf(anchorBlockId);
         container = hostParent;
         insertIndex = hasAfter ? idx + 1 : idx;

@@ -9,6 +9,7 @@ import {
   resolveRelationTarget,
   repairDatabaseRelations,
   syncDualRelationTargets,
+  decodeLiveRelationIds,
 } from "../../contract/relations.js";
 import { z } from "zod";
 import * as Y from "yjs";
@@ -152,6 +153,41 @@ async function detach(s: ContractSession, docId: string): Promise<Warning[]> {
   await s.save(parentId);
   return warnings;
 }
+function rowCodecContext(s: ContractSession, warnings: Warning[], isMigrationWrite: boolean) {
+  return {
+    resolveFile: s.resolveFile,
+    resolveFileInfo: s.resolveFileInfo,
+    resolveRelationTarget: (item: any) => resolveRelationTarget(s, item),
+    warnings,
+    isMigrationWrite,
+  };
+}
+
+function warnUnreferencedAttachments(
+  blocks: Y.Map<any>,
+  columns: ReturnType<typeof columnsOf>,
+  encoded: Record<string, any>,
+  warnings: Warning[],
+) {
+  const pageBlobKeys = new Set(
+    [...blocks.values()]
+      .filter((b) => ["affine:image", "affine:attachment"].includes(b.get("sys:flavour")))
+      .map((b) => String(b.get("prop:sourceId") ?? ""))
+      .filter(Boolean),
+  );
+  for (const col of columns) {
+    if (columnType(col) !== "files" || !Array.isArray(encoded[col.id])) continue;
+    for (const entryFile of encoded[col.id]) {
+      if (entryFile?.key && !pageBlobKeys.has(entryFile.key)) {
+        warnings.push({
+          code: "attachment_blob_unreferenced",
+          message: `Property "${col.name}" stores blob "${entryFile.key}" (${entryFile.name}) in the Attachment column without an image/attachment block on the row page. AFFiNE 0.27.5 does not index database cell blobs in doc_blob_refs, so /blobs/v1/ downloads and fresh-browser thumbnails require a block reference on a readable doc.`,
+        });
+      }
+    }
+  }
+}
+
 export function registerPageTools(context: ContractContext) {
   const tools = new ContractTools(context);
   const createBatch = async (s: ContractSession, a: any) => {
@@ -165,13 +201,7 @@ export function registerPageTools(context: ContractContext) {
       if (page.template_id) await s.load(s.pageRef(page.template_id).docId);
       const previewWarnings: Warning[] = [];
       const encoded = db
-        ? validateRow(page.properties, columns, true, {
-            resolveFile: s.resolveFile,
-            resolveFileInfo: s.resolveFileInfo,
-            resolveRelationTarget: (item) => resolveRelationTarget(s, item),
-            warnings: previewWarnings,
-            isMigrationWrite: Boolean(page.source_id),
-          })
+        ? validateRow(page.properties, columns, true, rowCodecContext(s, previewWarnings, Boolean(page.source_id)))
         : null;
       const title = db
         ? encoded![columns.find((c) => columnType(c) === "title")!.id]
@@ -211,33 +241,14 @@ export function registerPageTools(context: ContractContext) {
           );
         await s.save(id);
         if (dbId) {
-          const finalEncoded = validateRow(plan.page.properties, columns, true, {
-            resolveFile: s.resolveFile,
-            resolveFileInfo: s.resolveFileInfo,
-            resolveRelationTarget: (item) => resolveRelationTarget(s, item),
-            warnings,
-            isMigrationWrite: Boolean(plan.page.source_id),
-          });
-          if (plan.page.source_id !== undefined) {
-            const pageBlobKeys = new Set(
-              [...created.loaded.blocks.values()]
-                .filter((b) => ["affine:image", "affine:attachment"].includes(b.get("sys:flavour")))
-                .map((b) => String(b.get("prop:sourceId") ?? ""))
-                .filter(Boolean),
-            );
-            for (const col of columns) {
-              if (columnType(col) !== "files" || !finalEncoded[col.id]) continue;
-              for (const entryFile of finalEncoded[col.id]) {
-                if (entryFile?.key && !pageBlobKeys.has(entryFile.key)) {
-                  warnings.push({
-                    code: "attachment_blob_unreferenced",
-                    message: `Property "${col.name}" stores blob "${entryFile.key}" (${entryFile.name}) in the Attachment column without an image/attachment block on the row page. AFFiNE 0.27.5 does not index database cell blobs in doc_blob_refs, so /blobs/v1/ downloads and fresh-browser thumbnails require a block reference on a readable doc.`,
-                  });
-                }
-              }
-            }
-          }
-          await linkRow(s, dbId, id, finalEncoded);
+          const finalEncoded = validateRow(
+            plan.page.properties,
+            columns,
+            true,
+            rowCodecContext(s, warnings, Boolean(plan.page.source_id)),
+          );
+          warnUnreferencedAttachments(created.loaded.blocks, columns, finalEncoded, warnings);
+          await linkRow(s, dbId, id, finalEncoded, warnings);
         } else if (a.parent.page_id) await linkToPage(s, s.pageRef(a.parent.page_id).docId, id);
         pages.push({
           ...s.format({ kind: "page", docId: id }),
@@ -290,18 +301,36 @@ export function registerPageTools(context: ContractContext) {
   const update = async (s: ContractSession, a: any) => {
     const row = await nativeRow(s, a.page_id);
     if (row) {
-      if (a.command !== "update_properties") invalid("Native UI rows support update_properties only.");
+      if (a.command === "repair_relations") {
+        requireToolGroup("docs.database");
+        const rep = await repairDatabaseRelations(
+          s,
+          { ref: { docId: row.ref.docId, blockId: row.database.get("sys:id") }, loaded: row.loaded, block: row.database },
+          new Set([row.ref.blockId]),
+        );
+        for (const docId of rep.dirtyDocs) await s.save(docId);
+        return {
+          page_id: s.format(row.ref).id,
+          repaired_rows: rep.repairedRows,
+          resolved_links: rep.resolvedLinks,
+          remaining_missing: rep.remainingMissing,
+          warnings: rep.warnings,
+        };
+      }
+      if (a.command !== "update_properties") invalid("Native UI rows support update_properties and repair_relations only.");
       if (!a.properties || typeof a.properties !== "object") invalid("properties is required.");
       requireToolGroup("docs.database");
+      const warnings: Warning[] = [];
       const columns = columnsOf(row.database),
-        encoded = validateRow(a.properties, columns, false, { resolveFile: s.resolveFile });
+        encoded = validateRow(a.properties, columns, false, rowCodecContext(s, warnings, false));
+      warnUnreferencedAttachments(row.loaded.blocks, columns, encoded, warnings);
       for (const column of columns)
         if (encoded[column.id] !== undefined) {
           setCell(row.database.get("prop:cells"), row.ref.blockId, column, encoded[column.id]);
           if (columnType(column) === "title") row.row.set("prop:text", textValue(encoded[column.id]));
         }
       await s.save(row.ref.docId);
-      return { page_id: s.format(row.ref).id, warnings: [] };
+      return { page_id: s.format(row.ref).id, warnings };
     }
     const ref = s.pageRef(a.page_id),
       entry = s.entry(ref.docId),
@@ -325,16 +354,22 @@ export function registerPageTools(context: ContractContext) {
           requireToolGroup("docs.database");
           const { block, ref: dbRef } = await s.database(parent.data_source_id),
             columns = columnsOf(block),
-            encoded = validateRow(a.properties, columns, false, {
-              resolveFile: s.resolveFile,
-              resolveFileInfo: s.resolveFileInfo,
-              resolveRelationTarget: (item) => resolveRelationTarget(s, item),
-              warnings,
-              isMigrationWrite: Boolean(a.source_id || entry.get(sourceIdProp)),
-            });
+            rowId = entry.get("contractRowId"),
+            cells = block.get("prop:cells") as Y.Map<any>,
+            encoded = validateRow(
+              a.properties,
+              columns,
+              false,
+              rowCodecContext(s, warnings, Boolean(a.source_id || entry.get(sourceIdProp))),
+            );
+          warnUnreferencedAttachments(loaded.blocks, columns, encoded, warnings);
           for (const c of columns)
             if (encoded[c.id] !== undefined) {
-              setCell(block.get("prop:cells"), entry.get("contractRowId"), c, encoded[c.id]);
+              const prevDual =
+                columnType(c) === "relation" && c.data?.dualPropertyName
+                  ? decodeLiveRelationIds(cells, rowId, c)
+                  : null;
+              setCell(cells, rowId, c, encoded[c.id]);
               if (columnType(c) === "title") {
                 entry.set("title", encoded[c.id]);
                 pageFor(loaded.blocks).set("prop:title", textValue(encoded[c.id]));
@@ -344,7 +379,8 @@ export function registerPageTools(context: ContractContext) {
                 const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
                   .map((x: any) => x?.id)
                   .filter((x: any): x is string => typeof x === "string");
-                await syncDualRelationTargets(s, c, ref.docId, resolvedIds, dirtyDocs);
+                const prevIds = prevDual?.ok ? prevDual.ids : [];
+                await syncDualRelationTargets(s, c, ref.docId, prevIds, resolvedIds, dirtyDocs, warnings);
               }
             }
           dirtyDocs.add(dbRef.docId);
@@ -627,7 +663,7 @@ export function registerPageTools(context: ContractContext) {
               .map((c) => [c.name, props[c.name]]),
           );
         compatible[columns.find((c) => columnType(c) === "title")!.name] = s.entry(id).get("title");
-        encoded = validateRow(compatible, columns, true, { resolveFile: s.resolveFile });
+        encoded = validateRow(compatible, columns, true, { resolveFile: s.resolveFile, resolveFileInfo: s.resolveFileInfo });
       }
       try {
         warnings.push(...(await detach(s, id)));
@@ -684,7 +720,7 @@ export function registerPageTools(context: ContractContext) {
                 t,
                 parent.data_source_id,
                 copy.id,
-                validateRow(writable, columns, true, { resolveFile: t.resolveFile }),
+                validateRow(writable, columns, true, { resolveFile: t.resolveFile, resolveFileInfo: t.resolveFileInfo }),
               );
             }
             if (parent?.page_id) await linkToPage(t, parent.page_id, copy.id);

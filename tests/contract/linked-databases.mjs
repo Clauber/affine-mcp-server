@@ -99,7 +99,7 @@ await run.check("K01-in-place-skeleton-conversion", "Convert existing Client Bra
   const creativeBefore = await collectAll(r, "affine_get_block_children", { block_id: creativeHub.id });
   const blockByText = (list, text) => r.need(list.find((b) => (b.content?.text ?? "").trim() === text), `block "${text}"`);
 
-  // Position validation: reject cross-page or missing anchor cleanly before mutating.
+  // Position validation: reject cross-page, both anchors, and missing anchor cleanly before mutating.
   r.error(
     await r.call("affine_create_database", {
       parent: { page_id: personaHub.id },
@@ -111,9 +111,24 @@ await run.check("K01-in-place-skeleton-conversion", "Convert existing Client Bra
     "validation_error",
     "cross-page position anchor",
   );
+  r.error(
+    await r.call("affine_create_database", {
+      parent: { page_id: personaHub.id },
+      title: "Both Anchors",
+      is_inline: true,
+      properties: { Name: { type: "title" } },
+      position: {
+        after_block_id: blockByText(personaBefore, "Intro overview.").id,
+        before_block_id: blockByText(personaBefore, "Footer must keep its block ID.").id,
+      },
+    }),
+    "validation_error",
+    "both position anchors rejected",
+  );
 
-  // Supporting target databases placed under "Support anchor paragraph."
+  // Supporting target databases placed under "Support anchor paragraph." (testing both after_block_id and before_block_id!)
   const supportAnchor = blockByText(personaBefore, "Support anchor paragraph.").id;
+  const footerAnchor = blockByText(personaBefore, "Footer must keep its block ID.").id;
   const patternsDb = await r.tool("affine_create_database", {
     parent: { page_id: personaHub.id },
     title: "Creative Patterns & Concepts",
@@ -126,7 +141,7 @@ await run.check("K01-in-place-skeleton-conversion", "Convert existing Client Bra
     title: "Market Research Plans",
     is_inline: true,
     properties: { Plan: { type: "title" } },
-    position: { after_block_id: patternsDb.database_id },
+    position: { before_block_id: footerAnchor },
   }, SHAPES.create_database, "create plans db");
 
   // Ad Concepts placed under "Concepts anchor paragraph."
@@ -338,6 +353,21 @@ await run.check("K02-relations-ordered-map-warning", "Relations write ordered ro
   ids.rows.pattern1 = patternRow.id;
   ids.rows.plan1 = planRow.id;
 
+  // M5 regression: reject using a database row block ID as a position anchor on the host page.
+  const evChildren = await collectAll(r, "affine_get_block_children", { block_id: evidence.database_id });
+  r.assert(evChildren.length >= 1, "expected row blocks inside evidence database");
+  r.error(
+    await r.call("affine_create_database", {
+      parent: { page_id: ids.hubs.personaHubId },
+      title: "Nested Inside Row",
+      is_inline: true,
+      properties: { Name: { type: "title" } },
+      position: { after_block_id: evChildren[0].id },
+    }),
+    "validation_error",
+    "database row anchor rejected",
+  );
+
   // Create Persona 1 referencing [SRC.evB, SRC.evA] (non-alphabetical order!) across all 4 relation columns.
   const p1Res = await r.tool("affine_create_pages", {
     parent: { data_source_id: persona.data_source_id },
@@ -527,6 +557,24 @@ await run.check("K04-attachment-column-files", "Reference Image files store in n
     `expected attachment_blob_unreferenced on 0.27.5 migration row without page embed: ${JSON.stringify(ref2Res.warnings)}`,
   );
 
+  // M4 regression: updating a row's Reference Image with an unembedded upload also emits attachment_blob_unreferenced!
+  const upUpdateOnly = await r.tool("affine_create_file_upload", { filename: "update-only.png", content_type: "image/png" }, SHAPES.create_file_upload, "upload update-only png");
+  const postUpdateOnly = await postMultipart(upUpdateOnly, pngBytes(8, 8), "update-only.png", "image/png");
+  r.assert(postUpdateOnly.status === 200, `update-only upload HTTP ${postUpdateOnly.status}`);
+  const ref2Updated = await r.tool("affine_update_page", {
+    page_id: ref2Res.pages[0].id,
+    command: "update_properties",
+    properties: {
+      "Reference Image": {
+        files: [{ name: "update-only.png", type: "file_upload", file_upload: { id: upUpdateOnly.file_upload_id } }],
+      },
+    },
+  }, SHAPES.update_page, "update reference row 2 with unembedded blob");
+  r.assert(
+    ref2Updated.warnings.some((w) => w.code === "attachment_blob_unreferenced"),
+    `update_properties missing attachment_blob_unreferenced: ${JSON.stringify(ref2Updated.warnings)}`,
+  );
+
   // Second server process verifies bytes, /blobs/v1/ download URLs, and export warnings!
   const reader = await startServer({ label: "linked-databases-files-reader", workspaceId });
   try {
@@ -555,23 +603,24 @@ await run.check("K04-attachment-column-files", "Reference Image files store in n
 
 await run.check("K05-creative-briefs-views", "Creative Briefs keeps 3 views (Default view, In Progress, Completed) with column order, hidden columns, nested filters, is_one_of, grouping, and relation view filter warning", async (r) => {
   const { briefs } = r.need(ids.databases, "databases");
+  // Deliberately create rows in NON-sorted order and split Persona 1 vs Persona 2 so sort and relation filter are proven!
   const rowsSpec = [
-    [SRC.brief1, "B1 NotLaunched Draft", "Not Launched", "Draft", "Note 1"],
-    [SRC.brief2, "B2 Empty InReview", null, "In Review", "Note 2"],
-    [SRC.brief3, "B3 Live Draft", "Live", "Draft", "Note 3"],
-    [SRC.brief4, "B4 NotLaunched Archived", "Not Launched", "Archived", "Note 4"],
-    [SRC.brief5, "B5 Empty Empty", null, null, "Note 5"],
-    [SRC.brief6, "B6 Complete Approved", "Complete", "Approved", "Note 6"],
+    [SRC.brief6, "B6 Complete Approved", "Complete", "Approved", SRC.persona2, "Note 6"],
+    [SRC.brief1, "B1 NotLaunched Draft", "Not Launched", "Draft", SRC.persona1, "Note 1"],
+    [SRC.brief4, "B4 NotLaunched Archived", "Not Launched", "Archived", SRC.persona2, "Note 4"],
+    [SRC.brief2, "B2 Empty InReview", null, "In Review", SRC.persona1, "Note 2"],
+    [SRC.brief5, "B5 Empty Empty", null, null, SRC.persona2, "Note 5"],
+    [SRC.brief3, "B3 Live Draft", "Live", "Draft", SRC.persona1, "Note 3"],
   ];
   const createdBriefs = await r.tool("affine_create_pages", {
     parent: { data_source_id: briefs.data_source_id },
-    pages: rowsSpec.map(([src, title, launch, status, notes]) => ({
+    pages: rowsSpec.map(([src, title, launch, status, personaSrc, notes]) => ({
       source_id: src,
       properties: {
         Brief: writeValue("title", title),
         ...(launch ? { "Launch State": writeValue("select", launch) } : {}),
         ...(status ? { "Brief Status": writeValue("status", status) } : {}),
-        Persona: { relation: [{ source_id: SRC.persona1 }] },
+        Persona: { relation: [{ source_id: personaSrc }] },
         Notes: writeValue("rich_text", notes),
       },
     })),
@@ -645,17 +694,19 @@ await run.check("K05-creative-briefs-views", "Creative Briefs keeps 3 views (Def
   const defaultView = viewsList.results.find((v) => v.name === "Default view");
   r.assert(defaultView, "missing Default view");
 
-  const titlesOf = (q) => q.results.map((row) => row.properties.Brief.title.map((t) => t.plain_text).join("")).sort();
-  const qDef = titlesOf(await r.tool("affine_query_data_source", { data_source_id: briefs.data_source_id, view_id: defaultView.view_id }, SHAPES.query_data_source, "query Default view"));
-  const qIp = titlesOf(await r.tool("affine_query_data_source", { data_source_id: briefs.data_source_id, view_id: vInProgress.view_id }, SHAPES.query_data_source, "query In Progress"));
-  const qDone = titlesOf(await r.tool("affine_query_data_source", { data_source_id: briefs.data_source_id, view_id: vCompleted.view_id }, SHAPES.query_data_source, "query Completed"));
-  const qRel = titlesOf(await r.tool("affine_query_data_source", { data_source_id: briefs.data_source_id, view_id: vRel.view_id }, SHAPES.query_data_source, "query Persona 1 Briefs"));
+  const rawTitlesOf = (q) => q.results.map((row) => row.properties.Brief.title.map((t) => t.plain_text).join(""));
+  const qDef = rawTitlesOf(await r.tool("affine_query_data_source", { data_source_id: briefs.data_source_id, view_id: defaultView.view_id }, SHAPES.query_data_source, "query Default view"));
+  const qIp = rawTitlesOf(await r.tool("affine_query_data_source", { data_source_id: briefs.data_source_id, view_id: vInProgress.view_id }, SHAPES.query_data_source, "query In Progress"));
+  const qDone = rawTitlesOf(await r.tool("affine_query_data_source", { data_source_id: briefs.data_source_id, view_id: vCompleted.view_id }, SHAPES.query_data_source, "query Completed"));
+  const qRel = rawTitlesOf(await r.tool("affine_query_data_source", { data_source_id: briefs.data_source_id, view_id: vRel.view_id }, SHAPES.query_data_source, "query Persona 1 Briefs"));
 
   r.output("view_rows", { default: qDef, in_progress: qIp, completed: qDone, relation_view: qRel });
   r.assert(qDef.length === 6, `Default view expected 6 rows, got ${qDef.length}`);
-  r.assert(same(qIp, ["B1 NotLaunched Draft", "B2 Empty InReview", "B5 Empty Empty"]), `In Progress rows=${JSON.stringify(qIp)}`);
-  r.assert(same(qDone, ["B3 Live Draft", "B4 NotLaunched Archived", "B6 Complete Approved"]), `Completed rows=${JSON.stringify(qDone)}`);
-  r.assert(qRel.length === 6, `Persona 1 relation view expected 6 rows, got ${qRel.length}`);
+  r.assert(same([...qIp].sort(), ["B1 NotLaunched Draft", "B2 Empty InReview", "B5 Empty Empty"]), `In Progress rows=${JSON.stringify(qIp)}`);
+  // Completed has ascending Brief sort, so exact returned order (without client-side .sort()) must be B3, B4, B6!
+  r.assert(same(qDone, ["B3 Live Draft", "B4 NotLaunched Archived", "B6 Complete Approved"]), `Completed exact sorted rows=${JSON.stringify(qDone)}`);
+  // Relation-filtered view must return strictly the 3 Persona One briefs (excluding Persona Two briefs B4, B5, B6)!
+  r.assert(same([...qRel].sort(), ["B1 NotLaunched Draft", "B2 Empty InReview", "B3 Live Draft"]), `Persona 1 relation view rows=${JSON.stringify(qRel)}`);
 
   ids.views.briefs = {
     default: defaultView.view_id,

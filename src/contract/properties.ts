@@ -179,18 +179,25 @@ const optionCodec = (multi: boolean): PropertyCodec => ({
   schema: (c) => ({ options: optionsFor(c) }),
   compare: (v) => (multi ? (v ?? []).map((o: any) => o.name ?? o) : (v?.name ?? v)),
   filter: (op, v, c) => {
-    if (op.startsWith("is_")) {
-      if (op === "is_empty" || op === "is_not_empty")
-        return nativeLeaf(c, op === "is_empty" ? "isEmpty" : "isNotEmpty");
-      if (!multi && (op === "is_one_of" || op === "is_not_one_of")) {
-        if (!Array.isArray(v)) invalid(`Filter "${op}" on "${c.name}" requires an array.`);
-        const ids = v.map((item) => {
-          const opt = optionsFor(c).find((o) => o.id === item || o.name === item);
-          if (!opt) invalid(`Unknown option "${item}" in filter on "${c.name}".`);
-          return opt.id;
-        });
-        return nativeLeaf(c, op === "is_one_of" ? "isOneOf" : "isNotOneOf", [ids]);
-      }
+    if (op === "is_empty" || op === "is_not_empty")
+      return nativeLeaf(c, op === "is_empty" ? "isEmpty" : "isNotEmpty");
+    if (!multi && (op === "is_one_of" || op === "is_not_one_of")) {
+      if (!Array.isArray(v)) invalid(`Filter "${op}" on "${c.name}" requires an array.`);
+      const ids = v.map((item) => {
+        const opt = optionsFor(c).find((o) => o.id === item || o.name === item);
+        if (!opt) invalid(`Unknown option "${item}" in filter on "${c.name}".`);
+        return opt.id;
+      });
+      return nativeLeaf(c, op === "is_one_of" ? "isOneOf" : "isNotOneOf", [ids]);
+    }
+    if (multi && (op === "contains_one_of" || op === "does_not_contain_one_of")) {
+      if (!Array.isArray(v)) invalid(`Filter "${op}" on "${c.name}" requires an array.`);
+      const ids = v.map((item) => {
+        const opt = optionsFor(c).find((o) => o.id === item || o.name === item);
+        if (!opt) invalid(`Unknown option "${item}" in filter on "${c.name}".`);
+        return opt.id;
+      });
+      return nativeLeaf(c, op === "contains_one_of" ? "containsOneOf" : "doesNotContainOneOf", [ids]);
     }
     const option = optionsFor(c).find((o) => o.id === v || o.name === v);
     return nativeLeaf(

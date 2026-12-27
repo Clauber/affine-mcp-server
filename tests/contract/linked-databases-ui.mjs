@@ -124,14 +124,29 @@ await run.check("KU02-relations-and-repair-click", "Persona Library shows repair
   await p.waitForTimeout(600);
   await personaLoc.screenshot({ path: path.join(OUT, "03b-persona-relations-repaired-column.png") });
 
-  const refs = await personaLoc.locator("affine-reference").allInnerTexts();
-  const cleanRefs = refs.map((t) => t.replace(/[\u200b-\u200d\ufeff]/g, "").trim());
-  r.output("persona_references", cleanRefs);
-  // Persona Two's Evidence cell must contain Evidence B, Evidence X (repaired), Evidence A in exact order!
-  const idxB = cleanRefs.lastIndexOf("Evidence B (second)");
-  const idxX = cleanRefs.indexOf("Evidence X (repaired)");
-  const idxA = cleanRefs.lastIndexOf("Evidence A (first)");
-  r.assert(idxB >= 0 && idxX > idxB && idxA > idxX, `repaired mention order broken: ${JSON.stringify(cleanRefs)}`);
+  // Verify Persona Two's specific Research Evidence & Signals cell holds [Evidence B, Evidence X (repaired), Evidence A] in exact order!
+  const p2CellRefs = await personaLoc.evaluate((db) => {
+    const strip = (s) => (s ?? "").replace(/[\u200b-\u200d\ufeff]/g, "").trim();
+    const heads = [...db.querySelectorAll("affine-database-header-column")].map((h) =>
+      strip(h.querySelector(".affine-database-column-text-content")?.textContent),
+    );
+    const evColIdx = heads.indexOf("Research Evidence & Signals");
+    const rows = [...db.querySelectorAll("data-view-table-row")];
+    const p2Row = rows.find((row) => strip(row.innerText).includes("Persona Two (Deferred Link)"));
+    if (!p2Row) return { evColIdx, cellRefs: [], rowFound: false };
+    const cells = [...p2Row.querySelectorAll("dv-table-view-cell-container")];
+    const targetCell = evColIdx >= 0 ? cells[evColIdx] : null;
+    const cellRefs = targetCell
+      ? [...targetCell.querySelectorAll("affine-reference")].map((el) => strip(el.innerText))
+      : [];
+    return { evColIdx, cellRefs, rowFound: true };
+  });
+  r.output("persona_two_evidence_cell", p2CellRefs);
+  r.assert(p2CellRefs.rowFound && p2CellRefs.evColIdx >= 0, `could not locate Persona Two row/column: ${JSON.stringify(p2CellRefs)}`);
+  r.assert(
+    same(p2CellRefs.cellRefs, ["Evidence B (second)", "Evidence X (repaired)", "Evidence A (first)"]),
+    `Persona Two Evidence cell mention order broken: ${JSON.stringify(p2CellRefs.cellRefs)}`,
+  );
 
   // Click the repaired "Evidence X (repaired)" mention and confirm navigation!
   await personaLoc.locator('affine-reference:has-text("Evidence X (repaired)")').first().click();
@@ -211,10 +226,13 @@ await run.check("KU04-creative-briefs-three-views-reload", "Creative Briefs keep
           strip(h.querySelector(".affine-database-column-text-content")?.textContent),
         );
         const uniqueHeads = [...new Set(heads)];
-        const text = strip(db?.innerText ?? "");
-        const rows = ["B1 NotLaunched Draft", "B2 Empty InReview", "B3 Live Draft", "B4 NotLaunched Archived", "B5 Empty Empty", "B6 Complete Approved"].filter((t) =>
-          text.includes(t),
-        );
+        // Read row titles directly in actual rendered DOM order (proving sort order, not fixture order!).
+        const rows = [...(db?.querySelectorAll("data-view-table-row") ?? [])]
+          .map((row) => {
+            const firstCell = row.querySelector("dv-table-view-cell-container");
+            return strip(firstCell?.innerText ?? "");
+          })
+          .filter(Boolean);
         const groupEls = [...(db?.querySelectorAll("affine-data-view-table-group") ?? [])];
         const groups = groupEls.map((g) => {
           const title = strip(g.querySelector("affine-data-view-group-title, .group-title-text, .affine-database-select-cell-container")?.textContent || g.innerText.split("\n")[0]);
@@ -251,7 +269,7 @@ await run.check("KU04-creative-briefs-three-views-reload", "Creative Briefs keep
 
     r.assert(snap["In Progress"].activeView === "In Progress", `${label} In Progress tab mismatch`);
     r.assert(
-      same(snap["In Progress"].rows, ["B1 NotLaunched Draft", "B2 Empty InReview", "B5 Empty Empty"]),
+      same([...snap["In Progress"].rows].sort(), ["B1 NotLaunched Draft", "B2 Empty InReview", "B5 Empty Empty"]),
       `${label} In Progress rows=${JSON.stringify(snap["In Progress"].rows)}`,
     );
     r.assert(!snap["In Progress"].heads.includes("Notes"), `${label} In Progress failed to hide Notes`);

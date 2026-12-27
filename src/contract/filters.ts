@@ -14,6 +14,9 @@ const predicates: Record<string, (a: any, b: any) => boolean> = {
   contains: (a, b) =>
     Array.isArray(a) ? a.some((x) => (x?.id ?? x?.name ?? x) === b) : String(a ?? "").includes(String(b)),
   does_not_contain: (a, b) => !predicates.contains(a, b),
+  contains_one_of: (a, b) =>
+    Array.isArray(b) && Array.isArray(a) && b.some((want) => a.some((x) => (x?.id ?? x?.name ?? x) === want)),
+  does_not_contain_one_of: (a, b) => !predicates.contains_one_of(a, b),
   starts_with: (a, b) => String(a ?? "").startsWith(b),
   ends_with: (a, b) => String(a ?? "").endsWith(b),
   is_empty: (a) => a == null || a === "" || (Array.isArray(a) && a.length === 0),
@@ -58,11 +61,16 @@ export function compileFilter(filter: Filter | undefined, columns: Column[], dep
     return {
       test: (properties) =>
         conjunction ? compiled.every((part) => part.test(properties)) : compiled.some((part) => part.test(properties)),
-      native: () => ({
-        type: "group",
-        op: conjunction ? "and" : "or",
-        conditions: compiled.map((part) => part.native()).filter((node) => node !== null),
-      }),
+      native: () => {
+        if (depth === 0 && nonNativeProperties.length > 0) {
+          return { type: "group", op: "and", conditions: [] };
+        }
+        return {
+          type: "group",
+          op: conjunction ? "and" : "or",
+          conditions: compiled.map((part) => part.native()).filter((node) => node !== null),
+        };
+      },
       nonNativeProperties,
     };
   }
@@ -82,8 +90,12 @@ export function compileFilter(filter: Filter | undefined, columns: Column[], dep
   const [op, want] = Object.entries(condition)[0];
   if ((op === "is_one_of" || op === "is_not_one_of") && !["select", "status"].includes(type))
     invalid(`Unsupported filter "${op}" on "${column.name}".`);
+  if ((op === "contains_one_of" || op === "does_not_contain_one_of") && !["multi_select", "people"].includes(type))
+    invalid(`Unsupported filter "${op}" on "${column.name}".`);
   const codec = propertyCodecs[type];
-  const operand = ["select", "status"].includes(type) ? optionOperand(column, want) : codec.operand(want);
+  const operand = ["select", "status", "multi_select", "people"].includes(type)
+    ? optionOperand(column, want)
+    : codec.operand(want);
   const isNonNativeRelation = type === "relation" && !["is_empty", "is_not_empty"].includes(op);
   const native = isNonNativeRelation ? null : codec.filter(op, want, column);
   return {
@@ -119,12 +131,18 @@ export function decodeNativeFilter(rawNode: any, columns: Column[]): Filter | nu
   const node = plain(rawNode);
   if (!node || typeof node !== "object") return null;
   if (node.type === "group") {
-    const conditions = (Array.isArray(node.conditions) ? node.conditions : [])
+    const groupKey = node.op === "or" ? "or" : "and";
+    const decoded = (Array.isArray(node.conditions) ? node.conditions : [])
       .map((c: any) => decodeNativeFilter(c, columns))
       .filter((c: Filter | null): c is Filter => c !== null);
+    const conditions: Filter[] = [];
+    for (const child of decoded) {
+      if (Array.isArray(child[groupKey])) conditions.push(...child[groupKey]!);
+      else conditions.push(child);
+    }
     if (!conditions.length) return null;
     if (conditions.length === 1) return conditions[0];
-    return node.op === "or" ? { or: conditions } : { and: conditions };
+    return { [groupKey]: conditions };
   }
   if (node.type !== "filter") return null;
   const column = columns.find((c) => c.id === node.left?.name);
@@ -147,10 +165,15 @@ export function decodeNativeFilter(rawNode: any, columns: Column[]): Filter | nu
   if (type === "multi_select" || type === "people") {
     const ids = Array.isArray(arg) ? arg : [arg];
     const names = ids.map((id) => optionsFor(column).find((o) => o.id === id)?.name ?? String(id));
-    const op = fn === "doesNotContainOneOf" ? "does_not_contain" : "contains";
-    if (names.length === 1) return { property: column.name, [type]: { [op]: names[0] } };
+    if (fn === "doesNotContainOneOf") {
+      return {
+        property: column.name,
+        [type]: names.length === 1 ? { does_not_contain: names[0] } : { does_not_contain_one_of: names },
+      };
+    }
     return {
-      [op === "contains" ? "or" : "and"]: names.map((name) => ({ property: column.name, [type]: { [op]: name } })),
+      property: column.name,
+      [type]: names.length === 1 ? { contains: names[0] } : { contains_one_of: names },
     };
   }
   if (type === "checkbox") {

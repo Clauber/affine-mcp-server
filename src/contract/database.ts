@@ -97,7 +97,13 @@ export function validateRow(
   if (requireTitle && (!title || !encoded[title.id])) invalid("A non-empty title property is required.");
   return encoded;
 }
-export async function linkRow(session: ContractSession, input: string, docId: string, encoded: Record<string, any>) {
+export async function linkRow(
+  session: ContractSession,
+  input: string,
+  docId: string,
+  encoded: Record<string, any>,
+  warnings: Warning[] = [],
+) {
   const { ref, loaded, block } = await session.database(input),
     columns = columnsOf(block),
     title = columns.find((c) => columnType(c) === "title")!;
@@ -120,7 +126,7 @@ export async function linkRow(session: ContractSession, input: string, docId: st
         const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
           .map((x: any) => x?.id)
           .filter((x: any): x is string => typeof x === "string");
-        await syncDualRelationTargets(session, c, docId, resolvedIds, dirtyDocs);
+        await syncDualRelationTargets(session, c, docId, [], resolvedIds, dirtyDocs, warnings);
       }
     }
   }
