@@ -1,0 +1,85 @@
+{
+  "source": "Notion data source 43ef445b91ce812ba711d32af28598c6 (VibeGate feature database). Schema and colors from AEK-415; the row values were read back on 2026-12-23 from the AFFiNE pilot copy (doc fnH4-x7Sb8, database CWRU9VRV3q, row R39P8bp9zF).",
+  "view": { "name": "Default view", "type": "table" },
+  "properties": [
+    { "name": "Name", "type": "title" },
+    { "name": "Area", "type": "select", "options": [
+      { "name": "Public site", "color": "blue" },
+      { "name": "Accounts", "color": "purple" },
+      { "name": "Events", "color": "green" },
+      { "name": "Tickets & checkout", "color": "orange" },
+      { "name": "Orders & refunds", "color": "red" },
+      { "name": "Door & offline", "color": "brown" },
+      { "name": "Marketing & sharing", "color": "pink" },
+      { "name": "Audience", "color": "yellow" },
+      { "name": "Money & billing", "color": "gray" },
+      { "name": "Team", "color": "default" },
+      { "name": "Admin", "color": "default" },
+      { "name": "Platform", "color": "default" }
+    ] },
+    { "name": "Audience", "type": "multi_select", "options": [
+      { "name": "Buyer", "color": "blue" },
+      { "name": "Organizer", "color": "green" },
+      { "name": "Scanner staff", "color": "orange" },
+      { "name": "Promoter", "color": "pink" },
+      { "name": "Visitor", "color": "gray" },
+      { "name": "Platform admin", "color": "red" }
+    ] },
+    { "name": "Evidenced behavior", "type": "rich_text" },
+    { "name": "Feature key", "type": "rich_text" },
+    { "name": "Intended behavior", "type": "rich_text" },
+    { "name": "Marketing status", "type": "select", "options": [
+      { "name": "Hold", "color": "red" },
+      { "name": "Not reviewed", "color": "gray" },
+      { "name": "Approved", "color": "green" }
+    ] },
+    { "name": "Media", "type": "rich_text" },
+    { "name": "Proof gaps", "type": "rich_text" },
+    { "name": "Purpose", "type": "rich_text" },
+    { "name": "Release status", "type": "select", "options": [
+      { "name": "Unknown", "color": "gray" },
+      { "name": "Planned", "color": "default" },
+      { "name": "In progress", "color": "yellow" },
+      { "name": "Merged", "color": "blue" },
+      { "name": "Staged", "color": "purple" },
+      { "name": "Reported live", "color": "orange" },
+      { "name": "Verified live", "color": "green" }
+    ] },
+    { "name": "Routes covered", "type": "rich_text" },
+    { "name": "Rules and limits", "type": "rich_text" },
+    { "name": "Status revision and date", "type": "rich_text" },
+    { "name": "Surfaces", "type": "multi_select", "options": [
+      { "name": "Web", "color": "blue" },
+      { "name": "iOS app", "color": "purple" },
+      { "name": "Email", "color": "green" },
+      { "name": "API", "color": "gray" },
+      { "name": "Admin", "color": "orange" }
+    ] },
+    { "name": "Verification links", "type": "rich_text" }
+  ],
+  "rows": [
+    {
+      "Name": "Sales analytics",
+      "Area": "Events",
+      "Audience": ["Organizer"],
+      "Evidenced behavior": "PR #66 merged.",
+      "Feature key": "vibegate:events:analytics",
+      "Intended behavior": "Paid and manual revenue separated; allocated vs unallocated; organizer pixels.",
+      "Marketing status": "Hold",
+      "Media": "PARTIAL: 1845620f event sales and attendance screen and pixel settings (12-23). Pixel IDs not saved or fired; /dashboard/analytics itself not shown",
+      "Proof gaps": "No recipe for the analytics page.",
+      "Purpose": "See revenue, allocation and attendance.",
+      "Release status": "Reported live",
+      "Routes covered": "/dashboard/analytics, /dashboard/settings/analytics",
+      "Rules and limits": "Allocations derive from completed orders.",
+      "Status revision and date": "In prod build fc8295f8; behavior not re-run",
+      "Surfaces": ["Web"],
+      "Verification links": "VBG-33 · [https://github.com/gsdtechsolutions/vibegate/pull/66](https://github.com/gsdtechsolutions/vibegate/pull/66)"
+    }
+  ],
+  "pilot_legacy_shape": {
+    "note": "How the old tools left the pilot: Name is rich-text, titleColumnId and header.titleColumn are null, the view is named Table View, option colors rotate blue, green, red, orange, purple, yellow, teal, pink, gray, and the row is linked to a doc (linkedDocId) with a zero-width title.",
+    "view_name": "Table View",
+    "rotation": ["blue", "green", "red", "orange", "purple", "yellow", "teal", "pink", "gray"]
+  }
+}

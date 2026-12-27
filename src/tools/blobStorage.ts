@@ -55,7 +55,6 @@ const CONTENT_TYPES_BY_EXTENSION: Record<string, string> = {
   ".webp": "image/webp",
   ".zip": "application/zip",
 };
-const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 type BlobUploadGraphQLResponse = {
   data?: {
@@ -200,16 +199,12 @@ export function decodeBlobContent(
   }
 
   const normalized = content.replace(/[ \t\r\n\f]/g, "");
-  if (!CANONICAL_BASE64.test(normalized)) {
-    throw new Error("Blob content is not valid canonical Base64.");
-  }
-
   const paddingBytes = normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0;
-  const decodedSize = (normalized.length / 4) * 3 - paddingBytes;
-  assertWithinDecodedLimit(decodedSize, maxDecodedBytes);
-
+  assertWithinDecodedLimit(Math.floor(normalized.length / 4) * 3 - paddingBytes, maxDecodedBytes);
+  // Canonical means re-encoding gives the same text back. A grouped regex for this
+  // overflowed V8's stack on inputs of a few MB.
   const decoded = Buffer.from(normalized, "base64");
-  if (decoded.toString("base64") !== normalized) {
+  if (normalized.length % 4 !== 0 || decoded.toString("base64") !== normalized) {
     throw new Error("Blob content is not valid canonical Base64.");
   }
   return decoded;

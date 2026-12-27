@@ -425,7 +425,8 @@ for (const removed of ["row", "column"]) {
   file.set("prop:caption", "UI caption");
   const desired = 'Tail\n\n<file src="file://blob2">a.pdf</file>\n\n![updated](file://blob1)';
   assert.deepEqual(write(p, desired, true), []);
-  assert.equal(read(p), desired);
+  // The kept UI caption is the block's caption prop, which fetch now renders.
+  assert.equal(read(p), desired.replace('<file src="file://blob2">', '<file src="file://blob2" caption="UI caption">'));
   assert.equal(blockAt(p, 1).get("prop:size"), 12345);
   assert.equal(blockAt(p, 1).get("prop:style"), "horizontalThin");
   assert.equal(blockAt(p, 1).get("prop:type"), "application/pdf");

@@ -1,5 +1,6 @@
 import * as Y from "yjs";
 import { invalid } from "./errors.js";
+import { notionOptionColor } from "./colors.js";
 export type ContractPropertyType =
   | "title"
   | "rich_text"
@@ -74,7 +75,7 @@ export const richText = (v: any): string => {
 const textArray = (v: any) =>
   v == null || v === "" ? [] : [{ type: "text", text: { content: richText(v) }, plain_text: richText(v) }];
 export const optionsFor = (c: Column): Option[] =>
-  (plain(c.data.options) ?? []).map((o: any) => ({ id: o.id, name: o.value ?? o.name, color: o.color ?? "default" }));
+  (plain(c.data.options) ?? []).map((o: any) => ({ id: o.id, name: o.value ?? o.name, color: notionOptionColor(o.color) }));
 const noSchema = () => ({});
 const nativeLeaf = (c: Column, fn: string, args: any[] = []) => ({
   type: "filter",

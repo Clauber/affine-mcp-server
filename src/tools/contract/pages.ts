@@ -1,6 +1,7 @@
 import { writeCoordinator, lockScope } from "../../util/writeCoordinator.js";
 import { nativeBlockState } from "../../contract/nativeState.js";
 import { editContent, insertAfterSelection, replaceMarkdown } from "../../contract/reconcile.js";
+import { readIncomingLinks, withIncomingLinks } from "../../contract/backlinks.js";
 import { requireToolGroup } from "../../toolSurface.js";
 import { trashKey, parentLinkKey, parentLinkMarker } from "../../contract/keys.js";
 import { z } from "zod";
@@ -13,11 +14,18 @@ import {
   children,
   newBlock,
   ensureNote,
+  pageEndNote,
   pageFor,
   textValue,
   copyBlocksInto,
 } from "../../affine/contractSession.js";
-import { parseContractMarkdown, insertContractBlocks, markdownOf } from "../../contract/markdown.js";
+import { layoutColumns } from "../../contract/columns.js";
+import {
+  parseContractMarkdown,
+  insertContractBlocks,
+  markdownOf,
+  unsupportedMarkdownWarnings,
+} from "../../contract/markdown.js";
 import { columnsOf } from "../../contract/schema.js";
 import { propertyCodecs, columnType, inputValue, richText } from "../../contract/properties.js";
 import {
@@ -30,6 +38,7 @@ import {
   duplicateInlineRows,
 } from "../../contract/database.js";
 import { invalid, type Warning } from "../../contract/errors.js";
+import { blobLookup, repairVideos } from "../../contract/attachments.js";
 const idList = z.array(str);
 export function confirmed(a: any, key: string) {
   if (a.user_confirmed !== true) invalid("user_confirmed: true is required.");
@@ -70,7 +79,7 @@ export async function checkParent(s: ContractSession, p: any) {
 }
 export async function linkToPage(s: ContractSession, parentId: string, docId: string) {
   const { blocks } = await s.load(parentId),
-    note = ensureNote(blocks),
+    note = pageEndNote(blocks),
     b = newBlock("affine:paragraph", { type: "text", text: textValue(""), [parentLinkMarker]: docId });
   attach(blocks, note, b);
   (b.get("prop:text") as Y.Text).applyDelta([
@@ -164,13 +173,14 @@ export function registerPageTools(context: ContractContext) {
       plans.push({ page, title, encoded, markdown, parsed });
     }
     const pages: any[] = [],
-      warnings: Warning[] = [];
+      warnings: Warning[] = plans.flatMap((plan) => unsupportedMarkdownWarnings(plan.page.content_markdown ?? ""));
     for (const plan of plans) {
       let id: string | undefined;
       try {
         const created = await s.create(plan.title);
         id = created.id;
         insertContractBlocks(s, created.loaded.blocks, ensureNote(created.loaded.blocks), plan.parsed);
+        warnings.push(...layoutColumns(created.loaded.blocks));
         const entry = s.entry(id);
         entry.set("contractParent", { workspace_id: s.workspaceId });
         if (plan.page.icon !== undefined) entry.set("contractIcon", plan.page.icon);
@@ -249,6 +259,14 @@ export function registerPageTools(context: ContractContext) {
       loaded = await s.load(ref.docId),
       warnings: Warning[] = [];
     const dirtyDocs = new Set<string>();
+    let repaired: any[] | undefined;
+    const linked = <T>(write: () => T) =>
+      withIncomingLinks(
+        s,
+        ref.docId,
+        () => readIncomingLinks(s.socket, s.workspaceId, ref.docId, { pageIds: s.pages().map((p) => p.get("id")), open: s.loaded }),
+        write,
+      );
     switch (a.command) {
       case "update_properties": {
         if (!a.properties || typeof a.properties !== "object") invalid("properties is required.");
@@ -291,7 +309,7 @@ export function registerPageTools(context: ContractContext) {
         };
         loaded.doc.on("update", onUpdate);
         try {
-          warnings.push(...editContent(s, ref.docId, loaded.doc, a.content_updates));
+          warnings.push(...(await linked(() => editContent(s, ref.docId, loaded.doc, a.content_updates))));
         } finally {
           loaded.doc.off("update", onUpdate);
         }
@@ -306,7 +324,9 @@ export function registerPageTools(context: ContractContext) {
         const preview = new Y.Doc();
         try {
           Y.applyUpdate(preview, Y.encodeStateAsUpdate(loaded.doc));
-          warnings.push(...replaceMarkdown(s, ref.docId, preview, newMarkdown, a.allow_deleting_content === true));
+          warnings.push(
+            ...(await linked(() => replaceMarkdown(s, ref.docId, preview, newMarkdown, a.allow_deleting_content === true))),
+          );
         } finally {
           preview.destroy();
         }
@@ -328,14 +348,27 @@ export function registerPageTools(context: ContractContext) {
               page.delete("inTrash");
             }
         }
-        replaceMarkdown(s, ref.docId, loaded.doc, newMarkdown, a.allow_deleting_content === true);
+        await linked(() => replaceMarkdown(s, ref.docId, loaded.doc, newMarkdown, a.allow_deleting_content === true));
         break;
       }
       case "insert_content_after": {
         if (typeof a.selection !== "string" || !a.selection || typeof a.new_str !== "string")
           invalid("selection and new_str are required.");
-        warnings.push(...insertAfterSelection(s, ref.docId, loaded.doc, a.selection, a.new_str));
-        if (warnings.length) return { page_id: ref.docId, warnings };
+        warnings.push(...(await linked(() => insertAfterSelection(s, ref.docId, loaded.doc, a.selection, a.new_str))));
+        if (warnings.some((w) => w.code === "no_match")) return { page_id: ref.docId, warnings };
+        break;
+      }
+      case "repair_media": {
+        const ids = a.block_ids?.map((id: string) => {
+          if (loaded.blocks.has(id)) return id;
+          const block = s.ref(id);
+          if (block.kind !== "block" || block.docId !== ref.docId) invalid(`Block "${id}" is not on this page.`);
+          return block.blockId;
+        });
+        const result = await repairVideos(loaded.blocks, (s.blobs ??= blobLookup(s.gql, s.workspaceId)), ids, a.move_captions === true);
+        warnings.push(...result.warnings);
+        repaired = result.repaired.map((r) => ({ ...r, block_id: s.format({ kind: "block", docId: ref.docId, blockId: r.block_id }).id }));
+        if (!repaired.length) return { page_id: ref.docId, repaired, warnings };
         break;
       }
       default:
@@ -343,13 +376,16 @@ export function registerPageTools(context: ContractContext) {
     }
     dirtyDocs.add(ref.docId);
     for (const docId of dirtyDocs) await s.save(docId);
-    return { page_id: ref.docId, warnings };
+    return { page_id: ref.docId, ...(repaired ? { repaired } : {}), warnings };
   };
   tools.registerTool(
     "affine_update_page",
     {
       page_id: str,
-      command: z.enum(["update_properties", "update_content", "replace_content", "insert_content_after"]),
+      // repair_media plays existing video attachments inline in place; block IDs and sources stay.
+      command: z.enum(["update_properties", "update_content", "replace_content", "insert_content_after", "repair_media"]),
+      block_ids: z.array(str).optional(),
+      move_captions: z.boolean().optional(),
       properties: object.optional(),
       icon: any.optional(),
       cover: any.optional(),
@@ -379,7 +415,14 @@ export function registerPageTools(context: ContractContext) {
       if (a.children.length > 100) invalid("append_blocks accepts at most 100 children.");
       const ref = s.ref(a.block_id),
         { blocks } = await s.load(ref.docId),
-        target = ref.kind === "page" ? ensureNote(blocks) : blocks.get(ref.blockId);
+        // On a page split by column groups, the page's text ends in its last text note.
+        after = a.after ? s.ref(a.after) : undefined,
+        target =
+          ref.kind !== "page"
+            ? blocks.get(ref.blockId)
+            : after?.kind === "block"
+              ? [...blocks.values()].find((b) => b.get("sys:flavour") === "affine:note" && children(b).includes(after.blockId))
+              : pageEndNote(blocks);
       if (!target) invalid("Target block not found.");
       if (target.get("sys:flavour") === "affine:database") requireToolGroup("docs.database");
       const translate = (b: any): any => {
@@ -427,14 +470,14 @@ export function registerPageTools(context: ContractContext) {
       };
       const operations = a.children.map(translate);
       let index: number | undefined;
-      if (a.after) {
-        const after = s.ref(a.after);
+      if (after) {
         if (after.kind === "page") invalid("after must identify a child block.");
         index = children(target).indexOf(after.blockId);
         if (index < 0) invalid("after is not a child of block_id.");
         index++;
       }
       const ids = insertContractBlocks(s, blocks, target, operations, index);
+      const warnings = layoutColumns(blocks);
       await s.save(ref.docId);
       return {
         results: ids.map((id) => ({
@@ -444,7 +487,7 @@ export function registerPageTools(context: ContractContext) {
             ?.get("sys:flavour")
             ?.replace(/^affine:/, ""),
         })),
-        warnings: [],
+        warnings,
       };
     },
   );

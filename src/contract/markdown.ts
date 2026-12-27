@@ -1,12 +1,19 @@
 import * as Y from "yjs";
 import { generateNKeysBetween } from "fractional-indexing";
-import { preserveTokenPattern } from "./keys.js";
-import { parseMarkdownToOperations, parseInlineMarkdown } from "../markdown/parse.js";
+import {
+  columnAnchorKey,
+  columnGroupKey,
+  columnIndexKey,
+  layoutPendingKey,
+  pendingFile,
+  preserveTokenPattern,
+} from "./keys.js";
+import { parseMarkdownToOperations, parseInlineMarkdown, inlineMarkdownLoss } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { renderMarkdownImage, escapeMarkdownLinkLabel, escapeMarkdownLinkDestination } from "../markdown/safety.js";
 import type { MarkdownRenderableBlock } from "../markdown/types.js";
-import { attach, children, newBlock, pageFor, textValue, type ContractSession } from "../affine/contractSession.js";
-import { invalid } from "./errors.js";
+import { attach, children, newBlock, pageFor, textValue, type ContractSession, type MarkdownSession } from "../affine/contractSession.js";
+import { invalid, type Warning } from "./errors.js";
 import { plain } from "./properties.js";
 import { normalizeBlockUrl } from "../urlSafety.js";
 export type ContractBlock = {
@@ -21,6 +28,11 @@ export type ContentUpdate = {
   replace_all_matches?: boolean;
 };
 const padding = (text: string) => [text.match(/^\s*/)?.[0] ?? "", text.match(/\s*$/)?.[0] ?? ""];
+// Tag attributes hold free text such as a caption, so quotes and angle brackets are entities.
+const escapeAttribute = (text: string) =>
+  text.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const unescapeAttribute = (text: string) =>
+  text.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 const attrs = (s: string) => Object.fromEntries([...s.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
 /** Inline Yjs attributes that Markdown can express; every other attribute is native-only state. */
 export const inlineMarkdownAttributes = new Set(["bold", "italic", "strike", "code", "link", "reference", "latex"]);
@@ -143,6 +155,59 @@ function calloutIcon(attributes: Record<string, string>) {
 
 export const unsupportedPlaceholder = /<!--\s*unsupported\b/i;
 
+// CommonMark HTML block starts (types 1, 6 and 7). Contract tags and comments, which carry native
+// placeholders, are not HTML blocks here.
+const contractTags = new Set(["details", "summary", "callout", "columns", "column", "file", "database", "mention-page"]);
+const rawHtmlTags = new Set(["pre", "script", "style", "textarea"]);
+const htmlBlockTags = new Set(
+  (
+    "address article aside base basefont blockquote body caption center col colgroup dd dialog dir div dl dt " +
+    "fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li " +
+    "link main menu menuitem nav noframes ol optgroup option p param search section table tbody td tfoot th thead " +
+    "title tr track ul"
+  ).split(" "),
+);
+const completeTag =
+  /^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
+// Line ranges [from, to) of the HTML blocks outside code in a Markdown string.
+function htmlBlocks(markdown: string) {
+  const literals = codeRanges(markdown),
+    lines = markdown.split("\n"),
+    starts: number[] = [],
+    found: { from: number; to: number; first: string }[] = [];
+  lines.reduce((offset, line) => (starts.push(offset), offset + line.length + 1), 0);
+  for (let i = 0; i < lines.length; i++) {
+    const tag = /^ {0,3}<(\/?)([A-Za-z][A-Za-z0-9-]*)(?=[\s/>]|$)/.exec(lines[i]),
+      name = tag?.[2].toLowerCase();
+    if (!name || contractTags.has(name) || literals.some(([a, b]) => a <= starts[i] && starts[i] < b)) continue;
+    const raw = rawHtmlTags.has(name) && !tag![1];
+    // Type 7 (any complete tag alone on its line) cannot interrupt a paragraph.
+    if (!raw && !htmlBlockTags.has(name) && !((i === 0 || !lines[i - 1].trim()) && completeTag.test(lines[i]))) continue;
+    let end = i;
+    if (raw) while (end < lines.length - 1 && !new RegExp(`</${name}\\s*>`, "i").test(lines[end])) end++;
+    else while (end < lines.length - 1 && lines[end + 1].trim()) end++;
+    found.push({ from: i, to: end + 1, first: lines[i].trim() });
+    i = end;
+  }
+  return found;
+}
+// The contract keeps each HTML block as an html code block, since AFFiNE has no native HTML block.
+export function htmlBlocksAsCode(markdown: string) {
+  const lines = markdown.split("\n");
+  for (const block of htmlBlocks(markdown).reverse()) {
+    const body = lines.slice(block.from, block.to),
+      indent = body[0].match(/^ */)![0],
+      fence = "`".repeat(Math.max(3, ...body.flatMap((l) => [...l.matchAll(/`+/g)].map((m) => m[0].length + 1))));
+    lines.splice(block.from, body.length, `${indent}${fence}html`, ...body, `${indent}${fence}`);
+  }
+  return lines.join("\n");
+}
+export const unsupportedMarkdownWarnings = (markdown: string): Warning[] =>
+  htmlBlocks(markdown).map((block) => ({
+    code: "unsupported_markdown",
+    message: `HTML block "${block.first}" has no native AFFiNE block, so it is kept as an html code block.`,
+  }));
+
 export function parseContractMarkdown(
   source: string,
   session: Pick<ContractSession, "ref">,
@@ -170,9 +235,10 @@ export function parseContractMarkdown(
         return `[${escapeMarkdownLinkLabel(decoded).replace(/\|/g, "\\|")}](LinkedPage:${id})`;
       },
     );
+    const loss = inline ? inlineMarkdownLoss(transformed) : null;
     const parsed = inline
-      ? { operations: [{ type: "paragraph", deltas: parseInlineMarkdown(transformed) }], lossy: false, warnings: [] }
-      : parseMarkdownToOperations(transformed);
+      ? { operations: [{ type: "paragraph", deltas: parseInlineMarkdown(transformed) }], lossy: !!loss, warnings: loss ? [loss] : [] }
+      : parseMarkdownToOperations(htmlBlocksAsCode(transformed));
     if (parsed.lossy) invalid(parsed.warnings.join(" "));
     const labelReferences = (operations: ContractBlock[]) => {
       for (const operation of operations) {
@@ -188,6 +254,23 @@ export function parseContractMarkdown(
     if (!inline) result.push(...operations);
     return operations;
   };
+  // An indented construct belongs to the block that holds its indentation, such as a list item. It stands in that
+  // block's Markdown as a token paragraph until the block is parsed, and then takes the token's place.
+  const nested = new Map<string, ContractBlock>();
+  let pending = "";
+  const add = (block: ContractBlock, at: number, end: number, inline = false) => {
+    const lineStart = source.lastIndexOf("\n", at - 1) + 1;
+    if (!inline && lineStart < at) {
+      const token = "contractnested" + crypto.randomUUID().replaceAll("-", "");
+      pending += source.slice(start, lineStart) + "\n\n" + source.slice(lineStart, at) + token + "\n\n";
+      nested.set(token, block);
+    } else {
+      ordinary(pending + source.slice(start, at));
+      pending = "";
+      result.push(block);
+    }
+    start = special.lastIndex = end;
+  };
   let fenceIndex = 0;
   while ((m = special.exec(source))) {
     while (fenceIndex < fences.length && fences[fenceIndex][1] <= m.index) fenceIndex++;
@@ -196,13 +279,14 @@ export function parseContractMarkdown(
     if (m[0] === "![") {
       const image = imageAt(source, m.index);
       if (!image) continue;
-      ordinary(source.slice(start, m.index));
-      result.push({ type: "image", caption: image.caption, source: image.source });
-      start = special.lastIndex = image.end;
+      const own = blockTagAt(source, m.index, fences) && /^[ \t]*(\n|$)/.test(source.slice(image.end));
+      // An image inside top-level text becomes a block of its own after that text. In a list item's text, an indented
+      // block or a table row it stays in the text, which reports it as lossy, since lifting it would move it out.
+      if (!own && /^([ \t]|[-*+][ \t]|\d+[.)][ \t]|\|)/.test(source.slice(source.lastIndexOf("\n", m.index - 1) + 1, m.index))) continue;
+      add({ type: "image", caption: image.caption, source: image.source }, m.index, image.end, !own);
       continue;
     }
     if (!blockTagAt(source, m.index, fences)) continue;
-    ordinary(source.slice(start, m.index));
     const tag = m[1],
       at = attrs(m[0]);
     const closing = new RegExp(`<\/?${tag}\\b[^>]*>`, "g");
@@ -215,50 +299,72 @@ export function parseContractMarkdown(
       depth += end[0].startsWith("</") ? -1 : 1;
       if (depth === 0) break;
     }
-    if (!end) invalid(`Unclosed <${tag}> block.`);
-    const body = source.slice(special.lastIndex, end.index);
+    if (!end) {
+      // A bare tag that nothing closes, as in "<file> is the placeholder", is prose. Contract blocks carry
+      // attributes, a summary or columns.
+      if (m[0] === `<${tag}>` && !/^<(summary|column)>/.test(source.slice(special.lastIndex))) continue;
+      invalid(`Unclosed <${tag}> block.`);
+    }
+    // The body's lines carry the construct's own indentation.
+    const indent = m.index - source.lastIndexOf("\n", m.index - 1) - 1;
+    const body = source.slice(special.lastIndex, end.index).replace(new RegExp(`\\n[ \\t]{0,${indent}}`, "g"), "\n");
+    let block: ContractBlock;
     if (tag === "details") {
       const summary = body.match(/^\s*<summary>([\s\S]*?)<\/summary>/);
       if (!summary) invalid("A details block requires a summary.");
-      result.push({
+      block = {
         type: "toggle",
         text: summary[1],
         deltas: ordinary(summary[1], true)[0]?.deltas,
         children: parseContractMarkdown(body.slice(summary[0].length), session, preservedTokens),
         padding: padding(body.slice(summary[0].length)),
-      });
+      };
     } else if (tag === "callout")
-      result.push({
+      block = {
         type: "callout",
         icon: calloutIcon(at),
         color: at.color ?? "grey",
         children: parseContractMarkdown(body, session, preservedTokens),
         padding: padding(body),
-      });
+      };
     else if (tag === "columns") {
       const columnBodies: string[] = [],
         literals = codeRanges(body);
-      let cursor = 0;
+      let cursor = 0,
+        outside = "";
       for (const column of body.matchAll(/<column>([\s\S]*?)<\/column>/g)) {
         if (escapedAt(body, column.index!) || literals.some(([a, b]) => a <= column.index! && column.index! < b))
           continue;
         if (!blockTagAt(body, column.index!, literals) && body.slice(cursor, column.index).trim()) continue;
+        outside += body.slice(cursor, column.index);
         columnBodies.push(column[1].replace(/^\t+/gm, "").replace(/[ \t]+$/gm, ""));
         cursor = column.index! + column[0].length;
       }
+      // A column group stores only its columns, so text beside them would vanish.
+      if ((outside + body.slice(cursor)).trim()) invalid("Text inside <columns> must sit inside a <column>.");
       const columns = columnBodies.map((column) => parseContractMarkdown(column, session, preservedTokens));
       const columnPadding = columnBodies.map(padding);
-      result.push({ type: "columns", columns, columnPadding });
-    } else if (tag === "file") result.push({ type: "file", source: at.src, name: body });
-    else result.push({ type: "database", url: at.url, text: body });
-    start = closing.lastIndex;
-    special.lastIndex = start;
+      block = { type: "columns", columns, columnPadding };
+    } else if (tag === "file")
+      block = { type: "file", source: at.src, name: body, caption: at.caption && unescapeAttribute(at.caption) };
+    else block = { type: "database", url: at.url, text: body };
+    add(block, m.index, closing.lastIndex);
   }
-  ordinary(source.slice(start));
-  return result;
+  ordinary(pending + source.slice(start));
+  const place = (blocks: ContractBlock[], inList: boolean): ContractBlock[] =>
+    blocks.map((block) => {
+      const construct = block.type === "paragraph" ? nested.get(block.text!) : undefined;
+      if (!construct) return block.children ? { ...block, children: place(block.children, inList || block.type === "list") } : block;
+      nested.delete(block.text!);
+      if (inList && construct.type === "columns") invalid("A column group cannot sit inside a list item.");
+      return construct;
+    });
+  const placed = place(result, false);
+  if (nested.size) invalid("A block tag cannot sit inside this block. Write it on a line of its own, or inside a list item.");
+  return placed;
 }
 export function insertContractBlocks(
-  session: ContractSession,
+  session: MarkdownSession,
   blocks: Y.Map<any>,
   parent: Y.Map<any>,
   operations: ContractBlock[],
@@ -287,7 +393,7 @@ export function insertContractBlocks(
         newBlock("affine:paragraph", {
           type: "text",
           text: textValue(""),
-          contractColumnAnchor: group,
+          [columnAnchorKey]: group,
         }),
         index,
       );
@@ -299,8 +405,9 @@ export function insertContractBlocks(
           index: `a${i + 1}`,
           hidden: false,
           background: "var(--affine-background-primary-color)",
-          contractColumnGroup: group,
-          contractColumnIndex: i,
+          [columnGroupKey]: group,
+          [columnIndexKey]: i,
+          [layoutPendingKey]: true,
           contractPadding: o.columnPadding?.[i] ?? ["", ""],
         });
         attach(blocks, pageFor(blocks), note);
@@ -361,6 +468,8 @@ export function insertContractBlocks(
           size: 0,
           type: o.content_type ?? "application/octet-stream",
           style: "horizontalThin",
+          caption: o.caption || undefined,
+          [pendingFile]: true,
         });
         break;
       case "link":
@@ -436,6 +545,8 @@ export type MarkdownSpan = {
   ownMarkdown: string;
   opaque: boolean;
   children: MarkdownSpan[];
+  /** What an opaque block matches by instead of its ID, set when the new blocks carry no protected tokens. */
+  key?: string;
 };
 export type RenderedMarkdown = {
   markdown: string;
@@ -464,7 +575,7 @@ function canonicalInline(source: string) {
   return parts.join("");
 }
 
-export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string): RenderedMarkdown {
+export function markdownOf(session: MarkdownSession, doc: Y.Doc, docId: string): RenderedMarkdown {
   const mentions = new Map<string, string>();
   const expandMentions = (markdown: string) => {
     const result = markdown.replace(/contractmention[a-f0-9]{32}/g, (token) => mentions.get(token) ?? token);
@@ -528,17 +639,17 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
   const groups = new Map<string, Y.Map<any>[]>();
   const anchored = new Set<string>();
   for (const block of blocks.values()) {
-    const group = block.get("prop:contractColumnGroup");
+    const group = block.get("prop:" + columnGroupKey);
     if (group) {
       const notes = groups.get(group) ?? [];
       notes.push(block);
       groups.set(group, notes);
     }
-    const anchor = block.get("prop:contractColumnAnchor");
+    const anchor = block.get("prop:" + columnAnchorKey);
     if (anchor) anchored.add(anchor);
   }
   for (const notes of groups.values())
-    notes.sort((a, b) => a.get("prop:contractColumnIndex") - b.get("prop:contractColumnIndex"));
+    notes.sort((a, b) => a.get("prop:" + columnIndexKey) - b.get("prop:" + columnIndexKey));
   const renderedGroups = new Set<string>(),
     visiting = new Set<string>();
   const parts: string[] = [];
@@ -553,7 +664,9 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
     const block = blocks.get(id);
     return block?.get("sys:flavour") === "affine:list" && !isToggle(block) ? block.get("prop:type") : null;
   };
-  const renderChildren = (ids: string[], parentId: string, indent = 0): MarkdownSpan[] => {
+  // `hang`: the first child starts on its parent's line, as a callout's text does after its tag, so only its later
+  // lines take the indentation.
+  const renderChildren = (ids: string[], parentId: string, indent = 0, hang = false): MarkdownSpan[] => {
     const nodes: MarkdownSpan[] = [];
     let previousStyle: string | null = null,
       number = 0,
@@ -565,7 +678,7 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
         (block?.get("sys:flavour") === "affine:note" && block.get("prop:displayMode") === "edgeless")
       )
         continue;
-      const group = block?.get("prop:contractColumnGroup");
+      const group = block?.get("prop:" + columnGroupKey);
       if (group && (anchored.has(group) || renderedGroups.has(group))) continue;
       const style = styleOf(id);
       const ordinal = style === "numbered"
@@ -574,7 +687,7 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
       const before = offset,
         partCount = parts.length;
       if (hasOutput) write(style && style === previousStyle ? "\n" : "\n\n");
-      const node = render(id, parentId, ordinal, indent);
+      const node = render(id, parentId, ordinal, indent, hang && !nodes.length);
       nodes.push(node);
       if (node.end > node.start) {
         hasOutput = true;
@@ -588,7 +701,8 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
     }
     return nodes;
   };
-  const render = (id: string, parentId: string, number = 1, indent = 0): MarkdownSpan => {
+  const render = (id: string, parentId: string, number = 1, indent = 0, hang = false): MarkdownSpan => {
+    const lead = hang ? "" : " ".repeat(indent);
     const block = blocks.get(id);
     const type = block?.get("sys:flavour") ?? "unknown";
     const node: MarkdownSpan = {
@@ -614,8 +728,8 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
     const kids = children(block),
       text = block.get("prop:text");
     const pad = plain(block.get("prop:contractPadding")) ?? ["", ""];
-    const anchor = block.get("prop:contractColumnAnchor");
-    const group = anchor ?? block.get("prop:contractColumnGroup");
+    const anchor = block.get("prop:" + columnAnchorKey);
+    const group = anchor ?? block.get("prop:" + columnGroupKey);
     if (group && !renderedGroups.has(group)) {
       renderedGroups.add(group);
       node.flavour = "contract:columns";
@@ -647,7 +761,7 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
     } else if (type === "affine:database") {
       node.opaque = true;
       write(
-        `<database url="${session.format({ kind: "block", docId, blockId: id }).url}" inline="true">${block.get("prop:title")?.toString() ?? ""}</database>`,
+        `${lead}<database url="${session.format({ kind: "block", docId, blockId: id }).url}" inline="true">${block.get("prop:title")?.toString() ?? ""}</database>`,
       );
     } else if (type === "affine:callout" || (type === "affine:list" && isToggle(block))) {
       const toggle = type === "affine:list";
@@ -657,11 +771,11 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
       const open = toggle
         ? `<details><summary>${inlineText(text)}</summary>`
         : `<callout ${iconAttribute} color="${block.get("prop:backgroundColorName") ?? "grey"}">`;
-      node.ownMarkdown = open;
-      write(open + pad[0]);
-      node.children = renderChildren(kids, id);
+      node.ownMarkdown = lead + open;
+      write(lead + open + pad[0]);
+      node.children = renderChildren(kids, id, indent, !pad[0].includes("\n"));
       if (!toggle && !kids.length) write(text?.toString() ?? "");
-      write(pad[1] + (toggle ? "</details>" : "</callout>"));
+      write(pad[1] + (pad[1].includes("\n") ? " ".repeat(indent) : "") + (toggle ? "</details>" : "</callout>"));
     } else {
       const sourceId = block.get("prop:sourceId");
       const original = plain(block.get("prop:contractFileReference"));
@@ -673,7 +787,8 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
             : "file://" + sourceId;
       let content: string;
       if (type === "affine:attachment") {
-        content = `<file src="${mediaUrl}">${block.get("prop:name") ?? "file"}</file>`;
+        const caption = block.get("prop:caption");
+        content = `<file src="${mediaUrl}"${caption ? ` caption="${escapeAttribute(caption)}"` : ""}>${block.get("prop:name") ?? "file"}</file>`;
       } else if (type === "affine:image") {
         const alt = block.get("prop:caption") ?? "";
         content = sourceId
@@ -682,6 +797,12 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
             : canonicalInline(renderMarkdownImage(alt, mediaUrl) ?? "")
           : "";
         if (!content) node.opaque = true;
+      } else if (type === "affine:embed-linked-doc" || type === "affine:embed-synced-doc") {
+        // A card has no Markdown form, so it stays a protected token that names its target page in place.
+        const pageId = String(block.get("prop:pageId") ?? ""),
+          title = String(session.pages?.().find((page) => page.get("id") === pageId)?.get("title") ?? "");
+        node.opaque = true;
+        content = `<!-- unsupported: flavour=${type} blockId=${id} page="${pageId && session.format({ kind: "page", docId: pageId }).url}" title="${escapeAttribute(title)}" -->`;
       } else if (type === "affine:code") {
         const raw = text?.toString() ?? "";
         const length = Math.max(3, ...[...raw.matchAll(/`+/g)].map((m) => m[0].length + 1));
@@ -730,19 +851,19 @@ export function markdownOf(session: ContractSession, doc: Y.Doc, docId: string):
               : "-";
         const nestedIndent = indent + (style === "numbered" ? marker.length + 1 : 2);
         const [first, ...rest] = content.replaceAll("&#10;", "\n").split(/\r\n|\r|\n/);
-        content = " ".repeat(indent) + marker + (first ? " " + first : "");
+        content = lead + marker + (first ? " " + first : "");
         if (rest.length) content += "\n" + rest.map((line) => " ".repeat(nestedIndent) + line).join("\n");
         node.ownMarkdown = content;
         write(content);
         if (kids.length) {
-          const firstChild = blocks.get(kids[0]);
-          const tight = firstChild?.get("sys:flavour") === "affine:list" &&
-            (firstChild.get("prop:type") !== "numbered" || (firstChild.get("prop:order") ?? 1) === 1);
+          // A toggle is a list block too, but its tag must start a block of its own.
+          const firstStyle = styleOf(kids[0]);
+          const tight = !!firstStyle && (firstStyle !== "numbered" || (blocks.get(kids[0])!.get("prop:order") ?? 1) === 1);
           write(tight ? "\n" : "\n\n");
           node.children = renderChildren(kids, id, nestedIndent);
         }
       } else {
-        if (indent) content = content.replace(/^/gm, " ".repeat(indent));
+        if (indent) content = content.replace(hang ? /(?<=\n)/g : /^/gm, " ".repeat(indent));
         node.ownMarkdown = content;
         write(content);
         if (kids.length) {

@@ -1,7 +1,16 @@
 import { pageIsTrashed } from "../affine/metadata.js";
 import { trashKey } from "./keys.js";
 import * as Y from "yjs";
-import { attach, children, newBlock, ensureNote, textValue, copyBlocksInto, type ContractSession } from "../affine/contractSession.js";
+import {
+  attach,
+  children,
+  newBlock,
+  ensureNote,
+  pageFor,
+  textValue,
+  copyBlocksInto,
+  type ContractSession,
+} from "../affine/contractSession.js";
 import { columnsOf } from "./schema.js";
 import {
   propertyCodecs,
@@ -12,7 +21,9 @@ import {
   richText,
   type Column,
 } from "./properties.js";
-import { invalid } from "./errors.js";
+import { invalid, type Warning } from "./errors.js";
+import { droppedState, nativeSnapshot } from "./nativeState.js";
+import { isDeepStrictEqual as same } from "node:util";
 export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
   const row = cells?.get(rowId),
     cell = row instanceof Y.Map ? row.get(column.id) : row?.[column.id];
@@ -98,6 +109,95 @@ export async function linkRow(session: ContractSession, input: string, docId: st
   session.entry(docId).set("contractRowId", rowId);
   await session.save(ref.docId);
 }
+
+const visibleText = (text: string) => text.replace(/[\u200b-\u200d\ufeff]/g, "").trim();
+const linkedPage = (pageId: string) => [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId } } }];
+// After a rich-text column of a database built by the old tools becomes its title, each row becomes a
+// contract row: its text is the LinkedPage reference to its doc, and that doc is titled from the old cell.
+// Block, column, row and linked doc IDs stay the same; a row with no doc gets a new page.
+export async function promoteTitleRows(
+  session: ContractSession,
+  db: { ref: { docId: string; blockId: string }; loaded: { blocks: Y.Map<any> }; block: Y.Map<any> },
+  column: Column,
+) {
+  const cells = db.block.get("prop:cells") as Y.Map<any>,
+    dbId = session.format({ kind: "block", docId: db.ref.docId, blockId: db.ref.blockId }).id,
+    warnings: Warning[] = [];
+  for (const rowId of children(db.block)) {
+    const row = db.loaded.blocks.get(rowId);
+    if (!row) continue;
+    const cell = readCell(cells, rowId, column),
+      text = row.get("prop:text"),
+      deltas = text instanceof Y.Text ? text.toDelta() : [],
+      typed = visibleText(deltas.filter((d: any) => !d.attributes?.reference).map((d: any) => d.insert).join("")),
+      name =
+        visibleText(cell instanceof Y.Text ? cell.toString() : richText(Array.isArray(cell) || typeof cell === "string" ? cell : "")) ||
+        typed;
+    let docId = rowDocId(row),
+      title = name;
+    const linkedEntry = docId ? session.pages().find((p) => p.get("id") === docId) : undefined;
+    // Row pages are saved before the host, so a retry after a failed host save finds the page
+    // the earlier run made for this row instead of making a second one.
+    const adopted = linkedEntry
+      ? undefined
+      : session
+          .pages()
+          .find((p) => p.get("contractRowId") === rowId && p.get("contractParent")?.data_source_id === dbId && !pageIsTrashed(p));
+    if (docId && !linkedEntry)
+      warnings.push({ code: "row_page_missing", message: `Row ${rowId} linked to missing page ${docId}. It now links to a new page.` });
+    if (adopted) docId = adopted.get("id");
+    const entry = linkedEntry ?? adopted,
+      current = visibleText(String(entry?.get("title") ?? ""));
+    if (entry && current) {
+      if (name && name !== current)
+        warnings.push({
+          code: "row_title_kept",
+          message: `Row ${rowId} keeps its page ${docId} title "${current}"; its ${column.name} was "${name}".`,
+        });
+      title = current;
+    } else {
+      title ||= "Untitled";
+      if (!entry) docId = (await session.create(title)).id;
+      else {
+        entry.set("title", title);
+        pageFor((await session.load(docId!, true)).blocks).set("prop:title", textValue(title));
+      }
+    }
+    // An adopted page is the one an interrupted earlier run titled, so a retry warns as that run did.
+    if (!name && (adopted || !(entry && current)))
+      warnings.push({ code: "row_title_defaulted", message: `Row ${rowId} had an empty ${column.name}; its page ${docId} is titled "${title}".` });
+    if (typed && typed !== title)
+      warnings.push({ code: "row_text_replaced", message: `Row ${rowId} text "${typed}" was replaced by the link to its page ${docId}.` });
+    const linked = deltas.length === 1 && deltas[0].attributes?.reference?.type === "LinkedPage" && deltas[0].attributes.reference.pageId === docId;
+    if (!linked) {
+      // An existing link to the page keeps all its state, and formatting and comments that cover all of
+      // the other text move onto it. The native-state guard reports whatever else the rewrite drops.
+      const before = nativeSnapshot(row, { marks: true }),
+        own = deltas.find((d: any) => d.attributes?.reference?.type === "LinkedPage" && d.attributes.reference.pageId === docId),
+        text = deltas.filter((d: any) => d !== own && !d.attributes?.reference && String(d.insert).trim()),
+        shared = Object.entries(text[0]?.attributes ?? {}).filter(([key, value]) =>
+          text.every((d: any) => same(d.attributes?.[key], value)),
+        );
+      const [link] = linkedPage(docId!);
+      row.set("prop:text", textValue(""));
+      (row.get("prop:text") as Y.Text).applyDelta([
+        { ...link, attributes: { ...Object.fromEntries(shared), ...own?.attributes, reference: own?.attributes.reference ?? link.attributes.reference } },
+      ]);
+      const lost = droppedState(before, nativeSnapshot(row, { marks: true }));
+      if (lost.length)
+        warnings.push({
+          code: "native_state_dropped",
+          message: `Row ${rowId} text lost ${lost.map((item) => item.replace(/^prop:text /, "")).join(", ")} when it became the link to its page ${docId}.`,
+        });
+    }
+    if (row.get("prop:contractDocId") !== docId) row.set("prop:contractDocId", docId);
+    const page = session.entry(docId!, true);
+    page.set("contractParent", { data_source_id: dbId });
+    page.set("contractRowId", rowId);
+    await session.save(docId!);
+  }
+  return warnings;
+}
 export function rowDocId(block: Y.Map<any>): string | undefined {
   const id = block.get("prop:contractDocId");
   if (id) return id;
@@ -158,10 +258,19 @@ export async function duplicateInlineRows(
         await session.save(copiedId);
       }
       row.set("prop:contractDocId", copiedId);
+      // The copied row keeps its text and state; only its link moves to the copied page.
+      const text = row.get("prop:text"),
+        deltas = (text instanceof Y.Text ? text.toDelta() : []).map((d: any) =>
+          d.attributes?.reference?.pageId === originalId
+            ? { ...d, attributes: { ...d.attributes, reference: { ...d.attributes.reference, pageId: copiedId } } }
+            : d,
+        );
       row.set("prop:text", textValue(""));
-      (row.get("prop:text") as Y.Text).applyDelta([
-        { insert: " ", attributes: { reference: { type: "LinkedPage", pageId: copiedId } } },
-      ]);
+      (row.get("prop:text") as Y.Text).applyDelta(
+        deltas.some((d: any) => d.attributes?.reference?.pageId === copiedId)
+          ? deltas
+          : [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: copiedId } } }],
+      );
       session
         .entry(copiedId)
         .set("contractParent", { data_source_id: session.format({ kind: "block", docId: targetDocId, blockId }).id });

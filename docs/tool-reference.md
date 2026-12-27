@@ -95,7 +95,7 @@ Collection rules accept `title` with `contains`, `equals`, or `startsWith`; `tag
 | `find_doc_by_title` | Find documents whose title exactly matches a supplied title | Supports optional case-insensitive matching and a result limit |
 | `list_docs_by_tag` | List documents with a specific tag | |
 | `get_doc` | Read document metadata | |
-| `read_doc` | Read block content and plain text snapshot | WebSocket-backed; block rows include formatting-preserving `deltas`, hierarchy-derived `parentId` values, `linkedDocIds` for inline LinkedPage references, code block `language`/`preview` state (`preview` is `null` when unset), and image `sourceId`, `caption`, and `bounds` |
+| `read_doc` | Read block content and plain text snapshot | WebSocket-backed; block rows include formatting-preserving `deltas`, hierarchy-derived `parentId` values, `linkedDocIds` for inline LinkedPage references and the target of linked-doc and synced-doc cards, `linkedDocs` with each target's `docId` and `title`, code block `language`/`preview` state (`preview` is `null` when unset), and image `sourceId`, `caption`, and `bounds` |
 | `get_capabilities` | Inspect the server's high-level authoring and fidelity capabilities | Useful for adaptive clients. Reports `blobUpload.filePath` so clients can tell whether `upload_blob` disk paths are enabled. |
 | `analyze_doc_fidelity` | Analyze how a document maps to Markdown and which native AFFiNE structures are lossy | Good before export or migration |
 | `list_children` | List direct child docs linked from a document | |
@@ -154,7 +154,48 @@ including supported inline formatting and checked states. Export uses the
 parent's list marker width for indentation, so mixed list hierarchies survive
 re-import. Parsed and applied block counts include nested items. Other import
 losses remain reported; nested list structure alone no longer produces a
-flattening warning.
+flattening warning. Headings, quotes, code blocks, horizontal rules and later
+paragraphs inside a list item become native children of the item. The parser
+accounts for every Markdown token: anything the written blocks do not hold,
+such as a horizontal rule or code block inside a quote, or an image inside
+text, a list item, a quote or a table, gets a warning that names it, the
+result reports `lossy: true`, and `strict: true` refuses the write. A link
+alone on a line becomes a bookmark only when its label is plain text; a
+formatted label stays a paragraph with a link. A numbered list keeps a start
+other than 1. A page reference holds one set of marks, so a mark on only part
+of its label reports. Each table cell keeps the marks its Markdown gives it,
+so a header cell is bold only when the Markdown makes it bold. The legacy
+importer has no form for the `affine_fetch` block tags, page mentions, images
+and native-block tokens, so all three tools hand Markdown that holds one to the
+contract writers. `create_doc_from_markdown` and `append_markdown` then build
+it as `affine_create_pages` does, at the same placement. New blocks have no
+page block for an inline database, a card or an unknown block's token to stand
+for, so Markdown holding one is refused under either strict setting and nothing
+is written. In such Markdown an HTML block becomes an html code block with an
+`unsupported_markdown:` warning, as in the contract tools. Escaped tags, raw
+HTML and prose that starts with a bare tag word, such as `<file> is the
+placeholder`, hold no contract syntax and import as before, with no warning.
+
+`replace_doc_with_markdown` replaces the page body, every page-visible note,
+through the same reconciliation as `affine_update_page`. The legacy importer
+builds the new blocks, and each block whose content is unchanged keeps its ID
+and native state, such as comments, alignment, backgrounds and block links that
+point at it, from this page or another. A repeated block is matched within its own section. An annotated
+block whose text and neighbours repeat keeps its state only where its place is
+certain; otherwise the warning says its place is ambiguous. Text that moves into
+a note with another background warns that it loses its note background. An
+identical replacement changes nothing, and `allowEmpty: true` with empty
+Markdown clears a body of empty paragraphs. Every native state the replacement
+drops, including a block link whose target it removes, gets a
+`native_state_dropped:` warning
+naming the block, the result reports `lossy: true`, and `strict: true` refuses
+the replacement before writing. An identical table keeps every cell's marks.
+Markdown with a block tag, page mention, image or native-block token goes to
+the reconciler as `affine_update_page` `replace_content` reads it, so each
+unchanged block stays with its ID and native state, and a changed callout,
+toggle, column group, file, image or mention is written natively. A change the
+reconciler refuses, such as renaming an inline database or a card, is refused
+under either strict setting.
 
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline
@@ -178,7 +219,7 @@ imported as an inline equation in that block.
 | `create_semantic_page` | Create an AFFiNE-native page with an intentional section skeleton and native block composition | High-level authoring helper |
 | `append_semantic_section` | Append a semantic section to an existing page by heading title | High-level authoring helper |
 | `append_markdown` | Append Markdown content to an existing document | |
-| `replace_doc_with_markdown` | Replace the main note content with Markdown | Destructive; requires `full` with the `destructive` group enabled. Applies the replacement as an all-or-nothing local batch; empty output requires `allowEmpty: true` |
+| `replace_doc_with_markdown` | Replace the page body with Markdown | Destructive; requires `full` with the `destructive` group enabled. Applies the replacement as an all-or-nothing local batch; empty output requires `allowEmpty: true` |
 
 Document creation initializes the page's workspace `updatedDate`, and successful content edits advance it after the document write is acknowledged. This keeps AFFiNE's Updated lists and sorting in sync with MCP writes. Transient metadata failures, including `Too many concurrent writings` and transport timeouts, receive up to three retries after 500, 1000, and 2000 ms. Each retry reloads the workspace root and skips the write if its timestamp is already current; saved page content is never replayed. If the timestamp still cannot be confirmed, the tool returns `workspace_page_updated_date_failed` with `retryable: false`; inspect the saved document and repair its metadata rather than repeating the content edit.
 
@@ -261,7 +302,7 @@ Custom properties use AFFiNE's workspace-scoped tables. To recover values writte
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `export_doc_markdown` | Export document content as Markdown | Preserves supported inline rich text and equations (as `$$...$$` and `$...$`), and safely escapes untrusted Markdown contexts, URLs, tables, code fences, and optional frontmatter |
+| `export_doc_markdown` | Export document content as Markdown | Preserves supported inline rich text and equations (as `$$...$$` and `$...$`), and safely escapes untrusted Markdown contexts, URLs, tables, code fences, and optional frontmatter. Linked-doc and synced-doc cards export in place as `[Target title](LinkedPage:<docId>)` with a lossy warning, because re-import makes an inline page link instead of a card |
 | `export_with_fidelity_report` | Export a document with a machine-readable fidelity report | Reports unsupported inline attributes and native block loss while using the same safe serializer |
 
 ## Database blocks

@@ -9,6 +9,7 @@ import { plain } from "../../contract/properties.js";
 import { viewResult, findView } from "../../contract/views.js";
 import { paginate } from "../../contract/pagination.js";
 import { missing, invalid } from "../../contract/errors.js";
+import { exportWarnings } from "../../contract/attachments.js";
 function pageChildren(blocks: import("yjs").Map<any>): string[] {
   return children(pageFor(blocks)).flatMap((id) => {
     const block = blocks.get(id);
@@ -32,6 +33,7 @@ export async function fetchPage(s: ContractSession, docId: string) {
     unknown_block_ids: content.unknown_block_ids,
     last_edited_time: new Date(entry.get("updatedDate") ?? entry.get("createDate") ?? 0).toISOString(),
     truncated: false,
+    warnings: exportWarnings(blocks),
   };
 }
 export function registerReadTools(context: ContractContext) {

@@ -6,12 +6,15 @@ import {
   isInlineEmbedDelta,
 } from "./richText.js";
 import { markdownItMath } from "./math.js";
+import { type Kept, unkeptTokenWarnings } from "./accounting.js";
+import { contentLoss, type GuardToken } from "./guard.js";
 
 type TokenLike = {
   type: string;
   tag?: string;
   attrs?: Array<[string, string]>;
   level: number;
+  nesting: number;
   content: string;
   info?: string;
   children?: TokenLike[];
@@ -33,6 +36,8 @@ type ParseState = {
   warnings: string[];
   warningSet: Set<string>;
   unsupportedCount: number;
+  /** Every token the operations hold; see accounting.ts. */
+  kept: Kept;
 };
 
 function addWarning(state: ParseState, warning: string): void {
@@ -247,12 +252,13 @@ function appendContainedDisplayMath(deltas: TextDelta[], token: TokenLike, state
     deltas.push({ insert: "\n" });
   }
   deltas.push(inlineLatexDelta(latex));
+  state.kept.set(token, "native"); // reported here
   state.unsupportedCount += 1;
   addWarning(state, "Display math inside lists or quotes was imported as inline math.");
   return true;
 }
 
-function renderInline(children: TokenLike[]): TextDelta[] {
+function renderInline(children: TokenLike[], kept?: Kept): TextDelta[] {
   function applyAttrs(deltas: TextDelta[], attrs: NonNullable<TextDelta["attributes"]>): TextDelta[] {
     return deltas.map(delta => ({
       insert: delta.insert,
@@ -267,21 +273,28 @@ function renderInline(children: TokenLike[]): TextDelta[] {
       switch (token.type) {
         case "text":
         case "html_inline":
+          kept?.set(token, "native");
           output.push({ insert: token.content });
           break;
         case "code_inline":
+          kept?.set(token, "native");
           output.push({ insert: token.content, attributes: { code: true } });
           break;
         case "math_inline":
+          kept?.set(token, "native");
           output.push(inlineLatexDelta(token.content));
           break;
         case "softbreak":
+          kept?.set(token, "native");
           output.push({ insert: "\n" });
           break;
         case "hardbreak":
-          output.push({ insert: "  \n" });
+          // AFFiNE text has one kind of line break; the marker spaces or backslash are syntax.
+          kept?.set(token, "native");
+          output.push({ insert: "\n" });
           break;
         case "image": {
+          kept?.set(token, "text");
           const src = getAttr(token, "src");
           const alt = token.content ?? "";
           output.push({ insert: `![${alt}](${src})` });
@@ -292,10 +305,18 @@ function renderInline(children: TokenLike[]): TextDelta[] {
           if (close < 0) {
             break;
           }
+          kept?.set(token, "native");
           const href = getAttr(token, "href");
           const linkedPageId = linkedPageIdFromHref(href);
           if (linkedPageId) {
-            output.push(linkedPageDelta(linkedPageId));
+            // The reference shows the linked page's title, so the label is held by the reference too,
+            // and marks that cover the whole label move onto the reference.
+            const label = renderRange(i + 1, close).filter(delta => delta.insert.trim());
+            const reference = linkedPageDelta(linkedPageId);
+            for (const mark of ["bold", "italic", "strike", "code"])
+              if (label.length && label.every(delta => delta.attributes?.[mark] === true))
+                reference.attributes = { [mark]: true, ...reference.attributes };
+            output.push(reference);
             i = close;
             break;
           }
@@ -304,30 +325,16 @@ function renderInline(children: TokenLike[]): TextDelta[] {
           i = close;
           break;
         }
-        case "strong_open": {
-          const close = findMatchingInline(children, i, "strong_open", "strong_close");
-          if (close < 0) {
-            break;
-          }
-          output.push(...applyAttrs(renderRange(i + 1, close), { bold: true }));
-          i = close;
-          break;
-        }
-        case "em_open": {
-          const close = findMatchingInline(children, i, "em_open", "em_close");
-          if (close < 0) {
-            break;
-          }
-          output.push(...applyAttrs(renderRange(i + 1, close), { italic: true }));
-          i = close;
-          break;
-        }
+        case "strong_open":
+        case "em_open":
         case "s_open": {
-          const close = findMatchingInline(children, i, "s_open", "s_close");
+          const close = findMatchingInline(children, i, token.type, token.type.replace("_open", "_close"));
           if (close < 0) {
             break;
           }
-          output.push(...applyAttrs(renderRange(i + 1, close), { strike: true }));
+          kept?.set(token, "native");
+          const attrs = token.type === "strong_open" ? { bold: true } : token.type === "em_open" ? { italic: true } : { strike: true };
+          output.push(...applyAttrs(renderRange(i + 1, close), attrs));
           i = close;
           break;
         }
@@ -343,9 +350,6 @@ function renderInline(children: TokenLike[]): TextDelta[] {
 
 function extractSingleLink(children: TokenLike[]): { href: string; text: string } | null {
   const filtered = children.filter(token => {
-    if (token.type === "softbreak" || token.type === "hardbreak") {
-      return false;
-    }
     if (token.type === "text" && token.content.trim() === "") {
       return false;
     }
@@ -365,12 +369,16 @@ function extractSingleLink(children: TokenLike[]): { href: string; text: string 
     return null;
   }
 
+  // A bookmark caption is plain text, so a formatted or mixed label stays a paragraph with a link.
   const inner = filtered.slice(1, filtered.length - 1);
+  if (!inner.every(token => token.type === "text")) {
+    return null;
+  }
   const text = deltaToText(renderInline(inner)) || href;
   return { href, text };
 }
 
-function parseTable(tokens: TokenLike[], start: number, end: number): {
+function parseTable(tokens: TokenLike[], start: number, end: number, kept: Kept): {
   rows: number;
   columns: number;
   tableData: string[][];
@@ -404,9 +412,11 @@ function parseTable(tokens: TokenLike[], start: number, end: number): {
           }
           let cellText = "";
           let deltas: TextDelta[] = [];
+          kept.set(cellOpen, "native");
           for (let k = j + 1; k < cellClose; k += 1) {
             if (tokens[k].type === "inline") {
-              deltas = renderInline(tokens[k].children ?? []);
+              kept.set(tokens[k], "native");
+              deltas = renderInline(tokens[k].children ?? [], kept);
               cellText = deltaToText(deltas);
               break;
             }
@@ -420,10 +430,12 @@ function parseTable(tokens: TokenLike[], start: number, end: number): {
       }
       rows.push(cells);
       rowDeltas.push(cellDeltas);
+      kept.set(token, "native");
       i = trClose + 1;
       continue;
     }
 
+    if (token.type === "thead_open" || token.type === "tbody_open") kept.set(token, "native");
     i += 1;
   }
 
@@ -460,6 +472,15 @@ function parseTable(tokens: TokenLike[], start: number, end: number): {
   };
 }
 
+// Blocks a list item keeps as native children, mapped to their closing token ("" for single tokens).
+const LIST_CHILD_BLOCKS: Record<string, string> = {
+  heading_open: "heading_close",
+  blockquote_open: "blockquote_close",
+  fence: "",
+  code_block: "",
+  hr: "",
+};
+
 function collectQuoteText(
   tokens: TokenLike[],
   start: number,
@@ -472,7 +493,11 @@ function collectQuoteText(
   for (let i = start; i < end; i += 1) {
     const token = tokens[i];
     if (token.type === "inline") {
-      const lineDeltas = renderInline(token.children ?? []);
+      // The quote's own paragraphs become its lines; text from any other block inside it is flattened.
+      const direct = tokens[i - 1]?.type === "paragraph_open" && tokens[i - 1].level === tokens[start - 1].level + 1;
+      if (direct) state.kept.set(tokens[i - 1], "native");
+      state.kept.set(token, direct ? "native" : "text");
+      const lineDeltas = renderInline(token.children ?? [], state.kept);
       const line = deltaToText(lineDeltas);
       if (line) {
         if (!firstLine) {
@@ -485,6 +510,7 @@ function collectQuoteText(
       continue;
     }
     if (token.type === "fence" || token.type === "code_block") {
+      state.kept.set(token, "text");
       const language = (token.info ?? "").trim();
       const codeBody = token.content.replace(/\n$/, "");
       const fenceText = `\`\`\`${language}\n${codeBody}\n\`\`\``;
@@ -522,6 +548,8 @@ function parseList(
   state: ParseState,
 ): MarkdownOperation[] {
   const operations: MarkdownOperation[] = [];
+  // markdown-it stores the start as a number, and a list may start at 0.
+  const listStart = getAttr(tokens[start - 1], "start");
   let i = start;
 
   while (i < end) {
@@ -536,49 +564,76 @@ function parseList(
 
       let itemText = "";
       let itemDeltas: TextDelta[] = [];
+      let hasParagraph = false;
       const nestedOperations: MarkdownOperation[] = [];
-      let hasNestedList = false;
+      state.kept.set(token, "native");
 
       let cursor = i + 1;
       while (cursor < close) {
         const current = tokens[cursor];
+        // The item's first paragraph is its text; each later one is a native paragraph child.
+        if (current.type === "paragraph_open" && current.level === token.level + 1) {
+          const paragraphClose = findMatchingToken(tokens, cursor, "paragraph_open", "paragraph_close");
+          const inline = tokens[cursor + 1]?.type === "inline" ? tokens[cursor + 1] : undefined;
+          if (paragraphClose < 0 || paragraphClose > close || !inline) {
+            cursor += 1;
+            continue;
+          }
+          const deltas = renderInline(inline.children ?? [], state.kept);
+          if (hasParagraph || nestedOperations.length > 0) {
+            const text = deltaToText(deltas);
+            if (text) nestedOperations.push({ type: "paragraph", text, deltas });
+          } else {
+            if (itemDeltas.length > 0) itemDeltas.push({ insert: "\n" });
+            itemDeltas.push(...deltas);
+            itemText = deltaToText(itemDeltas);
+          }
+          hasParagraph = true;
+          state.kept.set(current, "native");
+          state.kept.set(inline, "native");
+          cursor = paragraphClose + 1;
+          continue;
+        }
         if (current.type === "inline") {
-          if (hasNestedList && current.content.trim()) {
+          // Text of a block the item cannot hold, such as a table, joins the item text.
+          state.kept.set(current, "text");
+          const deltas = renderInline(current.children ?? [], state.kept);
+          if (nestedOperations.length > 0) {
+            // Text after a child block stays after it, as a native paragraph child.
+            const text = deltaToText(deltas);
+            if (text) nestedOperations.push({ type: "paragraph", text, deltas });
+          } else {
+            if (itemDeltas.length > 0) {
+              itemDeltas.push({ insert: "\n" });
+            }
+            itemDeltas.push(...deltas);
+            itemText = deltaToText(itemDeltas);
+          }
+        }
+
+        if (current.type === "math_block") {
+          // Inline math in the item text, or in its own paragraph child once the item has children.
+          const deltas: TextDelta[] = nestedOperations.length > 0 ? [] : itemDeltas;
+          if (appendContainedDisplayMath(deltas, current, state)) {
+            if (deltas === itemDeltas) itemText = deltaToText(itemDeltas);
+            else nestedOperations.push({ type: "paragraph", text: deltaToText(deltas), deltas });
+          }
+        }
+
+        // AFFiNE 0.27.4 accepts paragraph (headings and quotes included), callout, code and divider
+        // blocks under affine:list, so these become native children in source order.
+        const childClose = LIST_CHILD_BLOCKS[current.type];
+        if (childClose !== undefined) {
+          const blockClose = childClose ? findMatchingToken(tokens, cursor, current.type, childClose) : cursor;
+          if (blockClose < 0 || blockClose > close) {
             state.unsupportedCount += 1;
-            addWarning(state, "List item text after a nested list was moved before its child items.");
+            addWarning(state, "Malformed block inside a markdown list item was ignored.");
+            break;
           }
-          if (itemDeltas.length > 0) {
-            itemDeltas.push({ insert: "\n" });
-          }
-          itemDeltas.push(...renderInline(current.children ?? []));
-          itemText = deltaToText(itemDeltas);
+          nestedOperations.push(...parseBlocks(tokens, cursor, blockClose + 1, state));
+          cursor = blockClose + 1;
+          continue;
         }
-
-        if (current.type === "math_block" && appendContainedDisplayMath(itemDeltas, current, state)) {
-          if (hasNestedList) {
-            state.unsupportedCount += 1;
-            addWarning(state, "List item text after a nested list was moved before its child items.");
-          }
-          itemText = deltaToText(itemDeltas);
-        }
-
-        if (current.type === "fence" || current.type === "code_block") {
-          state.unsupportedCount += 1;
-          addWarning(state, "Code blocks inside markdown list items were ignored.");
-        }
-        if (current.type === "table_open") {
-          state.unsupportedCount += 1;
-          addWarning(state, "Tables inside markdown list items were flattened to list item text.");
-        }
-        if (current.type === "blockquote_open") {
-          state.unsupportedCount += 1;
-          addWarning(state, "Blockquotes inside markdown list items were flattened to list item text.");
-        }
-        if (current.type === "hr") {
-          state.unsupportedCount += 1;
-          addWarning(state, "Horizontal rules inside markdown list items were ignored.");
-        }
-
         if (current.type === "bullet_list_open" || current.type === "ordered_list_open") {
           const nestedClose = findMatchingToken(
             tokens,
@@ -591,7 +646,7 @@ function parseList(
             addWarning(state, "Malformed nested list was ignored.");
             break;
           }
-          hasNestedList = true;
+          state.kept.set(current, "native");
           const nestedStyle = current.type === "ordered_list_open" ? "numbered" : "bulleted";
           nestedOperations.push(...parseList(tokens, cursor + 1, nestedClose, nestedStyle, state));
           cursor = nestedClose + 1;
@@ -643,7 +698,7 @@ function parseList(
         text: itemText,
         style,
         ...(style === "todo" ? { checked: Boolean(checked) } : {}),
-        ...(style === "numbered" && operations.length === 0 ? { order: Number(getAttr(tokens[start - 1], "start") || 1) } : {}),
+        ...(style === "numbered" && operations.length === 0 ? { order: listStart === "" ? 1 : Number(listStart) } : {}),
         deltas: itemDeltas,
         ...(nestedOperations.length > 0 ? { children: nestedOperations } : {}),
       });
@@ -676,8 +731,10 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         const levelNum = Number((token.tag ?? "h1").replace("h", ""));
         const level = Math.max(1, Math.min(6, levelNum)) as 1 | 2 | 3 | 4 | 5 | 6;
         const inline = tokens.slice(i + 1, close).find(inner => inner.type === "inline");
-        const headingDeltas = inline ? renderInline(inline.children ?? []) : [];
+        const headingDeltas = inline ? renderInline(inline.children ?? [], state.kept) : [];
         const text = deltaToText(headingDeltas);
+        state.kept.set(token, "native");
+        if (inline) state.kept.set(inline, "native");
         state.operations.push({ type: "heading", level, text, deltas: headingDeltas });
         i = close + 1;
         break;
@@ -699,8 +756,14 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         }
 
         const children = inline.children ?? [];
+        const keep = (): void => {
+          state.kept.set(token, "native");
+          state.kept.set(inline, "native");
+        };
         const singleLink = extractSingleLink(children);
         if (singleLink && linkedPageIdFromHref(singleLink.href) === null) {
+          keep();
+          for (const child of children) state.kept.set(child, "native");
           state.operations.push({
             type: "bookmark",
             url: singleLink.href,
@@ -715,6 +778,8 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
           const src = getAttr(imageToken, "src");
           const alt = imageToken.content || undefined;
           if (src) {
+            keep();
+            state.kept.set(imageToken, "native"); // reported here
             state.unsupportedCount += 1;
             addWarning(state, "Markdown images were imported as bookmark blocks (external image blobs are not auto-uploaded).");
             state.operations.push({ type: "bookmark", url: src, caption: alt });
@@ -723,9 +788,10 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
           break;
         }
 
-        const paragraphDeltas = renderInline(children);
+        const paragraphDeltas = renderInline(children, state.kept);
         const text = deltaToText(paragraphDeltas);
         if (text.length > 0) {
+          keep();
           state.operations.push({ type: "paragraph", text, deltas: paragraphDeltas });
         }
         i = close + 1;
@@ -736,12 +802,14 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
       case "code_block": {
         const language = (token.info ?? "").trim() || undefined;
         const code = token.content.replace(/\n$/, "");
+        state.kept.set(token, "native");
         state.operations.push({ type: "code", text: code, language });
         i += 1;
         break;
       }
 
       case "math_block": {
+        state.kept.set(token, "native"); // an empty one is reported below
         const latex = token.content.trim();
         if (latex) {
           state.operations.push({ type: "latex", latex });
@@ -754,6 +822,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
       }
 
       case "hr":
+        state.kept.set(token, "native");
         state.operations.push({ type: "divider" });
         i += 1;
         break;
@@ -770,8 +839,10 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         const quoteText = deltaToText(quoteResult.deltas);
         const calloutText = parseCalloutAdmonition(quoteText);
         if (calloutText !== null) {
+          state.kept.set(token, "native");
           state.operations.push({ type: "callout", text: calloutText, deltas: stripFirstDeltaLine(quoteResult.deltas) });
         } else if (quoteText.length > 0) {
+          state.kept.set(token, "native");
           state.operations.push({ type: "quote", text: quoteText, deltas: quoteResult.deltas });
         }
         i = close + 1;
@@ -793,6 +864,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
           break;
         }
         const style = token.type === "ordered_list_open" ? "numbered" : "bulleted";
+        state.kept.set(token, "native");
         state.operations.push(...parseList(tokens, i + 1, close, style, state));
         i = close + 1;
         break;
@@ -806,7 +878,8 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
           i += 1;
           break;
         }
-        const parsedTable = parseTable(tokens, i + 1, close);
+        const parsedTable = parseTable(tokens, i + 1, close, state.kept);
+        state.kept.set(token, "native"); // an unreadable one is reported below
         if (!parsedTable) {
           state.unsupportedCount += 1;
           addWarning(state, "Unsupported markdown table structure was ignored.");
@@ -824,17 +897,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         break;
       }
 
-      case "html_block": {
-        const raw = token.content.trim();
-        if (raw) {
-          state.unsupportedCount += 1;
-          addWarning(state, "HTML blocks were imported as plain paragraph text.");
-          state.operations.push({ type: "paragraph", text: raw });
-        }
-        i += 1;
-        break;
-      }
-
+      // markdown-it runs with html:false, so it never emits html_block tokens; raw HTML arrives as text.
       default:
         i += 1;
         break;
@@ -842,8 +905,34 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
   }
 }
 
+// Parses a token range as top-level blocks and returns them instead of appending to the document.
+function parseBlocks(tokens: TokenLike[], start: number, end: number, state: ParseState): MarkdownOperation[] {
+  const outer = state.operations;
+  state.operations = [];
+  try {
+    parseTokens(tokens, start, end, state);
+    return state.operations;
+  } finally {
+    state.operations = outer;
+  }
+}
+
 export function parseInlineMarkdown(source: string): TextDelta[] {
   return renderInline((md.parseInline(source, {})[0]?.children ?? []) as unknown as TokenLike[]);
+}
+
+const reparse = (markdown: string) => md.parse(markdown, {}) as unknown as GuardToken[];
+
+/** The content guard for inline Markdown, such as a toggle summary: null when its deltas hold all of it. */
+export function inlineMarkdownLoss(source: string): string | null {
+  const children = (md.parseInline(source, {})[0]?.children ?? []) as unknown as GuardToken[];
+  const deltas = renderInline(children as TokenLike[]);
+  const block = (type: string, nesting: number): GuardToken => ({ type, nesting, level: 0, content: "" });
+  return contentLoss(
+    [block("paragraph_open", 1), { ...block("inline", 0), children }, block("paragraph_close", -1)],
+    [{ type: "paragraph", text: deltaToText(deltas), deltas }],
+    reparse,
+  );
 }
 
 export function parseMarkdownToOperations(markdown: string): MarkdownParseResult {
@@ -852,6 +941,7 @@ export function parseMarkdownToOperations(markdown: string): MarkdownParseResult
     warnings: [],
     warningSet: new Set<string>(),
     unsupportedCount: 0,
+    kept: new Map(),
   };
 
   const source = markdown ?? "";
@@ -864,6 +954,16 @@ export function parseMarkdownToOperations(markdown: string): MarkdownParseResult
     addWarning(state, "Markdown nesting limit was reached; deeply nested content may have been omitted.");
   }
   parseTokens(tokens, 0, tokens.length, state);
+  for (const warning of unkeptTokenWarnings(tokens, state.kept)) {
+    state.unsupportedCount += 1;
+    addWarning(state, warning);
+  }
+  // Token accounting names the known losses; the content guard catches any other one by rendering back.
+  const loss = state.unsupportedCount ? null : contentLoss(tokens as GuardToken[], state.operations, reparse);
+  if (loss) {
+    state.unsupportedCount += 1;
+    addWarning(state, loss);
+  }
   const countBlocks = (operations: MarkdownOperation[]): number => operations.reduce(
     (count, operation) => count + 1 + (operation.type === "list" ? countBlocks(operation.children ?? []) : 0),
     0,

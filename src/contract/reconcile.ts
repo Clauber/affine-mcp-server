@@ -8,7 +8,7 @@ import {
   newBlock,
   pageFor,
   pageNote,
-  type ContractSession,
+  type MarkdownSession,
 } from "../affine/contractSession.js";
 import { invalid, type Warning } from "./errors.js";
 import { parentLinkMarker, preserveToken, preserveTokenPattern } from "./keys.js";
@@ -21,6 +21,7 @@ import {
   codeRanges,
   blockTagAt,
   unsupportedPlaceholder,
+  unsupportedMarkdownWarnings,
   tableAxes,
   inlineMarkdownAttributes,
   type ContentUpdate,
@@ -31,21 +32,27 @@ import {
 import { normalized, siblingMatches, textOperations, type Operation } from "./textDiff.js";
 
 import {
+  exactState,
   markdownProps,
   nativeBlockState,
+  nativeSnapshot,
   nativeTextState,
   mediaSystemProps,
   tableProp,
   tableLayoutField,
   type TableProp,
 } from "./nativeState.js";
+import { columnAnchorKey, columnGroupKey, columnIndexKey, pendingFile } from "./keys.js";
+import { layoutColumns, noteBackground, shownBackgrounds } from "./columns.js";
+import { classifyRemovals, committedStateWarnings } from "./stateGuard.js";
+import { IncomingLinksNeeded, linkedBlockIds } from "./backlinks.js";
 
 const tablePropKept = (p: TableProp, rows: string[], columns: string[]) =>
   p.kind === "cell"
     ? rows.includes(p.row) && columns.includes(p.column)
     : (p.axis === "rows" ? rows : columns).includes(p.id);
 
-function parsedDocument(session: ContractSession, markdown: string, preservedTokens?: ReadonlySet<string>) {
+function parsedDocument(session: MarkdownSession, markdown: string, preservedTokens?: ReadonlySet<string>) {
   const doc = new Y.Doc({ guid: crypto.randomUUID() }),
     blocks = doc.getMap<Y.Map<any>>("blocks");
   try {
@@ -245,7 +252,7 @@ function maskProtected(markdown: string, protectedNodes: ProtectedSpan[]) {
   return pieces.join("");
 }
 
-function ownDocument(session: ContractSession, node: MarkdownSpan) {
+function ownDocument(session: MarkdownSession, node: MarkdownSpan) {
   const indent = node.ownMarkdown.match(/^ */)?.[0].length ?? 0;
   let own = node.ownMarkdown
     .split("\n")
@@ -254,65 +261,6 @@ function ownDocument(session: ContractSession, node: MarkdownSpan) {
   if (node.flavour === "affine:callout") own += "</callout>";
   if (node.ownMarkdown.startsWith("<details>")) own += "</details>";
   return parsedDocument(session, own);
-}
-
-function recreationKey(block: Y.Map<any>): string | undefined {
-  const flavour = block.get("sys:flavour");
-  if (
-    !["affine:paragraph", "affine:list", "affine:code", "affine:callout", "affine:table", "affine:latex"].includes(
-      flavour,
-    )
-  ) {
-    for (const prop of ["sourceId", "pageId", "url"]) {
-      const identity = block.get("prop:" + prop);
-      if (identity) return JSON.stringify([prop, identity]);
-    }
-    return undefined;
-  }
-  const text = (value: unknown): string =>
-    value instanceof Y.Text
-      ? value
-          .toDelta()
-          .map((delta: any) =>
-            delta.attributes?.reference?.type === "LinkedPage"
-              ? "\uFFFC" + delta.attributes.reference.pageId
-              : typeof delta.insert === "string"
-                ? delta.insert
-                : JSON.stringify(delta.insert),
-          )
-          .join("")
-      : String(value ?? "");
-  const content =
-    flavour === "affine:table"
-      ? tableAxes(block, "rows")
-          .flatMap((row) => tableAxes(block, "columns").map((col) => text(block.get(`prop:cells.${row}:${col}.text`))))
-          .join(" ")
-      : text(block.get("prop:text") ?? block.get("prop:latex"));
-  const normalized = content.replace(/\s+/g, " ").trim();
-  return normalized ? "text:" + normalized : undefined;
-}
-
-function classifyRemovals(
-  blocks: Y.Map<Y.Map<any>>,
-  created: Map<string, Y.Map<any>>,
-  removed: Map<string, MarkdownSpan>,
-  retainedProps: Map<string, Set<string>>,
-  recordLoss: (id: string, state: string[], requiresPermission?: boolean) => void,
-) {
-  const recreations = new Map<string, number>();
-  for (const block of created.values()) {
-    const key = recreationKey(block);
-    if (key !== undefined) recreations.set(key, (recreations.get(key) ?? 0) + 1);
-  }
-  for (const [id, node] of removed) {
-    const block = blocks.get(id)!;
-    const key = recreationKey(block);
-    const remaining = key === undefined ? 0 : (recreations.get(key) ?? 0);
-    if (remaining && key !== undefined) recreations.set(key, remaining - 1);
-    const state = nativeBlockState(block, retainedProps.get(id));
-    if (node.opaque) state.push("native block content");
-    recordLoss(id, state, remaining > 0);
-  }
 }
 
 function pageReferences(block: Y.Map<any>) {
@@ -333,16 +281,18 @@ function pageReferences(block: Y.Map<any>) {
 }
 
 function operationPlan(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   rendered: RenderedMarkdown,
   markdown: string,
   protectedNodes: ProtectedSpan[],
   replacing: boolean,
+  built?: Y.Doc,
 ) {
   const blocks = doc.getMap<Y.Map<any>>("blocks");
-  const parsed = parsedDocument(session, maskProtected(markdown, protectedNodes), new Set(protectedNodes.map((p) => p.token)));
+  const parsed =
+    built ?? parsedDocument(session, maskProtected(markdown, protectedNodes), new Set(protectedNodes.map((p) => p.token)));
   try {
     const source = parsed.getMap<Y.Map<any>>("blocks"),
       next = markdownOf(session, parsed, docId);
@@ -358,6 +308,13 @@ function operationPlan(
       });
     // Each mask token survives parsing as the block text, so it restores exactly one native block.
     const nextRoots = restore(next.roots);
+    // Blocks another writer built carry no protected tokens, so an opaque block matches one with the same Markdown.
+    const keyOpaque = (nodes: MarkdownSpan[]): void =>
+      nodes.forEach((node) => {
+        if (node.opaque) node.key = node.markdown;
+        keyOpaque(node.children);
+      });
+    if (built) [rendered.roots, nextRoots].forEach(keyOpaque);
     const operations: Operation[] = [];
     const existingNote = findNote(blocks),
       rootNoteId = existingNote?.get("sys:id") ?? crypto.randomUUID();
@@ -366,9 +323,57 @@ function operationPlan(
       operations.push(() => {
         ensureNote(blocks, rootNote);
       });
-    const losses = new Map<string, { state: Set<string>; requiresPermission: boolean }>();
+    const losses = new Map<string, { state: Set<string>; requiresPermission: boolean; ambiguous?: boolean }>();
+    // Blocks with state that the matcher left no certain place, with their subtrees. Their state needs permission to drop.
+    const ambiguousIds = new Set<string>();
+    // A block another block links to is state too: its identity is what the link shows. A link to this page
+    // renders as a mention of its URL, so a page whose Markdown never names it has no such link to scan for.
+    // Links from other pages come from the session, read only once a plan placed a block by guess.
+    const incoming = session.linkedFrom?.get(docId);
+    const guesses = session.linkedFrom && !incoming ? new Set<string>() : undefined;
+    let linked: Set<string> | undefined;
+    const linkTargets = () =>
+      (linked ??= new Set([
+        ...(rendered.markdown.includes(docId) ? linkedBlockIds(blocks, docId) : []),
+        ...(incoming?.ids ?? []),
+      ]));
+    const carriesState = (id: string): boolean => {
+      const block = blocks.get(id);
+      return !!block && (linkTargets().has(id) || nativeBlockState(block).length > 0 || children(block).some(carriesState));
+    };
+    // Copies are interchangeable only when nothing but their IDs tells them apart: every stored property and
+    // exact inline delta, the background they show, and their subtrees, hidden children included. An opaque
+    // block or a link target adds its own ID, so it never is.
+    const stateSignature = (node: MarkdownSpan): string => {
+      const block = blocks.get(node.id),
+        shown = new Set(node.children.map((child) => child.id));
+      const hidden = (id: string): unknown => {
+        const child = blocks.get(id);
+        return child ? [linkTargets().has(id) ? id : "", exactState(child), children(child).map(hidden)] : id;
+      };
+      return JSON.stringify([
+        node.opaque || linkTargets().has(node.id) ? node.id : "",
+        block ? exactState(block) : "",
+        shownBefore.get(node.id) ?? "",
+        node.children.map(stateSignature),
+        block ? children(block).filter((id) => !shown.has(id)).map(hidden) : [],
+      ]);
+    };
+    const markAmbiguous = (id: string) => {
+      ambiguousIds.add(id);
+      const block = blocks.get(id);
+      if (block) children(block).forEach(markAmbiguous);
+    };
     const created = new Map<string, Y.Map<any>>();
+    // Each created block's state as the Markdown built it, and its parent in the planned page.
+    const createdState = new Map<string, ReturnType<typeof nativeSnapshot>>();
+    const plannedParent = new Map<string, string>();
+    const shownBefore = shownBackgrounds(blocks);
     const removed = new Map<string, MarkdownSpan>();
+    // Blocks rewritten in place, with their native state before the rewrite, for the native-state guard.
+    const rewritten = new Map<string, ReturnType<typeof nativeSnapshot>>();
+    // The new content each rewritten block takes, which can be text a removed block held.
+    const rewrittenFrom = new Map<string, Y.Map<any>>();
     const recordLoss = (id: string, state: string[], requiresPermission = false) => {
       if (!state.length) return;
       const lost = losses.get(id) ?? { state: new Set<string>(), requiresPermission: false };
@@ -400,6 +405,8 @@ function operationPlan(
     const validateCopy = (node: MarkdownSpan) => {
       if (node.opaque && blocks.has(node.id)) invalid("A native block must remain under its current parent.");
       created.set(node.id, source.get(node.id)!);
+      createdState.set(node.id, nativeSnapshot(source.get(node.id)!));
+      for (const child of node.children) plannedParent.set(child.id, node.id);
       node.children.forEach(validateCopy);
     };
     const copyTree = (node: MarkdownSpan) => {
@@ -417,6 +424,8 @@ function operationPlan(
       if (old.opaque || node.opaque) invalid("The selected blocks cannot be rebuilt losslessly.");
       const target = blocks.get(old.id)!,
         from = source.get(node.id)!;
+      rewritten.set(old.id, nativeSnapshot(target));
+      rewrittenFrom.set(old.id, from);
       if (target.has("prop:" + parentLinkMarker)) operations.push(() => target.delete("prop:" + parentLinkMarker));
       if (!same(ownShape(target, old.flavour), ownShape(from, node.flavour))) {
         const textEdits: Operation[] = [];
@@ -458,9 +467,17 @@ function operationPlan(
               };
             });
           };
+          // A row or column with state keeps a partner only where its place is certain, as a block does.
+          const items = [...nativeSnapshot(target)].map(([item, values]) => [item, [...values]] as const);
           for (const axis of ["rows", "columns"] as const) {
             const nodes = axes(from, axis);
-            const matched = siblingMatches(axes(target, axis), nodes);
+            const of = (id: string) =>
+              items.filter(([item]) => item.includes(axis === "rows" ? `rows.${id}.` : `columns.${id}.`) || item.includes(axis === "rows" ? `cells.${id}:` : `:${id}.`));
+            const { matches: matched, ambiguous } = siblingMatches(axes(target, axis), nodes, {
+              stateful: (node) => of(node.id).length > 0,
+              signature: (node) => JSON.stringify(of(node.id)),
+            });
+            if (ambiguous.length) ambiguousIds.add(old.id);
             table[axis] = nodes.map((node, i) => matched.get(i)?.id ?? node.id);
           }
         }
@@ -491,6 +508,7 @@ function operationPlan(
               else target.delete("prop:" + prop);
             }
             target.delete("prop:contractFileReference");
+            if (from.get("prop:" + pendingFile)) target.set("prop:" + pendingFile, true);
           }
           for (const [key, fallback] of Object.entries(markdownProps[node.flavour] ?? {})) {
             if (key === "order") continue;
@@ -564,7 +582,12 @@ function operationPlan(
       reconcile(old.children, node.children, old.id);
     };
     const reconcile = (old: MarkdownSpan[], nodes: MarkdownSpan[], parentId: string) => {
-      const matched = siblingMatches(old, nodes);
+      const { matches: matched, ambiguous } = siblingMatches(old, nodes, {
+        stateful: (node) => node.opaque || carriesState(node.id),
+        signature: stateSignature,
+        guessed: guesses && ((node) => guesses.add(node.id)),
+      });
+      for (const node of ambiguous) markAmbiguous(node.id);
       const used = new Set([...matched.values()].map((node) => node.id));
       const invisible = new Set(
         old
@@ -599,6 +622,20 @@ function operationPlan(
         removalState(removed);
         operations.push(() => removeTree(removed));
       }
+      // A block Markdown cannot show keeps its place, so with state it needs both its neighbours kept and adjacent.
+      const at = new Map(desired.map((id, i) => [id, i]));
+      old.forEach((node, i) => {
+        if (!invisible.has(node.id) || !carriesState(node.id)) return;
+        let before = i - 1,
+          after = i + 1;
+        while (before >= 0 && invisible.has(old[before].id)) before--;
+        while (after < old.length && invisible.has(old[after].id)) after++;
+        const from = before < 0 ? -1 : (at.get(old[before].id) ?? NaN),
+          to = after < old.length ? (at.get(old[after].id) ?? NaN) : desired.length;
+        if (to === from + 1) return;
+        markAmbiguous(node.id);
+        recordLoss(node.id, nativeBlockState(blocks.get(node.id)!), true);
+      });
       const desiredIds = new Set(desired),
         blanks = new Map<string | undefined, string[]>();
       let anchor: string | undefined;
@@ -613,11 +650,11 @@ function operationPlan(
       desired = desired.flatMap((id) => [...(blanks.get(id) ?? []).reverse(), id]);
       desired.push(...(blanks.get(undefined) ?? []).reverse());
       const parent = blocks.get(parentId);
-      if (parent?.get("prop:contractColumnAnchor")) {
+      if (parent?.get("prop:" + columnAnchorKey)) {
         operations.push(() =>
           desired.forEach((id, i) => {
-            blocks.get(id)!.set("prop:contractColumnGroup", parent.get("prop:contractColumnAnchor"));
-            blocks.get(id)!.set("prop:contractColumnIndex", i);
+            blocks.get(id)!.set("prop:" + columnGroupKey, parent.get("prop:" + columnAnchorKey));
+            blocks.get(id)!.set("prop:" + columnIndexKey, i);
           }),
         );
         return;
@@ -648,6 +685,7 @@ function operationPlan(
       const keptOrder = parentOrder.filter((id) => perParent.has(id));
       const requestedOrder = [...perParent.keys()].filter((id) => parentSet.has(id));
       if (!same(keptOrder, requestedOrder)) invalid("An edit cannot reorder native note containers.");
+      for (const [ownerId, ids] of perParent) for (const id of ids) plannedParent.set(id, ownerId);
       for (const ownerId of new Set([...parentOrder, ...perParent.keys()])) {
         const desiredChildren = perParent.get(ownerId) ?? [];
         if (same(previousByParent.get(ownerId) ?? [], desiredChildren)) continue;
@@ -668,6 +706,8 @@ function operationPlan(
       }
     };
     reconcile(rendered.roots, nextRoots, rootNoteId);
+    // Nothing has changed yet, so the caller can read which guessed blocks other pages link to and plan again.
+    if (guesses?.size) throw new IncomingLinksNeeded(guesses);
     const media = new Map<string, Y.Map<any>[]>();
     const mediaKey = (block: Y.Map<any>) =>
       mediaSystemProps[block.get("sys:flavour")] && block.get("prop:sourceId")
@@ -682,11 +722,13 @@ function operationPlan(
       }
     }
     // Carry-over mutates parsed blocks before the queued copyTree operations clone them.
-    const retainedProps = new Map<string, Set<string>>();
+    const retainedProps = new Map<string, Set<string>>(),
+      carried = new Map<string, Set<string>>();
     for (const id of removed.keys()) {
       const block = blocks.get(id)!;
       const key = mediaKey(block);
-      const from = key ? media.get(key)?.shift() : undefined;
+      // A block with no certain place hands its media state to no copy; the guard reports it instead.
+      const from = key && !ambiguousIds.has(id) ? media.get(key)?.shift() : undefined;
       if (!from) continue;
       const props = new Set<string>();
       for (const prop of [...mediaSystemProps[block.get("sys:flavour")], "caption"]) {
@@ -697,8 +739,29 @@ function operationPlan(
         props.add(prop);
       }
       retainedProps.set(id, props);
+      carried.set(from.get("sys:id"), props);
     }
-    classifyRemovals(blocks, created, removed, retainedProps, recordLoss);
+    // The background a created block will show: its planned note's, or the one its kept ancestor shows.
+    const plannedBackground = (id: string): string | undefined => {
+      for (let at: string | undefined = id; at; at = plannedParent.get(at)) {
+        const block = blocks.get(at) ?? source.get(at);
+        if (block?.get("sys:flavour") === "affine:note") return JSON.stringify(noteBackground(block));
+        if (!created.has(at) && shownBefore.has(at)) return shownBefore.get(at);
+      }
+    };
+    // Text can reappear in a created block or in a kept block rewritten to hold it.
+    const holders = new Map([...created, ...rewrittenFrom]);
+    classifyRemovals(blocks, holders, removed, rewrittenFrom.keys(), retainedProps, recordLoss, shownBefore, plannedBackground);
+    for (const id of ambiguousIds) {
+      if (linkTargets().has(id) && removed.has(id))
+        recordLoss(id, [
+          incoming?.complete === false && incoming.ids.has(id)
+            ? "block links other pages may hold to it, which could not be read"
+            : "block links that point to it",
+        ]);
+      const loss = losses.get(id);
+      if (loss) loss.requiresPermission = loss.ambiguous = true;
+    }
     const referencedPages = new Set<string>();
     const references = (nodes: MarkdownSpan[]) => {
       for (const node of nodes) {
@@ -708,14 +771,14 @@ function operationPlan(
       }
     };
     references(nextRoots);
-    return { operations, losses, removed, referencedPages };
+    return { operations, losses, removed, referencedPages, rewritten, createdState, carried, shownBefore };
   } finally {
-    parsed.destroy();
+    if (!built) parsed.destroy();
   }
 }
 
 function guardChildContent(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   rendered: RenderedMarkdown,
@@ -756,7 +819,7 @@ function guardChildContent(
 }
 
 function reconcileMarkdown(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   transform: (
@@ -767,6 +830,8 @@ function reconcileMarkdown(
     warnings: Warning[];
     protectedNodes?: ProtectedSpan[];
     replacing?: boolean;
+    /** The new blocks, already built by another writer; markdown is then their rendering. */
+    built?: Y.Doc;
   },
   allowDeleting = false,
 ) {
@@ -774,8 +839,11 @@ function reconcileMarkdown(
     protectedNodes = protectedSpans(rendered);
   const transformed = transform(rendered, protectedNodes);
   const { markdown, warnings } = transformed;
-  if (markdown === rendered.markdown) return warnings;
-  const { operations, losses, removed, referencedPages } = operationPlan(
+  // An empty replacement still clears a body of empty paragraphs, which render as nothing.
+  if (markdown === rendered.markdown && (markdown || !transformed.replacing || !rendered.roots.length)) return warnings;
+  // Rendered Markdown escapes raw HTML, so an HTML block in the new Markdown came from this edit.
+  if (!transformed.built) warnings.push(...unsupportedMarkdownWarnings(markdown));
+  const { operations, losses, removed, referencedPages, rewritten, createdState, carried, shownBefore } = operationPlan(
     session,
     docId,
     doc,
@@ -783,6 +851,7 @@ function reconcileMarkdown(
     markdown,
     transformed.protectedNodes ?? protectedNodes,
     transformed.replacing ?? false,
+    transformed.built,
   );
   guardChildContent(
     session,
@@ -794,9 +863,10 @@ function reconcileMarkdown(
     allowDeleting,
     transformed.replacing ?? false,
   );
-  // The sole state-loss guard runs after matching and text planning, before any native mutation.
-  const describe = ([id, loss]: [string, { state: Set<string> }]) =>
-    `Block "${id}" would lose ${[...loss.state].join(", ")}.`;
+  // The planned state-loss guard runs after matching and text planning, before any native mutation.
+  const describe = ([id, loss]: [string, { state: Set<string>; ambiguous?: boolean }]) =>
+    `Block "${id}" would lose ${[...loss.state].join(", ")}.` +
+    (loss.ambiguous ? " Its text, or the text around it up to the nearest unique block, repeats or changed, so its place in the new Markdown is ambiguous." : "");
   const blocked = [...losses].filter(([, loss]) => loss.requiresPermission).map(describe);
   if (blocked.length && !allowDeleting)
     invalid(
@@ -807,20 +877,34 @@ function reconcileMarkdown(
           : " Edit around the annotated text or use replace_content with allow_deleting_content and user_confirmed."),
     );
   warnings.push(...[...losses].map(describe).map((message) => ({ code: "native_state_dropped", message })));
+  const blocks = doc.getMap<Y.Map<any>>("blocks"),
+    existed = new Set(blocks.keys());
   doc.transact(() => {
     for (const operation of operations) operation();
+    warnings.push(...layoutColumns(blocks));
   });
+  // A link to a block of this page that the edit removed no longer reaches its target.
+  const broken = new Set<string>();
+  for (const [id, block] of blocks)
+    for (const value of block.values())
+      if (value instanceof Y.Text)
+        for (const { attributes } of value.toDelta() as { attributes?: Record<string, any> }[])
+          for (const target of attributes?.reference?.pageId === docId ? (attributes.reference.params?.blockIds ?? []) : [])
+            if (existed.has(target) && !blocks.has(target))
+              broken.add(`Block "${id}" links to block "${target}", which this edit removed.`);
+  for (const message of broken) warnings.push({ code: "native_state_dropped", message });
+  warnings.push(...committedStateWarnings(blocks, losses, shownBefore, rewritten, createdState, carried));
   return warnings;
 }
 
-export function editContent(session: ContractSession, docId: string, doc: Y.Doc, updates: ContentUpdate[]) {
+export function editContent(session: MarkdownSession, docId: string, doc: Y.Doc, updates: ContentUpdate[]) {
   return reconcileMarkdown(session, docId, doc, (rendered, protectedNodes) =>
     applyStringEdits(rendered.markdown, protectedNodes, updates),
   );
 }
 
 export function insertAfterSelection(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   selection: string,
@@ -840,7 +924,7 @@ export function insertAfterSelection(
 }
 
 export function replaceMarkdown(
-  session: ContractSession,
+  session: MarkdownSession,
   docId: string,
   doc: Y.Doc,
   markdown: string,
@@ -880,5 +964,19 @@ export function replaceMarkdown(
       return { markdown, warnings: [], protectedNodes: kept, replacing: true };
     },
     allowDeleting,
+  );
+}
+
+/**
+ * The page body becomes the blocks another writer, the legacy Markdown importer, built in `built`. Unchanged
+ * blocks keep their IDs and native state. The legacy tool is destructive, so every loss is a warning.
+ */
+export function replaceWithBlocks(session: MarkdownSession, docId: string, doc: Y.Doc, built: Y.Doc) {
+  return reconcileMarkdown(
+    session,
+    docId,
+    doc,
+    () => ({ markdown: markdownOf(session, built, docId).markdown, warnings: [], protectedNodes: [], replacing: true, built }),
+    true,
   );
 }
