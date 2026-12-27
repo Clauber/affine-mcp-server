@@ -126,17 +126,33 @@ export function recordSourceId(session: ContractSession, sourceId: string, docId
   return normalized;
 }
 
+export type RelationResolveCache = {
+  activePages: Map<string, Y.Map<any>>;
+  allPageIds: Set<string>;
+  sourceMap: Record<string, string>;
+};
+
+export function createRelationResolveCache(session: ContractSession): RelationResolveCache {
+  const { activePages, byId } = indexWorkspacePages(session);
+  return {
+    activePages,
+    allPageIds: new Set(byId.keys()),
+    sourceMap: readSourceIdMap(session),
+  };
+}
+
 export type ResolvedRelationTarget =
   | { kind: "resolved"; id: string; source_id?: string; via_map: boolean }
-  | { kind: "pending"; source_id: string };
+  | { kind: "pending"; source_id: string; direct_doc_id?: true };
 
 /** Resolves a relation target ID or source_id against the workspace Notion ID map and active pages. */
 export function resolveRelationTarget(
   session: ContractSession,
   input: string | { id?: string; source_id?: string },
-  cache?: { activePages: Map<string, Y.Map<any>>; sourceMap: Record<string, string> },
+  cache?: RelationResolveCache,
 ): ResolvedRelationTarget {
-  const activePages = cache?.activePages ?? activePageMap(session);
+  const resolvedCache = cache ?? createRelationResolveCache(session);
+  const { activePages, allPageIds, sourceMap: map } = resolvedCache;
   const explicitSource = typeof input === "object" && input !== null && typeof input.source_id === "string";
   const raw =
     typeof input === "string"
@@ -147,13 +163,12 @@ export function resolveRelationTarget(
           ? input.id
           : invalid("Relation items require an id or source_id.");
   const normalized = normalizeSourceId(raw);
-  const map = cache?.sourceMap ?? readSourceIdMap(session);
   const mappedDocId = map[normalized] ?? map[raw.trim()];
   if (mappedDocId && activePages.has(mappedDocId)) {
     return { kind: "resolved", id: mappedDocId, source_id: normalized, via_map: true };
   }
   if (!explicitSource) {
-    // Check if the input directly names an existing active AFFiNE page (accepting URLs or 32-hex).
+    // Check if the input directly names an existing AFFiNE page (accepting URLs or 32-hex).
     let directDocId = raw.trim();
     try {
       const ref = session.ref(directDocId);
@@ -169,6 +184,11 @@ export function resolveRelationTarget(
         ...(typeof pageSource === "string" ? { source_id: pageSource } : {}),
         via_map: false,
       };
+    }
+    // Preserve direct AFFiNE target identity when the referenced doc exists but is currently trashed
+    // (or sits in a trashed database), so restoring it lets repair_relations resolve without a Notion source_id map.
+    if (allPageIds.has(directDocId)) {
+      return { kind: "pending", source_id: directDocId, direct_doc_id: true };
     }
   }
   return { kind: "pending", source_id: normalized };
@@ -598,6 +618,54 @@ export async function syncDualRelationTargets(
   return true;
 }
 
+async function missingDualBacklinkIds(
+  session: ContractSession,
+  column: Column,
+  sourceDocId: string,
+  resolvedTargetIds: string[],
+  pagesById: Map<string, Y.Map<any>>,
+  targetDbCache: Map<string, Awaited<ReturnType<ContractSession["database"]>>>,
+): Promise<string[] | null> {
+  const dualName = column.data?.dualPropertyName;
+  const targetDbId = column.data?.relationTarget;
+  if (!dualName || !targetDbId || !resolvedTargetIds.length) return [];
+  let targetDb = targetDbCache.get(targetDbId);
+  if (!targetDb) {
+    try {
+      targetDb = await session.database(targetDbId);
+      targetDbCache.set(targetDbId, targetDb);
+    } catch {
+      return null;
+    }
+  }
+  const reverseCol = columnsOf(targetDb.block).find((c) => c.name === dualName && columnType(c) === "relation");
+  if (!reverseCol) return [];
+  const tCells = targetDb.block.get("prop:cells") as Y.Map<any>;
+  const sourceSourceId = pagesById.get(sourceDocId)?.get(sourceIdProp);
+  const missing: string[] = [];
+  for (const targetDocId of resolvedTargetIds) {
+    const targetEntry = pagesById.get(targetDocId);
+    const targetRowId = targetEntry?.get("contractRowId");
+    if (typeof targetRowId !== "string") continue;
+    // Never overwrite a target cell that a user edited natively in AFFiNE.
+    if (cellHasNativeEdits(tCells, targetRowId, reverseCol.id)) continue;
+    const existingSlots = readPendingSlots(tCells, targetRowId, reverseCol.id);
+    if (existingSlots) {
+      const hasBacklink = existingSlots.some(
+        (s) =>
+          (s.kind === "resolved" && s.id === sourceDocId) ||
+          (s.kind === "pending" && typeof sourceSourceId === "string" && s.source_id === sourceSourceId),
+      );
+      if (!hasBacklink) missing.push(targetDocId);
+      continue;
+    }
+    const live = decodeLiveRelationIds(tCells, targetRowId, reverseCol);
+    if (!live.ok) continue;
+    if (!live.ids.includes(sourceDocId)) missing.push(targetDocId);
+  }
+  return missing;
+}
+
 export async function repairDatabaseRelations(
   session: ContractSession,
   db: { ref: { docId: string; blockId: string }; loaded: { blocks: Y.Map<any> }; block: Y.Map<any> },
@@ -607,7 +675,7 @@ export async function repairDatabaseRelations(
   const cells = db.block.get("prop:cells") as Y.Map<any>;
   const { activePages, byId: pagesById } = indexWorkspacePages(session);
   const fullMap = readSourceIdMap(session);
-  const resolveCache = { activePages, sourceMap: fullMap };
+  const resolveCache: RelationResolveCache = { activePages, allPageIds: new Set(pagesById.keys()), sourceMap: fullMap };
   const targetDbCache = new Map<string, Awaited<ReturnType<ContractSession["database"]>>>();
   const warnings: Warning[] = [];
   const dirtyDocs = new Set<string>();
@@ -631,17 +699,34 @@ export async function repairDatabaseRelations(
     const rowDocId = rowBlock?.get("prop:contractDocId");
     const rowLabel = typeof rowDocId === "string" ? rowDocId : rowId;
     let rowChanged = false;
+    let forwardDocChanged = false;
     for (const col of columns) {
       const pendingDual = readDualSyncPending(cells, rowId, col.id);
       let slots = readPendingSlots(cells, rowId, col.id);
+      let missingBacklinks: string[] = [];
+      let checkMissingBacklinksFailed = false;
       if (!slots) {
         const live = decodeLiveRelationIds(cells, rowId, col);
         if (!pendingDual && (!live.ok || !live.ids.length)) continue;
-        // Fully resolved legacy cell without stored slot metadata: treat links as direct AFFiNE targets.
-        if (!pendingDual && live.ok && live.ids.every((id) => activePages.has(id))) continue;
         slots = live.ok ? live.ids.map((id) => ({ kind: "resolved" as const, id, direct_doc_id: true })) : [];
+        if (!pendingDual && live.ok && live.ids.every((id) => activePages.has(id))) {
+          if (col.data?.dualPropertyName && typeof rowDocId === "string") {
+            const found = await missingDualBacklinkIds(session, col, rowDocId, live.ids, pagesById, targetDbCache);
+            if (found === null) checkMissingBacklinksFailed = true;
+            else missingBacklinks = found;
+          }
+          if (!checkMissingBacklinksFailed && missingBacklinks.length === 0) continue;
+        }
       } else if (!pendingDual && slots.every(slotUpToDate)) {
-        continue;
+        if (col.data?.dualPropertyName && typeof rowDocId === "string") {
+          const activeTargetIds = slots
+            .filter((s): s is Extract<RelationSlot, { kind: "resolved" }> => s.kind === "resolved")
+            .map((s) => s.id);
+          const found = await missingDualBacklinkIds(session, col, rowDocId, activeTargetIds, pagesById, targetDbCache);
+          if (found === null) checkMissingBacklinksFailed = true;
+          else missingBacklinks = found;
+        }
+        if (!checkMissingBacklinksFailed && missingBacklinks.length === 0) continue;
       }
       if (cellHasNativeEdits(cells, rowId, col.id)) {
         warnings.push({
@@ -724,14 +809,35 @@ export async function repairDatabaseRelations(
           .filter((s): s is Extract<RelationSlot, { kind: "resolved" }> => s.kind === "resolved")
           .map((s) => s.id),
       );
-      const syncAddIds = [...new Set([...newlyResolvedIds, ...retrySyncIds])].filter((id) =>
-        retainedResolvedIds.has(id),
-      );
+      if (
+        !checkMissingBacklinksFailed &&
+        !missingBacklinks.length &&
+        col.data?.dualPropertyName &&
+        typeof rowDocId === "string" &&
+        retainedResolvedIds.size > 0
+      ) {
+        const alreadyQueued = new Set([...newlyResolvedIds, ...retrySyncIds]);
+        const unchecked = [...retainedResolvedIds].filter((id) => !alreadyQueued.has(id));
+        if (unchecked.length > 0) {
+          const found = await missingDualBacklinkIds(session, col, rowDocId, unchecked, pagesById, targetDbCache);
+          if (found === null) checkMissingBacklinksFailed = true;
+          else missingBacklinks = found;
+        }
+      }
+      const syncAddIds = [
+        ...new Set([
+          ...newlyResolvedIds,
+          ...retrySyncIds,
+          ...missingBacklinks,
+          ...(checkMissingBacklinksFailed ? [...retainedResolvedIds] : []),
+        ]),
+      ].filter((id) => retainedResolvedIds.has(id));
       const effectiveRemovedIds = [...new Set([...removedResolvedIds, ...retryUnlinkIds])].filter(
         (id) => !retainedResolvedIds.has(id),
       );
       const hadRetrySync = Boolean(pendingDual);
-      if (cellChanged || hadRetrySync) {
+      const needsBacklinkRecovery = missingBacklinks.length > 0 || checkMissingBacklinksFailed;
+      if (cellChanged || hadRetrySync || needsBacklinkRecovery) {
         let synced = true;
         if (typeof rowDocId === "string" && (syncAddIds.length || effectiveRemovedIds.length)) {
           synced = await syncDualRelationTargets(
@@ -752,22 +858,24 @@ export async function repairDatabaseRelations(
         if (cellChanged) {
           writeRelationCell(cells, rowId, col, nextSlots, nextPendingDual);
           rowChanged = true;
+          forwardDocChanged = true;
         } else if (synced && hadRetrySync) {
           setDualSyncPending(cells, rowId, col.id, undefined);
+          rowChanged = true;
+          forwardDocChanged = true;
+        } else if (synced && missingBacklinks.length > 0) {
           rowChanged = true;
         } else if (!synced) {
           const changedPending = !same(pendingDual, nextPendingDual);
           if (changedPending) {
             setDualSyncPending(cells, rowId, col.id, nextPendingDual);
-            dirtyDocs.add(db.ref.docId);
+            forwardDocChanged = true;
           }
         }
       }
     }
-    if (rowChanged) {
-      repairedRows++;
-      dirtyDocs.add(db.ref.docId);
-    }
+    if (rowChanged) repairedRows++;
+    if (forwardDocChanged) dirtyDocs.add(db.ref.docId);
   }
   return { repairedRows, resolvedLinks, remainingMissing, dirtyDocs, warnings };
 }

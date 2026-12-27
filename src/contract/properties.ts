@@ -56,7 +56,9 @@ export type CodecContext = {
   resolveFileInfo?: (reference: string) => { key: string; name?: string; mime?: string };
   resolveRelationTarget?: (
     input: string | { id?: string; source_id?: string },
-  ) => { kind: "resolved"; id: string; source_id?: string; via_map: boolean } | { kind: "pending"; source_id: string };
+  ) =>
+    | { kind: "resolved"; id: string; source_id?: string; via_map: boolean }
+    | { kind: "pending"; source_id: string; direct_doc_id?: true };
   warnings?: Warning[];
   isMigrationWrite?: boolean;
 };
@@ -197,14 +199,28 @@ const optionCodec = (multi: boolean, preferId = false): PropertyCodec => ({
       });
       return nativeLeaf(c, op === "is_one_of" ? "isOneOf" : "isNotOneOf", [ids]);
     }
-    if (multi && (op === "contains_one_of" || op === "does_not_contain_one_of")) {
+    if (
+      multi &&
+      (op === "contains_one_of" ||
+        op === "does_not_contain_one_of" ||
+        op === "contains_all" ||
+        op === "does_not_contain_all")
+    ) {
       if (!Array.isArray(v)) invalid(`Filter "${op}" on "${c.name}" requires an array.`);
       const ids = v.map((item) => {
         const opt = findOption(item);
         if (!opt) invalid(`Unknown option "${item}" in filter on "${c.name}".`);
         return opt.id;
       });
-      return nativeLeaf(c, op === "contains_one_of" ? "containsOneOf" : "doesNotContainOneOf", [ids]);
+      const nativeFn =
+        op === "contains_one_of"
+          ? "containsOneOf"
+          : op === "does_not_contain_one_of"
+            ? "doesNotContainOneOf"
+            : op === "contains_all"
+              ? "containsAll"
+              : "doesNotContainAll";
+      return nativeLeaf(c, nativeFn, [ids]);
     }
     const option = findOption(v);
     return nativeLeaf(
@@ -370,8 +386,12 @@ export const propertyCodecs: Record<ContractPropertyType, PropertyCodec> = {
               explicitSource ? { source_id: rawId } : typeof item === "string" ? item : { id: rawId },
             );
             if (target.kind === "pending") {
-              usedSourceMapping = true;
-              slots.push({ kind: "pending", source_id: target.source_id });
+              usedSourceMapping = !target.direct_doc_id;
+              slots.push(
+                target.direct_doc_id
+                  ? { kind: "pending", source_id: target.source_id, direct_doc_id: true }
+                  : { kind: "pending", source_id: target.source_id },
+              );
               ctx.warnings?.push({
                 code: "relation_target_missing",
                 message: `Property "${c.name}" references unmigrated target "${target.source_id}". Link is deferred until the target is migrated and repaired.`,

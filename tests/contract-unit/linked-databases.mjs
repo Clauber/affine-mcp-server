@@ -1596,6 +1596,8 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     return desc ? ordered.reverse() : ordered;
   };
   const registered = new Map();
+  let stubFileInfo = () => null;
+  let stubFileKey = (v) => v;
   const toolCtx = {
     server: {
       registerTool(name, _config, handler) {
@@ -1603,11 +1605,17 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       },
     },
     workspaceId: session.workspaceId,
-    uploads: { resolve: (v) => v, resolveInfo: () => null },
+    uploads: { resolve: (v) => stubFileKey(v), resolveInfo: (v) => stubFileInfo(v) },
   };
   registerDatabaseTools(toolCtx);
   registerReadTools(toolCtx);
   session.close = () => {};
+  session.writeAttempts = 0;
+  session.pageRef = (input) => {
+    const r = session.ref(input);
+    if (r.kind !== "page") throw new Error("Expected page ref");
+    return r;
+  };
   const runTool = async (name, args) => {
     const prevOpen = ContractSession.open;
     ContractSession.open = async () => session;
@@ -1866,6 +1874,291 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.deepEqual(malformedFetch.group_by, { property: f3Col.id, hide_empty: true, sort: "ascending" });
   await runTool("affine_update_view", { view_id: f3ViewId, group_by: malformedFetch.group_by });
   assert.deepEqual(plain(f3View.get("groupProperties")), []);
+
+  // 14. Full-PR Sol review regressions (5 Major + 2 Minor):
+  const { registerPageTools } = await import("../../dist/tools/contract/pages.js");
+  registerPageTools(toolCtx);
+
+  // 14.1 (Major 1): Failed reverse save across two separate database docs never persists an unbacked forward link,
+  // AND if a fresh session already has a persisted forward link missing its reverse backlink, repair_relations recovers it!
+  const sepRevDocId = "33333333-cccc-4ccc-8ccc-333333333301";
+  const sepRevTargetDocId = "33333333-cccc-4ccc-8ccc-333333333302";
+  const sepFwdRowDocId = "33333333-cccc-4ccc-8ccc-333333333303";
+  session.addPage(sepRevDocId, "Separate Target Host");
+  session.addPage(sepRevTargetDocId, "Separate Target Row");
+  session.addPage(sepFwdRowDocId, "Separate Forward Row");
+  const sepRevLoaded = await session.load(sepRevDocId);
+  const sepRevBackCol = columnFromInput("Backlinks", {
+    type: "relation",
+    relation: { data_source_id: `${hostId}:sep-fwd-db`, dual_property_name: "Targets" },
+  });
+  const sepRevDb = newBlock(
+    "affine:database",
+    { title: textValue("Sep Target DB"), columns: [titleCol, sepRevBackCol], cells: {}, views: [] },
+    "sep-rev-db",
+  );
+  attach(sepRevLoaded.blocks, ensureNote(sepRevLoaded.blocks), sepRevDb);
+  const sepRevRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "sep-rev-row-1");
+  sepRevRow.set("prop:contractDocId", sepRevTargetDocId);
+  attach(sepRevLoaded.blocks, sepRevDb, sepRevRow);
+  session.entry(sepRevTargetDocId).set("contractParent", { data_source_id: `${sepRevDocId}:sep-rev-db` });
+  session.entry(sepRevTargetDocId).set("contractRowId", "sep-rev-row-1");
+  const sepFwdCol = columnFromInput("Targets", {
+    type: "relation",
+    relation: { data_source_id: `${sepRevDocId}:sep-rev-db`, dual_property_name: "Backlinks" },
+  });
+  const sepFwdDb = newBlock(
+    "affine:database",
+    { title: textValue("Sep Forward DB"), columns: [titleCol, sepFwdCol], cells: {}, views: [] },
+    "sep-fwd-db",
+  );
+  attach(host.blocks, ensureNote(host.blocks), sepFwdDb);
+
+  // 14.1a: linkRow saves reverse doc BEFORE forward doc, so failing reverse save aborts BEFORE forward doc saves!
+  const savedDocsOrder = [];
+  session.save = async (docId) => {
+    savedDocsOrder.push(docId);
+    if (docId === sepRevDocId) throw new Error("simulated reverse save failure");
+  };
+  await assert.rejects(
+    () =>
+      linkRow(
+        session,
+        `${hostId}:sep-fwd-db`,
+        sepFwdRowDocId,
+        {
+          [sepFwdCol.id]: {
+            resolved: [{ id: sepRevTargetDocId }],
+            slots: [{ kind: "resolved", id: sepRevTargetDocId, direct_doc_id: true }],
+            hasPending: false,
+          },
+        },
+        [],
+      ),
+    /simulated reverse save failure/,
+  );
+  assert.deepEqual(savedDocsOrder, [sepRevDocId], "reverse doc must save before forward doc");
+  session.save = async () => {};
+
+  // 14.1b: Even if forward doc was persisted without its reverse backlink (e.g., crash / reverted reverse doc),
+  // repairDatabaseRelations recovers the missing backlink and is idempotent on repeat run!
+  const sepRevCells = sepRevDb.get("prop:cells");
+  sepRevCells.delete("sep-rev-row-1"); // simulate fresh session where reverse doc save never landed
+  const recRun1 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
+  assert.equal(recRun1.repairedRows, 1);
+  assert.deepEqual(
+    decodeProperty(readCell(sepRevCells, "sep-rev-row-1", sepRevBackCol), sepRevBackCol).relation,
+    [{ id: sepFwdRowDocId }],
+  );
+  const recRun2 = await repairDatabaseRelations(session, { ref: { docId: hostId, blockId: "sep-fwd-db" }, loaded: host, block: sepFwdDb });
+  assert.equal(recRun2.repairedRows, 0);
+
+  // 14.2 (Major 2): Direct relation { id: targetDocId } written while target is trashed restores on repair_relations without source_id!
+  const trashedDirectDoc = "33333333-cccc-4ccc-8ccc-333333333304";
+  session.addPage(trashedDirectDoc, "Trashed Direct Target");
+  session.entry(trashedDirectDoc).set("trash", true);
+  const directPendingRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-direct-trash");
+  attach(host.blocks, srcDb, directPendingRow);
+  const directTrashWarnings = [];
+  setCell(
+    cells,
+    "src-row-direct-trash",
+    relCol,
+    encodeProperty([{ id: trashedDirectDoc }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: directTrashWarnings,
+      isMigrationWrite: false,
+    }),
+  );
+  assert.ok(directTrashWarnings.some((w) => w.code === "relation_target_missing"));
+  session.entry(trashedDirectDoc, true).set("trash", false);
+  const directRestoredRep = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-direct-trash"]),
+  );
+  assert.equal(directRestoredRep.repairedRows, 1);
+  assert.equal(directRestoredRep.remainingMissing.length, 0);
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-direct-trash", relCol), relCol).relation, [{ id: trashedDirectDoc }]);
+
+  // 14.3 (Major 3): Deleting a filtered option prunes saved view filters so fetch/query/name-only update_view keep working!
+  const filtOptCol = columnFromInput("State", {
+    type: "select",
+    options: [
+      { id: "st-a", name: "A" },
+      { id: "st-b", name: "B" },
+    ],
+  });
+  const filtDb = newBlock("affine:database", { title: textValue("FiltDB"), columns: [titleCol, filtOptCol], cells: {}, views: [] }, "filt-db");
+  attach(host.blocks, ensureNote(host.blocks), filtDb);
+  const filtView = buildView(filtDb, {
+    name: "ABView",
+    type: "table",
+    filter: { property: "State", select: { is_one_of: ["A", "B"] } },
+  });
+  filtDb.get("prop:views").push([filtView]);
+  const filtDsId = session.format({ kind: "block", docId: hostId, blockId: "filt-db" }).id;
+  const filtViewId = session.format({ kind: "view", docId: hostId, blockId: "filt-db", viewId: filtView.get("id") }).id;
+  await runTool("affine_update_data_source", {
+    data_source_id: filtDsId,
+    update_properties: { State: { options: [{ id: "st-a", name: "A" }] } },
+  });
+  const fetchedAfterOptDel = await runTool("affine_fetch_view", { view_id: filtViewId });
+  assert.deepEqual(fetchedAfterOptDel.filter, { property: "State", select: { equals: "A" } });
+  await runTool("affine_query_data_source", { view_id: filtViewId });
+  await runTool("affine_update_view", { view_id: filtViewId, name: "AOnlyView" });
+  // Renaming filtered option A -> A2 keeps the filter referencing A2 by ID!
+  await runTool("affine_update_data_source", {
+    data_source_id: filtDsId,
+    update_properties: { State: { options: [{ id: "st-a", name: "A2" }] } },
+  });
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: filtViewId })).filter, {
+    property: "State",
+    select: { equals: "A2" },
+  });
+  // Restore name A for downstream filter checks below
+  await runTool("affine_update_data_source", {
+    data_source_id: filtDsId,
+    update_properties: { State: { options: [{ id: "st-a", name: "A" }] } },
+  });
+
+  // 14.4 (Major 4): Native containsAll / doesNotContainAll preserve AND semantics, and empty operand lists match AFFiNE 0.27.5 unrestricted semantics!
+  const tagsCol = columnFromInput("Tags", {
+    type: "multi_select",
+    options: [
+      { id: "tg-a", name: "A" },
+      { id: "tg-b", name: "B" },
+    ],
+  });
+  const nativeContainsAll = {
+    type: "filter",
+    left: { type: "ref", name: tagsCol.id },
+    function: "containsAll",
+    args: [{ type: "literal", value: ["tg-a", "tg-b"] }],
+  };
+  const decodedAll = decodeNativeFilter(nativeContainsAll, [tagsCol]);
+  assert.deepEqual(decodedAll, { property: "Tags", multi_select: { contains_all: ["A", "B"] } });
+  const compiledAll = compileFilter(decodedAll, [tagsCol]);
+  assert.equal(compiledAll.test({ Tags: { multi_select: [{ name: "A" }] } }), false);
+  assert.equal(compiledAll.test({ Tags: { multi_select: [{ name: "A" }, { name: "B" }] } }), true);
+  assert.deepEqual(compiledAll.native(), nativeContainsAll);
+  const nativeNotAll = { ...nativeContainsAll, function: "doesNotContainAll" };
+  const decodedNotAll = decodeNativeFilter(nativeNotAll, [tagsCol]);
+  assert.deepEqual(decodedNotAll, { property: "Tags", multi_select: { does_not_contain_all: ["A", "B"] } });
+  assert.equal(compileFilter(decodedNotAll, [tagsCol]).test({ Tags: { multi_select: [{ name: "A" }] } }), true);
+  assert.equal(compileFilter(decodedNotAll, [tagsCol]).test({ Tags: { multi_select: [{ name: "A" }, { name: "B" }] } }), false);
+  // Empty positive operand lists match unrestricted (AFFiNE 0.27.5 !t.length => true), and OR(empty, X) collapses to null!
+  assert.equal(compileFilter({ property: "State", select: { is_one_of: [] } }, [filtOptCol]).test({ State: { select: null } }), true);
+  assert.equal(compileFilter({ property: "Tags", multi_select: { contains_one_of: [] } }, [tagsCol]).test({ Tags: { multi_select: [] } }), true);
+  assert.equal(
+    decodeNativeFilter(
+      {
+        type: "group",
+        op: "or",
+        conditions: [
+          { type: "filter", left: { type: "ref", name: tagsCol.id }, function: "containsOneOf", args: [{ type: "literal", value: [] }] },
+          { type: "filter", left: { type: "ref", name: filtOptCol.id }, function: "isOneOf", args: [{ type: "literal", value: ["st-a"] }] },
+        ],
+      },
+      [tagsCol, filtOptCol],
+    ),
+    null,
+  );
+
+  // 14.5 (Major 5): affine_create_database position rejects anchors whose parent is affine:list or affine:paragraph (only affine:note allowed)!
+  const listBlock = newBlock("affine:list", { type: "bulleted", text: textValue("List item") }, "pos-list");
+  const nestedPara = newBlock("affine:paragraph", { type: "text", text: textValue("Nested under list") }, "pos-nested-para");
+  attach(host.blocks, ensureNote(host.blocks), listBlock);
+  attach(host.blocks, listBlock, nestedPara);
+  const prevOpenForPos = ContractSession.open;
+  ContractSession.open = async () => session;
+  try {
+    const badPosRes = await registered.get("affine_create_database")({
+      parent: { page_id: hostId },
+      title: "BadNested",
+      is_inline: true,
+      properties: { Name: { type: "title" } },
+      position: { after_block_id: `${hostId}:pos-nested-para` },
+    });
+    const badPosErr = JSON.parse(badPosRes.content[0].text);
+    assert.equal(badPosRes.isError, true, "anchor inside affine:list must reject");
+    assert.equal(badPosErr.code, "validation_error");
+    assert.ok(badPosErr.message.includes("affine:list"), `expected affine:list rejection, got: ${badPosErr.message}`);
+  } finally {
+    ContractSession.open = prevOpenForPos;
+  }
+
+  // 14.6 (Minor 1): Orphaned (unreachable) image block must NOT suppress attachment_blob_unreferenced!
+  const orphanRowDoc = "33333333-cccc-4ccc-8ccc-333333333305";
+  const filesCol = columnFromInput("Media", { type: "files" });
+  const filesDb = newBlock("affine:database", { title: textValue("FilesDB"), columns: [titleCol, filesCol], cells: {}, views: [] }, "files-db");
+  attach(host.blocks, ensureNote(host.blocks), filesDb);
+  const filesDsId = session.format({ kind: "block", docId: hostId, blockId: "files-db" }).id;
+  session.addPage(orphanRowDoc, "Orphan Media Row");
+  const orphanLoaded = await session.load(orphanRowDoc);
+  ensureNote(orphanLoaded.blocks);
+  // Put a detached/orphaned affine:image in blocks map (NOT attached to page root's sys:children)!
+  const orphanImg = newBlock("affine:image", { sourceId: "blob-orphan-1" }, "detached-img");
+  orphanLoaded.blocks.set("detached-img", orphanImg);
+  const orphanDbRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "files-row-1");
+  orphanDbRow.set("prop:contractDocId", orphanRowDoc);
+  attach(host.blocks, filesDb, orphanDbRow);
+  session.entry(orphanRowDoc).set("contractParent", { data_source_id: filesDsId });
+  session.entry(orphanRowDoc).set("contractRowId", "files-row-1");
+  stubFileKey = () => "blob-orphan-1";
+  stubFileInfo = () => ({ key: "blob-orphan-1", name: "orphan.png", mime: "image/png" });
+  const orphanUpd = await runTool("affine_update_page", {
+    page_id: orphanRowDoc,
+    command: "update_properties",
+    properties: { Media: { files: ["file://up-1"] } },
+  });
+  assert.ok(
+    orphanUpd.warnings?.some((w) => w.code === "attachment_blob_unreferenced"),
+    `orphaned image block must not suppress attachment_blob_unreferenced: ${JSON.stringify(orphanUpd.warnings)}`,
+  );
+  // Once attached under the page's note (reachable from affine:page root), attachment_blob_unreferenced clears!
+  ensureNote(orphanLoaded.blocks).get("sys:children").push(["detached-img"]);
+  const attachedUpd = await runTool("affine_update_page", {
+    page_id: orphanRowDoc,
+    command: "update_properties",
+    properties: { Media: { files: ["file://up-1"] } },
+  });
+  assert.ok(
+    !(attachedUpd.warnings ?? []).some((w) => w.code === "attachment_blob_unreferenced"),
+    `reachable image block should suppress attachment_blob_unreferenced: ${JSON.stringify(attachedUpd.warnings)}`,
+  );
+
+  // 14.7 (Minor 2): Encoding a 64-target relation via affine_update_page scans session.pages() ONCE (not 64 times)!
+  const batchTargets = [];
+  for (let i = 0; i < 64; i++) {
+    const tid = `44444444-dddd-4ddd-8ddd-${String(i).padStart(12, "0")}`;
+    session.addPage(tid, `T${i}`);
+    batchTargets.push({ id: tid });
+  }
+  const scanRowDoc = "33333333-cccc-4ccc-8ccc-333333333306";
+  session.addPage(scanRowDoc, "Scan64 Row");
+  const scanLoaded = await session.load(scanRowDoc);
+  ensureNote(scanLoaded.blocks);
+  const scanRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-scan64");
+  scanRow.set("prop:contractDocId", scanRowDoc);
+  attach(host.blocks, srcDb, scanRow);
+  session.entry(scanRowDoc).set("contractParent", { data_source_id: `${hostId}:src-db` });
+  session.entry(scanRowDoc).set("contractRowId", "src-row-scan64");
+  const simpleRelCol = columnFromInput("PlainLinks", { type: "relation", relation: { data_source_id: `${hostId}:target-db` } });
+  srcDb.get("prop:columns").push([yValue(simpleRelCol)]);
+  let pagesScanCount = 0;
+  const origPages64 = session.pages.bind(session);
+  session.pages = () => {
+    pagesScanCount++;
+    return origPages64();
+  };
+  await runTool("affine_update_page", {
+    page_id: scanRowDoc,
+    command: "update_properties",
+    properties: { PlainLinks: { relation: batchTargets } },
+  });
+  session.pages = origPages64;
+  assert.ok(pagesScanCount <= 2, `64-target relation write should scan pages O(1) times, scanned ${pagesScanCount} times`);
 
   // child_page entries in affine_get_block_children expose block_id alongside page id
   const childDocId = "99999999-9999-4999-8999-999999999998";

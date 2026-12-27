@@ -8,7 +8,7 @@ import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from ".
 import { columnType, optionsFor, plain, propertyCodecs, type Column } from "../../contract/properties.js";
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
 import { repairDatabaseRelations } from "../../contract/relations.js";
-import { compileFilter, compileSorts } from "../../contract/filters.js";
+import { compileFilter, compileSorts, decodeNativeFilter, pruneContractFilter, pruneNativeFilter } from "../../contract/filters.js";
 import {
   buildView,
   viewResult,
@@ -76,7 +76,8 @@ export function registerDatabaseTools(context: ContractContext) {
             invalid(`Anchor block "${rawAnchor}" is not on the parent page.`);
           anchorBlockId = anchorRef.blockId;
         }
-        const ALLOWED_DB_PARENTS = new Set(["affine:note", "affine:list", "affine:paragraph"]);
+        // AFFiNE 0.27.5 database-model.ts declares `affine:note` as the sole valid parent of `affine:database`.
+        const ALLOWED_DB_PARENTS = new Set(["affine:note"]);
         const hostParent = [...blocks.values()].find(
           (b) => b.get("sys:flavour") !== "affine:page" && children(b).includes(anchorBlockId),
         );
@@ -233,6 +234,43 @@ export function registerDatabaseTools(context: ContractContext) {
             }
           }
         }
+        // Prune removed columns and deleted option IDs from saved view filters and sorts so views remain queryable and editable.
+        const rawFilter = plain(view.get("filter"));
+        if (rawFilter) {
+          const prunedFilter = pruneNativeFilter(rawFilter, columns);
+          if (!same(prunedFilter, rawFilter)) {
+            view.set("filter", yValue(prunedFilter));
+            const decoded = decodeNativeFilter(prunedFilter, columns);
+            view.set("contractFilter", decoded ? yValue(decoded) : null);
+          } else {
+            const rawContractFilter = plain(view.get("contractFilter"));
+            if (rawContractFilter) {
+              try {
+                compileFilter(rawContractFilter, columns);
+              } catch {
+                const hasNativeConds = Array.isArray(rawFilter?.conditions) && rawFilter.conditions.length > 0;
+                const nextContract = hasNativeConds
+                  ? decodeNativeFilter(rawFilter, columns)
+                  : pruneContractFilter(rawContractFilter, columns);
+                view.set("contractFilter", nextContract ? yValue(nextContract) : null);
+              }
+            }
+          }
+        }
+        const rawSort = plain(view.get("sort"));
+        if (Array.isArray(rawSort?.sortBy)) {
+          const validColIds = new Set(columns.map((c) => c.id));
+          const liveSortBy = rawSort.sortBy.filter(
+            (s: any) =>
+              s?.ref?.name === "created_time" ||
+              s?.ref?.name === "last_edited_time" ||
+              validColIds.has(s?.ref?.name),
+          );
+          if (liveSortBy.length !== rawSort.sortBy.length) {
+            view.set("sort", yValue({ ...rawSort, sortBy: liveSortBy }));
+            view.set("contractSorts", yValue([]));
+          }
+        }
       }
       const titleColumn = columns.find((c) => columnType(c) === "title");
       if (titleColumn) setTitleColumn(block.get("prop:views"), titleColumn.id);
@@ -257,7 +295,10 @@ export function registerDatabaseTools(context: ContractContext) {
         };
       }
       if (!dirtyDocs.size && !a.repair_relations) dirtyDocs.add(ref.docId);
-      for (const dirtyDocId of dirtyDocs) await s.save(dirtyDocId);
+      // Save reverse/other docs before the primary database doc so pending dual-sync retry markers
+      // on this database are never cleared until target backlinks have persisted.
+      for (const dirtyDocId of dirtyDocs) if (dirtyDocId !== ref.docId) await s.save(dirtyDocId);
+      if (dirtyDocs.has(ref.docId)) await s.save(ref.docId);
       return {
         data_source_id: s.format({ ...ref, kind: "block" }).id,
         properties: schemaOf(block),

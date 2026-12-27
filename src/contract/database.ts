@@ -137,7 +137,10 @@ export async function linkRow(
   const dbId = session.format({ kind: "block", docId: ref.docId, blockId: ref.blockId }).id;
   session.entry(docId).set("contractParent", { data_source_id: dbId });
   session.entry(docId).set("contractRowId", rowId);
-  for (const dirtyDocId of dirtyDocs) await session.save(dirtyDocId);
+  // Save reverse/target docs before the forward database doc so a failed reverse save never persists
+  // an unbacked forward link without its reverse entry.
+  for (const dirtyDocId of dirtyDocs) if (dirtyDocId !== ref.docId) await session.save(dirtyDocId);
+  if (dirtyDocs.has(ref.docId)) await session.save(ref.docId);
 }
 
 const visibleText = (text: string) => text.replace(/[\u200b-\u200d\ufeff]/g, "").trim();
