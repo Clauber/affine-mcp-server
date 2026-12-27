@@ -90,11 +90,6 @@ export function compileFilter(filter: Filter | undefined, columns: Column[], dep
         if (depth === 0 && nonNativeProperties.length > 0) {
           return { type: "group", op: "and", conditions: [] };
         }
-        // AFFiNE 0.27.5 isShow() skips evalFilter when top-level filter.conditions.length === 0,
-        // so encode top-level { or: [] } as a nested empty OR inside AND so AFFiNE UI also matches 0 rows.
-        if (depth === 0 && !conjunction && compiled.length === 0) {
-          return { type: "group", op: "and", conditions: [{ type: "group", op: "or", conditions: [] }] };
-        }
         return {
           type: "group",
           op: conjunction ? "and" : "or",
@@ -296,132 +291,104 @@ export function decodeNativeFilter(rawNode: any, columns: Column[]): Filter | nu
   return decoded === TAUTOLOGY || decoded === OMIT ? null : decoded;
 }
 
-/** Prunes removed columns and deleted option IDs from AFFiNE's native filter AST while preserving 0.27.5 semantics. */
-export function pruneNativeFilter(rawNode: any, columns: Column[]): any {
-  const pruneNode = (node: any): any | typeof TAUTOLOGY | typeof OMIT => {
-    const p = plain(node);
-    if (!p || typeof p !== "object") return p;
-    if (p.type === "group") {
-      const op = p.op === "or" ? "or" : "and";
-      const rawConds = Array.isArray(p.conditions) ? p.conditions : [];
-      if (!rawConds.length) return { type: "group", op, conditions: [] };
-      const kept: any[] = [];
-      let sawTautology = false;
-      for (const child of rawConds) {
-        const next = pruneNode(child);
-        if (next === TAUTOLOGY) {
-          if (op === "or") return TAUTOLOGY;
-          sawTautology = true;
-          continue;
-        }
-        if (next === OMIT) continue;
-        kept.push(next);
-      }
-      if (!kept.length) return sawTautology ? TAUTOLOGY : OMIT;
-      return { type: "group", op, conditions: kept };
+export type FilterReferences = {
+  colIds: Set<string>;
+  optIdsByCol: Map<string, Set<string>>;
+};
+
+/** Collects all column IDs and option IDs referenced by a contract Filter AST. */
+export function collectFilterReferences(rawFilter: any, columns: Column[]): FilterReferences {
+  const colIds = new Set<string>();
+  const optIdsByCol = new Map<string, Set<string>>();
+  const addOpt = (colId: string, optId: string) => {
+    let set = optIdsByCol.get(colId);
+    if (!set) {
+      set = new Set<string>();
+      optIdsByCol.set(colId, set);
     }
-    if (p.type !== "filter") return p;
-    const col = columns.find((c) => c.id === p.left?.name);
-    if (!col) return OMIT;
-    const type = columnType(col);
-    const fn = String(p.function ?? "");
-    const positiveOptionFns = new Set(["isOneOf", "containsOneOf", "containsAll"]);
-    const negativeOptionFns = new Set(["isNotOneOf", "doesNotContainOneOf", "doesNotContainAll"]);
-    if (type && ["select", "status", "multi_select", "people"].includes(type) && (positiveOptionFns.has(fn) || negativeOptionFns.has(fn))) {
-      const validIds = new Set(optionsFor(col).map((o) => o.id));
-      const arg = p.args?.[0]?.value;
-      const ids = Array.isArray(arg) ? arg : arg == null ? [] : [arg];
-      if (!ids.length) return TAUTOLOGY;
-      const liveIds = ids.filter((id) => validIds.has(id));
-      if (!liveIds.length) return negativeOptionFns.has(fn) ? TAUTOLOGY : OMIT;
-      if (liveIds.length === ids.length) return p;
-      return {
-        ...p,
-        args: [{ ...(p.args?.[0] ?? { type: "literal" }), value: liveIds }, ...(p.args?.slice(1) ?? [])],
-      };
-    }
-    return p;
+    set.add(optId);
   };
-  const result = pruneNode(rawNode);
-  return result === TAUTOLOGY || result === OMIT
-    ? { type: "group", op: "and", conditions: [] }
-    : asNativeFilterGroup(result);
+  const visit = (node: any) => {
+    const p = plain(node);
+    if (!p || typeof p !== "object") return;
+    if (Array.isArray(p.and)) {
+      for (const child of p.and) visit(child);
+      return;
+    }
+    if (Array.isArray(p.or)) {
+      for (const child of p.or) visit(child);
+      return;
+    }
+    const col = columns.find((c) => c.id === p.property || c.name === p.property);
+    if (!col) return;
+    colIds.add(col.id);
+    const type = columnType(col);
+    const cond = type ? p[type] : null;
+    if (!type || !cond || typeof cond !== "object") return;
+    if (["select", "status", "multi_select", "people"].includes(type)) {
+      const opts = optionsFor(col);
+      const [op, want] = Object.entries(cond)[0] ?? [];
+      if (op === "is_empty" || op === "is_not_empty") return;
+      const items = Array.isArray(want) ? want : want == null ? [] : [want];
+      for (const item of items) {
+        const match =
+          type === "people"
+            ? (opts.find((o) => o.id === item) ?? opts.find((o) => o.name === item))
+            : (opts.find((o) => o.name === item) ?? opts.find((o) => o.id === item));
+        if (match) addOpt(col.id, match.id);
+      }
+    }
+  };
+  visit(rawFilter);
+  return { colIds, optIdsByCol };
 }
 
-/** Migrates a stored contractFilter across schema edits (option renames/deletions and column renames/removals) losslessly. */
-export function migrateContractFilter(rawFilter: any, prevColumns: Column[], nextColumns: Column[]): Filter | null {
-  const migrate = (node: any): Filter | typeof TAUTOLOGY | typeof OMIT | null => {
-    const p = plain(node);
-    if (!p || typeof p !== "object") return null;
-    if (Array.isArray(p.and) || Array.isArray(p.or)) {
-      const groupKey = Array.isArray(p.and) ? "and" : "or";
-      const parts = (p[groupKey] as any[]) ?? [];
-      if (!parts.length) return groupKey === "or" ? { or: [] } : TAUTOLOGY;
-      const kept: Filter[] = [];
-      let sawTautology = false;
-      for (const child of parts) {
-        const next = migrate(child);
-        if (next === TAUTOLOGY) {
-          if (groupKey === "or") return TAUTOLOGY;
-          sawTautology = true;
-          continue;
-        }
-        if (next === OMIT || !next) continue;
-        kept.push(next);
-      }
-      if (!kept.length) return sawTautology ? TAUTOLOGY : OMIT;
-      return kept.length === 1 ? kept[0] : { [groupKey]: kept };
+/** Collects column IDs, option IDs, and presence of non-empty conditions from AFFiNE's native filter AST. */
+export function collectNativeFilterReferences(rawNode: any): FilterReferences & { hasConditions: boolean } {
+  const colIds = new Set<string>();
+  const optIdsByCol = new Map<string, Set<string>>();
+  let hasConditions = false;
+  const optionFns = new Set([
+    "isOneOf",
+    "isNotOneOf",
+    "containsOneOf",
+    "doesNotContainOneOf",
+    "containsAll",
+    "doesNotContainAll",
+  ]);
+  const addOpt = (colId: string, optId: string) => {
+    let set = optIdsByCol.get(colId);
+    if (!set) {
+      set = new Set<string>();
+      optIdsByCol.set(colId, set);
     }
-    const prevCol = prevColumns.find((c) => c.id === p.property || c.name === p.property);
-    const nextCol = prevCol
-      ? nextColumns.find((c) => c.id === prevCol.id)
-      : nextColumns.find((c) => c.id === p.property || c.name === p.property);
-    if (!nextCol) return OMIT;
-    const type = columnType(nextCol);
-    const prevType = prevCol ? columnType(prevCol) : type;
-    const cond = (prevType ? p[prevType] : null) ?? (type ? p[type] : null);
-    if (!type || !cond || typeof cond !== "object") return OMIT;
-    if (["select", "status", "multi_select", "people"].includes(type)) {
-      const prevOpts = prevCol ? optionsFor(prevCol) : [];
-      const nextOpts = optionsFor(nextCol);
-      const mapItem = (item: any): string | undefined => {
-        const prevOpt =
-          type === "people"
-            ? (prevOpts.find((o) => o.id === item) ?? prevOpts.find((o) => o.name === item))
-            : (prevOpts.find((o) => o.name === item) ?? prevOpts.find((o) => o.id === item));
-        const nextOpt = prevOpt
-          ? nextOpts.find((o) => o.id === prevOpt.id)
-          : type === "people"
-            ? (nextOpts.find((o) => o.id === item) ?? nextOpts.find((o) => o.name === item))
-            : (nextOpts.find((o) => o.name === item) ?? nextOpts.find((o) => o.id === item));
-        if (!nextOpt) return undefined;
-        return type === "people" ? nextOpt.id : nextOpt.name;
-      };
-      const [op, want] = Object.entries(cond)[0] ?? [];
-      const positiveListOps = new Set(["is_one_of", "contains_one_of", "contains_all"]);
-      const negativeListOps = new Set(["is_not_one_of", "does_not_contain_one_of", "does_not_contain_all"]);
-      if (positiveListOps.has(op) || negativeListOps.has(op)) {
-        const list = Array.isArray(want) ? want : [];
-        if (!list.length) return TAUTOLOGY;
-        const live = list.map(mapItem).filter((v): v is string => typeof v === "string");
-        if (!live.length) return negativeListOps.has(op) ? TAUTOLOGY : OMIT;
-        return { property: nextCol.name, [type]: { [op]: live } };
-      }
-      if (op === "equals" || op === "contains") {
-        const mapped = mapItem(want);
-        if (mapped === undefined) return OMIT;
-        return { property: nextCol.name, [type]: { [op]: mapped } };
-      }
-      if (op === "does_not_equal" || op === "does_not_contain") {
-        const mapped = mapItem(want);
-        if (mapped === undefined) return TAUTOLOGY;
-        return { property: nextCol.name, [type]: { [op]: mapped } };
-      }
-    }
-    return { property: nextCol.name, [type]: cond };
+    set.add(optId);
   };
-  const res = migrate(rawFilter);
-  return res === TAUTOLOGY || res === OMIT ? null : res;
+  const visit = (node: any) => {
+    const p = plain(node);
+    if (!p || typeof p !== "object") return;
+    if (p.type === "group") {
+      const conds = Array.isArray(p.conditions) ? p.conditions : [];
+      if (conds.length > 0) hasConditions = true;
+      for (const child of conds) visit(child);
+      return;
+    }
+    if (p.type === "filter") {
+      hasConditions = true;
+      const colId = typeof p.left?.name === "string" ? p.left.name : undefined;
+      if (!colId) return;
+      colIds.add(colId);
+      if (optionFns.has(String(p.function ?? ""))) {
+        const arg = p.args?.[0]?.value;
+        const ids = Array.isArray(arg) ? arg : arg == null ? [] : [arg];
+        for (const id of ids) if (typeof id === "string") addOpt(colId, id);
+      }
+      return;
+    }
+    if (Object.keys(p).length > 0) hasConditions = true;
+  };
+  visit(rawNode);
+  return { colIds, optIdsByCol, hasConditions };
 }
 
 export function decodeNativeSorts(rawSort: any, columns: Column[]): any[] {

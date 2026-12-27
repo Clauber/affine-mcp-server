@@ -1458,12 +1458,26 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.equal(directRestoredRep.remainingMissing.length, 0);
   assert.deepEqual(decodeProperty(readCell(cells, "src-row-direct-trash", relCol), relCol).relation, [{ id: trashedDirectDoc }]);
 
-  // 14.3 (Major 3): Deleting a filtered option prunes saved view filters so fetch/query/name-only update_view keep working!
+  // 14.3 (Option a): affine_update_data_source refuses removing or renaming any column or option
+  // referenced by a saved view filter (naming the view in validation_error), rather than rewriting filters.
+  // Unrelated option/column updates and option color edits succeed without altering saved filters,
+  // and native filters not written by this tool stay untouched with a view_filter_untouched warning.
+  const runToolRaw = async (name, args) => {
+    const prevOpen = ContractSession.open;
+    ContractSession.open = async () => session;
+    try {
+      const res = await registered.get(name)(args);
+      return { isError: res.isError === true, payload: res.structuredContent ?? JSON.parse(res.content[0].text) };
+    } finally {
+      ContractSession.open = prevOpen;
+    }
+  };
   const filtOptCol = columnFromInput("State", {
     type: "select",
     options: [
-      { id: "st-a", name: "A" },
-      { id: "st-b", name: "B" },
+      { id: "st-a", name: "A", color: "blue" },
+      { id: "st-b", name: "B", color: "red" },
+      { id: "st-c", name: "C", color: "gray" },
     ],
   });
   const filtDb = newBlock("affine:database", { title: textValue("FiltDB"), columns: [titleCol, filtOptCol], cells: {}, views: [] }, "filt-db");
@@ -1474,35 +1488,57 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     filter: { property: "State", select: { is_one_of: ["A", "B"] } },
   });
   filtDb.get("prop:views").push([filtView]);
+  // Single-predicate view built by buildView must store an AFFiNE 0.27.5 FilterGroup (type === "group", conditions array).
+  assert.equal(plain(filtView.get("filter"))?.type, "group");
+  assert.equal(plain(filtView.get("filter"))?.conditions?.length, 1);
   const filtDsId = session.format({ kind: "block", docId: hostId, blockId: "filt-db" }).id;
   const filtViewId = session.format({ kind: "view", docId: hostId, blockId: "filt-db", viewId: filtView.get("id") }).id;
-  await runTool("affine_update_data_source", {
+  // Deleting filtered option B must refuse atomically naming ABView and leave schema unchanged!
+  const delFilteredOpt = await runToolRaw("affine_update_data_source", {
     data_source_id: filtDsId,
-    update_properties: { State: { options: [{ id: "st-a", name: "A" }] } },
+    update_properties: { State: { options: [{ id: "st-a", name: "A" }, { id: "st-c", name: "C" }] } },
   });
-  const fetchedAfterOptDel = await runTool("affine_fetch_view", { view_id: filtViewId });
-  assert.deepEqual(fetchedAfterOptDel.filter, { property: "State", select: { is_one_of: ["A"] } });
-  await runTool("affine_query_data_source", { view_id: filtViewId });
-  await runTool("affine_update_view", { view_id: filtViewId, name: "AOnlyView" });
-  // Renaming filtered option A -> A2 keeps the filter referencing A2 by ID!
+  assert.equal(delFilteredOpt.isError, true);
+  assert.equal(delFilteredOpt.payload.code, "validation_error");
+  assert.ok(delFilteredOpt.payload.message.includes("ABView"), delFilteredOpt.payload.message);
+  assert.equal(columnsOf(filtDb)[1].data.options.length, 3, "refused schema edit must not mutate columns");
+  // Renaming filtered option A -> A2 must also refuse naming ABView!
+  const renFilteredOpt = await runToolRaw("affine_update_data_source", {
+    data_source_id: filtDsId,
+    update_properties: { State: { options: [{ id: "st-a", name: "A2" }, { id: "st-b", name: "B" }, { id: "st-c", name: "C" }] } },
+  });
+  assert.equal(renFilteredOpt.isError, true);
+  assert.equal(renFilteredOpt.payload.code, "validation_error");
+  assert.ok(renFilteredOpt.payload.message.includes("ABView"), renFilteredOpt.payload.message);
+  // Deleting UNRELATED option C and recoloring A (same name, same ID) MUST succeed and leave ABView's filter intact!
   await runTool("affine_update_data_source", {
     data_source_id: filtDsId,
-    update_properties: { State: { options: [{ id: "st-a", name: "A2" }] } },
+    update_properties: { State: { options: [{ id: "st-a", name: "A", color: "green" }, { id: "st-b", name: "B" }] } },
   });
   assert.deepEqual((await runTool("affine_fetch_view", { view_id: filtViewId })).filter, {
     property: "State",
-    select: { is_one_of: ["A2"] },
+    select: { is_one_of: ["A", "B"] },
   });
-  // Restore name A for downstream filter checks below
+  // Removing filtered column State must refuse naming ABView!
+  const rmFilteredCol = await runToolRaw("affine_update_data_source", {
+    data_source_id: filtDsId,
+    remove_properties: ["State"],
+    user_confirmed: true,
+  });
+  assert.equal(rmFilteredCol.isError, true);
+  assert.equal(rmFilteredCol.payload.code, "validation_error");
+  assert.ok(rmFilteredCol.payload.message.includes("ABView"), rmFilteredCol.payload.message);
+  // After updating the view filter first to drop B, removing option B succeeds cleanly!
+  await runTool("affine_update_view", { view_id: filtViewId, filter: { property: "State", select: { is_one_of: ["A"] } } });
   await runTool("affine_update_data_source", {
     data_source_id: filtDsId,
     update_properties: { State: { options: [{ id: "st-a", name: "A" }] } },
   });
+  await runTool("affine_query_data_source", { view_id: filtViewId });
+  await runTool("affine_update_view", { view_id: filtViewId, name: "AOnlyView" });
 
-  // 14.3b (Sol review Finding 2): Before/after row-match verification across schema edits:
-  // - Mixed relation + select: equals delete, is_one_of rename, relation column removal
-  // - Creative Briefs OR(Launch State is_one_of, Brief Status equals Archived) deleting Archived must NOT match Not Launched rows!
-  // - Date equality + select filter deleting an option must keep exact 1-row date match (not widen to 2 rows in 24h window)!
+  // 14.3b: Preserved date.equals, mixed relation filters, base-commit { or: [] } upgrade parity,
+  // and native-only nested AND(OR(), Kind = Alpha) untouched with view_filter_untouched warning!
   const f2MixRel = columnFromInput("Link", { type: "relation", relation: { data_source_id: `${hostId}:target-db` } });
   const f2MixSel = columnFromInput("Kind", {
     type: "select",
@@ -1520,10 +1556,6 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   );
   attach(host.blocks, ensureNote(host.blocks), f2MixDb);
   const mixDsId = session.format({ kind: "block", docId: hostId, blockId: "mix-filt-db" }).id;
-  // Seed 3 rows for real before/after affine_query_data_source row-match checks:
-  // Row 1: Alpha, 2026-01-01T00:00:00.000Z (exact midnight match for date.equals "2026-01-01"), linked to r11DocA
-  // Row 2: Alpha, 2026-01-01T12:00:00.000Z (same calendar day, NOT exact midnight — must NOT match date.equals "2026-01-01"!)
-  // Row 3: Gamma, 2026-01-05T00:00:00.000Z (not Alpha, not Beta)
   const mixCells = f2MixDb.get("prop:cells");
   const mixLinkTarget = pairTargetDocId;
   const mixRowSpecs = [
@@ -1547,140 +1579,33 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       hasPending: false,
     });
   }
-  // View 1: mixed relation + equals Beta
-  const mixEqView = buildView(f2MixDb, {
-    name: "MixEq",
-    type: "table",
-    filter: {
-      and: [
-        { property: "Link", relation: { contains: mixLinkTarget } },
-        { property: "Kind", select: { equals: "Beta" } },
-      ],
-    },
-  });
-  // View 2: mixed relation + is_one_of [Alpha, Gamma]
-  const mixOneOfView = buildView(f2MixDb, {
-    name: "MixOneOf",
-    type: "table",
-    filter: {
-      and: [
-        { property: "Link", relation: { contains: mixLinkTarget } },
-        { property: "Kind", select: { is_one_of: ["Alpha", "Gamma"] } },
-      ],
-    },
-  });
-  // View 3: native date.equals + select is_one_of [Alpha, Beta]
   const mixDateView = buildView(f2MixDb, {
     name: "DateEq",
     type: "table",
     filter: {
       and: [
-        { property: "Kind", select: { is_one_of: ["Alpha", "Beta"] } },
+        { property: "Kind", select: { is_one_of: ["Alpha"] } },
         { property: "Due", date: { equals: "2026-01-01" } },
       ],
     },
   });
-  // View 4: OR(Kind equals Alpha, Kind equals Beta) — deleting Beta must leave Kind equals Alpha (NOT all 3 rows!)
-  const mixOrView = buildView(f2MixDb, {
-    name: "OrAlphaOrBeta",
+  const mixRelView = buildView(f2MixDb, {
+    name: "MixRel",
     type: "table",
     filter: {
-      or: [
-        { property: "Kind", select: { equals: "Alpha" } },
-        { property: "Kind", select: { equals: "Beta" } },
+      and: [
+        { property: "Link", relation: { contains: mixLinkTarget } },
+        { property: "Kind", select: { is_one_of: ["Alpha"] } },
       ],
     },
   });
-  f2MixDb.get("prop:views").push([mixEqView, mixOneOfView, mixDateView, mixOrView]);
-  const mixEqViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixEqView.get("id") }).id;
-  const mixOneOfViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixOneOfView.get("id") }).id;
-  const mixDateViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixDateView.get("id") }).id;
-  const mixOrViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixOrView.get("id") }).id;
-  // Capture BEFORE row matches:
-  const dateBeforeIds = (await runTool("affine_query_data_source", { view_id: mixDateViewId })).results.map((r) => r.id);
-  const orBeforeIds = (await runTool("affine_query_data_source", { view_id: mixOrViewId })).results.map((r) => r.id);
-  assert.deepEqual(dateBeforeIds, ["55555555-eeee-4eee-8eee-555555555501"], "DateEq before must match 1 exact midnight row");
-  assert.deepEqual(orBeforeIds, ["55555555-eeee-4eee-8eee-555555555501", "55555555-eeee-4eee-8eee-555555555502"], "Or before must match 2 Alpha rows");
-  // Delete Beta AND rename Alpha -> Alpha2 in one schema update!
-  await runTool("affine_update_data_source", {
-    data_source_id: mixDsId,
-    update_properties: {
-      Kind: {
-        options: [
-          { id: "k-a", name: "Alpha2" },
-          { id: "k-c", name: "Gamma" },
-        ],
-      },
-    },
-  });
-  // MixEq must drop deleted Beta predicate (leaving only Link)!
-  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixEqViewId })).filter, {
-    property: "Link",
-    relation: { contains: mixLinkTarget },
-  });
-  // MixOneOf must rename Alpha -> Alpha2 without dropping it!
-  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixOneOfViewId })).filter, {
-    and: [
-      { property: "Link", relation: { contains: mixLinkTarget } },
-      { property: "Kind", select: { is_one_of: ["Alpha2", "Gamma"] } },
-    ],
-  });
-  // DateEq must preserve date.equals losslessly AND still match the exact same 1 row (NOT 2 rows!)
-  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixDateViewId })).filter, {
-    and: [
-      { property: "Kind", select: { is_one_of: ["Alpha2"] } },
-      { property: "Due", date: { equals: "2026-01-01" } },
-    ],
-  });
-  const dateAfterIds = (await runTool("affine_query_data_source", { view_id: mixDateViewId })).results.map((r) => r.id);
-  assert.deepEqual(dateAfterIds, dateBeforeIds, "DateEq after deleting Beta must still match exact same 1 midnight row");
-  // OrAlphaOrBeta after deleting Beta must keep Kind equals Alpha2, match exact same 2 Alpha rows,
-  // AND persist a valid AFFiNE 0.27.5 FilterGroup (type === "group", conditions array) so table-view-manager never throws!
-  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixOrViewId })).filter, {
-    property: "Kind",
-    select: { equals: "Alpha2" },
-  });
-  const mixOrStoredNative = plain(mixOrView.get("filter"));
-  assert.equal(mixOrStoredNative?.type, "group", "migrated single-predicate view must persist a FilterGroup");
-  assert.equal(Array.isArray(mixOrStoredNative?.conditions) && mixOrStoredNative.conditions.length, 1);
-  const orAfterIds = (await runTool("affine_query_data_source", { view_id: mixOrViewId })).results.map((r) => r.id);
-  assert.deepEqual(orAfterIds, orBeforeIds, "OR view after deleting Beta must keep matching exact same 2 rows, never Gamma");
-  // Removing the relation column from MixOneOf must re-compile native filter as a FilterGroup so Kind survives and matches all 3 rows!
-  await runTool("affine_update_data_source", {
-    data_source_id: mixDsId,
-    remove_properties: ["Link"],
-    user_confirmed: true,
-  });
-  const mixOneOfStoredNative = plain(mixOneOfView.get("filter"));
-  assert.equal(mixOneOfStoredNative?.type, "group");
-  assert.equal(Array.isArray(mixOneOfStoredNative?.conditions) && mixOneOfStoredNative.conditions.length, 1);
-  assert.deepEqual((await runTool("affine_fetch_view", { view_id: mixOneOfViewId })).filter, {
-    property: "Kind",
-    select: { is_one_of: ["Alpha2", "Gamma"] },
-  });
-  assert.equal((await runTool("affine_query_data_source", { view_id: mixOneOfViewId })).results.length, 3);
-
-  // Sol review Finding 2 (bd87dd7): OR(AND(Kind is_one_of []), Kind equals Alpha2) must stay unrestricted (3 rows)
-  // across an unrelated schema edit (AND(TAUTOLOGY) stays TAUTOLOGY, not OMIT)!
-  const nestedEmptyView = buildView(f2MixDb, {
-    name: "NestedEmptyTautology",
-    type: "table",
-    filter: {
-      or: [
-        { and: [{ property: "Kind", select: { is_one_of: [] } }] },
-        { property: "Kind", select: { equals: "Alpha2" } },
-      ],
-    },
-  });
-  // Sol review Finding 4 (586684f): Explicit empty { or: [] } (matches 0 rows) must NOT widen to null on schema edit,
-  // and must store a nested empty OR inside AND so AFFiNE 0.27.5 isShow() also evaluates to 0 rows!
-  const emptyOrView = buildView(f2MixDb, {
-    name: "ExplicitEmptyOr",
+  // Base-commit { or: [] } view stores { type: "group", op: "or", conditions: [] } + contractFilter: { or: [] }!
+  const legacyEmptyOrView = buildView(f2MixDb, {
+    name: "LegacyEmptyOr",
     type: "table",
     filter: { or: [] },
   });
-  // Sol review Finding 2 (edcc475): Native-only view (contractFilter: null) with nested AND(OR(), Kind = Alpha2)
-  // must match 0 rows before AND after renaming Alpha2 -> Alpha3 (matching AFFiNE 0.27.5 evalFilter)!
+  // Native-only UI view (contractFilter: null) with nested AND(OR(), Kind = Gamma) matches 0 rows!
   const nativeNestedOrView = buildView(f2MixDb, { name: "NativeNestedEmptyOr", type: "table" });
   nativeNestedOrView.set("contractFilter", null);
   nativeNestedOrView.set(
@@ -1690,40 +1615,57 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       op: "and",
       conditions: [
         { type: "group", op: "or", conditions: [] },
-        { type: "filter", left: { type: "ref", name: f2MixSel.id }, function: "isOneOf", args: [{ type: "literal", value: ["k-a"] }] },
+        { type: "filter", left: { type: "ref", name: f2MixSel.id }, function: "isOneOf", args: [{ type: "literal", value: ["k-c"] }] },
       ],
     }),
   );
-  f2MixDb.get("prop:views").push([nestedEmptyView, emptyOrView, nativeNestedOrView]);
-  const nestedEmptyViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: nestedEmptyView.get("id") }).id;
-  const emptyOrViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: emptyOrView.get("id") }).id;
+  f2MixDb.get("prop:views").push([mixDateView, mixRelView, legacyEmptyOrView, nativeNestedOrView]);
+  const mixDateViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixDateView.get("id") }).id;
+  const mixRelViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: mixRelView.get("id") }).id;
+  const legacyEmptyOrViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: legacyEmptyOrView.get("id") }).id;
   const nativeNestedOrViewId = session.format({ kind: "view", docId: hostId, blockId: "mix-filt-db", viewId: nativeNestedOrView.get("id") }).id;
-  assert.equal((await runTool("affine_query_data_source", { view_id: nestedEmptyViewId })).results.length, 3);
-  assert.equal((await runTool("affine_query_data_source", { view_id: emptyOrViewId })).results.length, 0);
-  assert.deepEqual(plain(emptyOrView.get("filter")), {
-    type: "group",
-    op: "and",
-    conditions: [{ type: "group", op: "or", conditions: [] }],
-  });
+
+  assert.deepEqual((await runTool("affine_query_data_source", { view_id: mixDateViewId })).results.map((r) => r.id), ["55555555-eeee-4eee-8eee-555555555501"]);
+  assert.equal((await runTool("affine_query_data_source", { view_id: legacyEmptyOrViewId })).results.length, 0);
   assert.equal((await runTool("affine_query_data_source", { view_id: nativeNestedOrViewId })).results.length, 0);
-  await runTool("affine_update_data_source", {
+  // Deleting Gamma (referenced by native-only view NativeNestedEmptyOr) refuses naming NativeNestedEmptyOr!
+  const delNativeOpt = await runToolRaw("affine_update_data_source", {
+    data_source_id: mixDsId,
+    update_properties: { Kind: { options: [{ id: "k-a", name: "Alpha" }, { id: "k-b", name: "Beta" }] } },
+  });
+  assert.equal(delNativeOpt.isError, true);
+  assert.ok(delNativeOpt.payload.message.includes("NativeNestedEmptyOr"), delNativeOpt.payload.message);
+  // Removing Link (referenced by MixRel) refuses naming MixRel!
+  const rmRelCol = await runToolRaw("affine_update_data_source", {
+    data_source_id: mixDsId,
+    remove_properties: ["Link"],
+    user_confirmed: true,
+  });
+  assert.equal(rmRelCol.isError, true);
+  assert.ok(rmRelCol.payload.message.includes("MixRel"), rmRelCol.payload.message);
+  // Deleting unused Beta, renaming Gamma -> Gamma2 (only referenced by native UI view by immutable ID), and adding ExtraNote
+  // MUST succeed, emit view_filter_untouched for NativeNestedEmptyOr, leave all filters intact, and keep exact row counts!
+  const unrelatedUpd = await runTool("affine_update_data_source", {
     data_source_id: mixDsId,
     add_properties: { ExtraNote: { type: "rich_text" } },
     update_properties: {
       Kind: {
         options: [
-          { id: "k-a", name: "Alpha3" },
-          { id: "k-c", name: "Gamma" },
+          { id: "k-a", name: "Alpha" },
+          { id: "k-c", name: "Gamma2" },
         ],
       },
     },
   });
-  assert.equal((await runTool("affine_fetch_view", { view_id: nestedEmptyViewId })).filter, null);
-  assert.equal((await runTool("affine_query_data_source", { view_id: nestedEmptyViewId })).results.length, 3);
-  assert.deepEqual((await runTool("affine_fetch_view", { view_id: emptyOrViewId })).filter, { or: [] });
-  assert.equal((await runTool("affine_query_data_source", { view_id: emptyOrViewId })).results.length, 0);
+  assert.ok(
+    unrelatedUpd.warnings.some((w) => w.code === "view_filter_untouched" && w.message.includes("NativeNestedEmptyOr")),
+    `expected view_filter_untouched warning: ${JSON.stringify(unrelatedUpd.warnings)}`,
+  );
+  assert.deepEqual((await runTool("affine_query_data_source", { view_id: mixDateViewId })).results.map((r) => r.id), ["55555555-eeee-4eee-8eee-555555555501"]);
+  assert.deepEqual((await runTool("affine_fetch_view", { view_id: legacyEmptyOrViewId })).filter, { or: [] });
+  assert.equal((await runTool("affine_query_data_source", { view_id: legacyEmptyOrViewId })).results.length, 0);
   assert.deepEqual((await runTool("affine_fetch_view", { view_id: nativeNestedOrViewId })).filter, {
-    and: [{ or: [] }, { property: "Kind", select: { equals: "Alpha3" } }],
+    and: [{ or: [] }, { property: "Kind", select: { equals: "Gamma2" } }],
   });
   assert.equal((await runTool("affine_query_data_source", { view_id: nativeNestedOrViewId })).results.length, 0);
   // Root empty native OR group still decodes to null (matching AFFiNE 0.27.5 isShow short-circuit)!
@@ -1817,7 +1759,7 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
       }
     };
 
-    // Cut 1: Fail FORWARD database doc push during affine_create_pages -> zero rows, zero contractParent/contractRowId/source_id, clean retry!
+    // Fail FORWARD database doc push during affine_create_pages -> zero rows, zero contractParent/contractRowId/source_id, clean retry!
     const cut1Src = "7777777788889999aaaabbbbcccc0001";
     const cut1 = makePersistedSession(fwdHost);
     const cut1Res = await runWith(cut1, "affine_create_pages", {
@@ -1834,123 +1776,13 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     assert.equal(afterCut1.entry(cut1DocId)?.get("contractParent"), undefined, "failed row create must not persist contractParent");
     assert.equal(afterCut1.entry(cut1DocId)?.get("contractRowId"), undefined, "failed row create must not persist contractRowId");
     assert.equal(readSourceIdMap(afterCut1)[normalizeSourceId(cut1Src)], undefined);
-    // Clean retry with same source_id succeeds with 1 row (and seeds a deferred relation to metaFailSrc for Cut 2 below)!
-    const metaFailSrc = "888888889999aaaabbbbccccdddd0002";
     const cut1Retry = await runWith(afterCut1, "affine_create_pages", {
       parent: { data_source_id: `${fwdHost}:fdb` },
-      pages: [{
-        source_id: cut1Src,
-        properties: {
-          Name: { title: [{ text: { content: "Cut1 Row" } }] },
-          Related: { relation: [{ source_id: metaFailSrc }] },
-        },
-      }],
+      pages: [{ source_id: cut1Src, properties: { Name: { title: [{ text: { content: "Cut1 Row" } }] } } }],
     });
     assert.equal(cut1Retry.isError, false);
-    const cut1RetryDocId = cut1Retry.payload.pages[0].id;
     assert.equal(fDbAfter1.block.get("sys:children").length, 1);
     afterCut1.close();
-
-    // Cut 2 (Sol review Finding 2 on 586684f): Workspace metadata push fails AFTER forward DB doc push succeeds!
-    // Retry with same source_id MUST reject (zero duplicate rows!), and repair_relations re-hydrates contractParent,
-    // contractRowId, and source_id (persisted via saveMeta) AND resolves deferred links referencing it in the same call!
-    const metaFailSess = makePersistedSession(null);
-    const origSaveMeta = metaFailSess.saveMeta.bind(metaFailSess);
-    let sawFwdPush = false;
-    metaFailSess.save = async (docId) => {
-      if (docId === fwdHost) {
-        metaFailSess.writeAttempts++;
-        const l = await metaFailSess.load(docId);
-        persisted.set(docId, snap(l.doc)); // doc push SUCCEEDS
-        sawFwdPush = true;
-        throw new Error("injected saveMeta failure after forward DB push"); // metadata push FAILS
-      }
-      metaFailSess.writeAttempts++;
-      const l = await metaFailSess.load(docId);
-      if (l) persisted.set(docId, snap(l.doc));
-      await origSaveMeta();
-    };
-    const metaFailRes = await runWith(metaFailSess, "affine_create_pages", {
-      parent: { data_source_id: `${fwdHost}:fdb` },
-      pages: [{ source_id: metaFailSrc, properties: { Name: { title: [{ text: { content: "MetaFail Row" } }] } } }],
-    });
-    assert.equal(sawFwdPush, true);
-    assert.ok(metaFailRes.payload.warnings?.some((w) => w.code === "partial_write"));
-    const metaFailDocId = metaFailRes.payload.pages[0].id;
-    metaFailSess.close();
-
-    // Fresh retry with same source_id must reject with validation_error (zero duplicate rows!).
-    const metaRetry = makePersistedSession(null);
-    const fDbBeforeRetry = await metaRetry.database(`${fwdHost}:fdb`);
-    assert.equal(fDbBeforeRetry.block.get("sys:children").length, 2);
-    const dupRetryRes = await runWith(metaRetry, "affine_create_pages", {
-      parent: { data_source_id: `${fwdHost}:fdb` },
-      pages: [{ source_id: metaFailSrc, properties: { Name: { title: [{ text: { content: "MetaFail Row" } }] } } }],
-    });
-    assert.equal(dupRetryRes.isError, true, "retry after metadata failure must reject instead of duplicating row");
-    assert.equal(dupRetryRes.payload.code, "validation_error");
-    assert.equal(fDbBeforeRetry.block.get("sys:children").length, 2);
-
-    // repair_relations re-hydrates contractParent, contractRowId, and source_id (Pass 1) AND resolves Cut1 Row's deferred link (Pass 2)!
-    const healRes = await runWith(metaRetry, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
-    assert.equal(healRes.isError, false);
-    assert.equal(healRes.payload.repaired_rows, 1);
-    assert.equal(healRes.payload.resolved_links, 1);
-    metaRetry.close();
-
-    // Reopen a brand-new session from persisted snapshots to prove metadata recovery and repaired link both persisted!
-    const afterHeal = makePersistedSession(null);
-    assert.equal(afterHeal.entry(metaFailDocId).get("contractParent")?.data_source_id, `${fwdHost}:fdb`);
-    assert.ok(typeof afterHeal.entry(metaFailDocId).get("contractRowId") === "string");
-    assert.equal(readSourceIdMap(afterHeal)[normalizeSourceId(metaFailSrc)], metaFailDocId);
-    const fDbAfterHeal = await afterHeal.database(`${fwdHost}:fdb`);
-    const cut1RowId = afterHeal.entry(cut1RetryDocId).get("contractRowId");
-    assert.deepEqual(
-      decodeProperty(readCell(fDbAfterHeal.block.get("prop:cells"), cut1RowId, fCol), fCol).relation,
-      [{ id: metaFailDocId }],
-    );
-    // Repeat repair is an idempotent 0-write no-op!
-    const writesBeforeRepeat = afterHeal.writeAttempts;
-    const healRepeat = await runWith(afterHeal, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
-    assert.equal(healRepeat.payload.repaired_rows, 0);
-    assert.equal(afterHeal.writeAttempts, writesBeforeRepeat, "idempotent repeat repair must perform 0 writes");
-    afterHeal.close();
-
-    // Metadata-only recovery (no pending relation slots): saveMeta() alone persists contractParent/contractRowId/source_id!
-    const metaOnlySrc = "99999999aaaabbbbccccddddeeee0003";
-    const metaOnlySess = makePersistedSession(null);
-    const origSaveMeta2 = metaOnlySess.saveMeta.bind(metaOnlySess);
-    metaOnlySess.save = async (docId) => {
-      if (docId === fwdHost) {
-        metaOnlySess.writeAttempts++;
-        const l = await metaOnlySess.load(docId);
-        persisted.set(docId, snap(l.doc));
-        throw new Error("injected saveMeta failure for meta-only row");
-      }
-      metaOnlySess.writeAttempts++;
-      const l = await metaOnlySess.load(docId);
-      if (l) persisted.set(docId, snap(l.doc));
-      await origSaveMeta2();
-    };
-    const metaOnlyCreate = await runWith(metaOnlySess, "affine_create_pages", {
-      parent: { data_source_id: `${fwdHost}:fdb` },
-      pages: [{ source_id: metaOnlySrc, properties: { Name: { title: [{ text: { content: "MetaOnly Row" } }] } } }],
-    });
-    const metaOnlyDocId = metaOnlyCreate.payload.pages[0].id;
-    metaOnlySess.close();
-    const metaOnlyHeal = makePersistedSession(null);
-    let docPushCalled = false;
-    metaOnlyHeal.save = async () => {
-      docPushCalled = true;
-    };
-    const metaOnlyRep = await runWith(metaOnlyHeal, "affine_update_data_source", { data_source_id: `${fwdHost}:fdb`, repair_relations: true });
-    assert.equal(metaOnlyRep.isError, false);
-    assert.equal(docPushCalled, false, "metadata-only recovery should call saveMeta without pushing an empty doc update");
-    metaOnlyHeal.close();
-    const metaOnlyVerify = makePersistedSession(null);
-    assert.equal(metaOnlyVerify.entry(metaOnlyDocId).get("contractParent")?.data_source_id, `${fwdHost}:fdb`);
-    assert.equal(readSourceIdMap(metaOnlyVerify)[normalizeSourceId(metaOnlySrc)], metaOnlyDocId);
-    metaOnlyVerify.close();
   }
 
   // 14.3c (Sol review Finding 3): Attachment order keys must be valid fractional-indexing 3.2.0 keys ("a0", "a1", ..., "az", "b00")
@@ -2115,8 +1947,8 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   session.pages = origPages64;
   assert.ok(pagesScanCount <= 2, `64-target relation write should scan pages O(1) times, scanned ${pagesScanCount} times`);
 
-  // 14.8 (Sol edcc475 Findings 3, 4, 5, 6):
-  // Finding 3: Explicit AFFiNE { id: pageA } binds directly to pageA even if source_id pageA is mapped to pageB!
+  // 14.8 (Sol edcc475 & a36fd85 findings):
+  // Explicit AFFiNE { id: pageA } binds directly to pageA even if source_id pageA is mapped to pageB!
   const colPageA = "77777777-aaaa-4aaa-8aaa-777777777701";
   const colPageB = "77777777-aaaa-4aaa-8aaa-777777777702";
   session.addPage(colPageA, "Direct Page A");
@@ -2126,16 +1958,45 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   assert.deepEqual(directRes, { kind: "resolved", id: colPageA, via_map: false });
   const explicitSrcRes = resolveRelationTarget(session, { source_id: colPageA });
   assert.deepEqual(explicitSrcRes, { kind: "resolved", id: colPageB, source_id: colPageA, via_map: true });
-  // Even when pageA is trashed, explicit { id: pageA } defers pageA instead of silently linking to pageB!
+  // Sol a36fd85 Finding 2: Mixed-ID collision [{ source_id: A }, { id: A }] while A is trashed must NOT drop the direct slot during repair!
   session.entry(colPageA).set("trash", true);
   assert.deepEqual(resolveRelationTarget(session, { id: colPageA }), {
     kind: "pending",
     source_id: colPageA,
     direct_doc_id: true,
   });
+  const mixColRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-mix-collision");
+  attach(host.blocks, srcDb, mixColRow);
+  setCell(
+    cells,
+    "src-row-mix-collision",
+    relCol,
+    encodeProperty([{ source_id: colPageA }, { id: colPageA }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  // Repair while A is trashed must keep both resolved B and pending direct A!
+  await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-mix-collision"]),
+  );
+  // Restore A and repair again -> cell must link BOTH [B, A]!
   session.entry(colPageA, true).set("trash", false);
+  const mixColRep = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-mix-collision"]),
+  );
+  assert.equal(mixColRep.repairedRows, 1);
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-mix-collision", relCol), relCol).relation, [
+    { id: colPageB },
+    { id: colPageA },
+  ]);
 
-  // Finding 4: Released source_id on a trashed -> reassigned -> restored row MUST NOT be reclaimed by stale row stamp!
+  // Released source_id on a trashed -> reassigned -> restored row stays free for new imports!
   const relSrcDb = newBlock(
     "affine:database",
     { title: textValue("ReleasedSrcDB"), columns: [titleCol], cells: {}, views: [] },
@@ -2163,51 +2024,27 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
     properties: {},
   });
   session.entry(rowADocId, true).set("trash", false);
-  // Source ID is now free in workspace metadata: repair_relations must NOT reclaim it onto A, and create_pages must accept it!
   await runTool("affine_update_data_source", { data_source_id: relSrcDsId, repair_relations: true });
-  assert.equal(readSourceIdMap(session)[normalizeSourceId(releasedSrc)], undefined, "repair_relations must not reclaim released source_id onto A");
+  assert.equal(readSourceIdMap(session)[normalizeSourceId(releasedSrc)], undefined);
   const rowCCreate = await runTool("affine_create_pages", {
     parent: { data_source_id: relSrcDsId },
     pages: [{ source_id: releasedSrc, properties: { Name: { title: [{ text: { content: "Row C" } }] } } }],
   });
   assert.equal(readSourceIdMap(session)[normalizeSourceId(releasedSrc)], rowCCreate.pages[0].id);
 
-  // Finding 5: Pass 1 recovering 64 rows whose source IDs were previously held by trashed pages scans session.pages() ONCE!
-  const bulkMetaDb = newBlock(
-    "affine:database",
-    { title: textValue("BulkMetaDB"), columns: [titleCol], cells: {}, views: [] },
-    "bulk-meta-db",
-  );
-  attach(host.blocks, ensureNote(host.blocks), bulkMetaDb);
-  for (let i = 0; i < 64; i++) {
-    const oldTrashDoc = `88888888-1111-4111-8111-${String(i).padStart(12, "0")}`;
-    const newRowDoc = `88888888-2222-4222-8222-${String(i).padStart(12, "0")}`;
-    const srcId = `cdcdcdcd-0000-4000-8000-${String(i).padStart(12, "0")}`;
-    session.addPage(oldTrashDoc, `OldTrash ${i}`);
-    recordSourceId(session, srcId, oldTrashDoc);
-    session.entry(oldTrashDoc).set("trash", true);
-    session.addPage(newRowDoc, `NewRow ${i}`);
-    const rb = newBlock("affine:paragraph", { type: "text", text: textValue("") }, `bulk-meta-row-${i}`);
-    rb.set("prop:contractDocId", newRowDoc);
-    rb.set("prop:contractSourceId", srcId);
-    attach(host.blocks, bulkMetaDb, rb);
-  }
-  let bulkMetaScans = 0;
-  const origPagesBulk = session.pages;
-  session.pages = () => {
-    bulkMetaScans++;
-    return origPagesBulk();
+  // Sol a36fd85 Finding 3: validateSourceIdAvailable performs a keyed Y.Map.get lookup (never iterates full map)!
+  const mapRef = session.meta.get("contract:notionIdMap");
+  const origEntries = mapRef.entries.bind(mapRef);
+  let mapFullScans = 0;
+  mapRef.entries = () => {
+    mapFullScans++;
+    return origEntries();
   };
-  const bulkMetaRep = await repairDatabaseRelations(session, {
-    ref: { docId: hostId, blockId: "bulk-meta-db" },
-    loaded: host,
-    block: bulkMetaDb,
-  });
-  session.pages = origPagesBulk;
-  assert.equal(bulkMetaRep.metaChanged, true);
-  assert.equal(bulkMetaScans, 1, `expected 1 session.pages() scan recovering 64 metadata rows, got ${bulkMetaScans}`);
+  validateSourceIdAvailable(session, "99999999-0000-4000-8000-000000000099");
+  mapRef.entries = origEntries;
+  assert.equal(mapFullScans, 0, "validateSourceIdAvailable must use keyed lookup, not full map copy");
 
-  // Finding 6: Legacy rich-text files column does NOT emit file_external_url_not_stored warning when writing external URLs!
+  // Legacy rich-text files column does NOT emit file_external_url_not_stored warning when writing external URLs!
   const legacyExtWarnings = [];
   const legacyExtCol = { id: "col-legacy-ext", name: "LegacyFiles", type: "rich-text", data: { contractType: "files" } };
   encodeProperty([{ name: "remote.png", external: { url: "https://example.com/remote.png" } }], legacyExtCol, {

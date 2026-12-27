@@ -23,7 +23,7 @@ import {
 } from "./properties.js";
 import { invalid, type Warning } from "./errors.js";
 import { droppedState, nativeSnapshot } from "./nativeState.js";
-import { normalizeSourceId, recordSourceId, warnDualRelationNotSynced } from "./relations.js";
+import { recordSourceId, warnDualRelationNotSynced } from "./relations.js";
 import { isDeepStrictEqual as same } from "node:util";
 export function readCell(cells: Y.Map<any>, rowId: string, column: Column) {
   const row = cells?.get(rowId),
@@ -114,7 +114,6 @@ export async function linkRow(
     { insert: " ", attributes: { reference: { type: "LinkedPage", pageId: docId } } },
   ]);
   row.set("prop:contractDocId", docId);
-  if (sourceId !== undefined) row.set("prop:contractSourceId", normalizeSourceId(sourceId));
   const cells = block.get("prop:cells") as Y.Map<any>;
   const uniqueNumber = Number(block.get("prop:contractUniqueCounter") ?? 0) + 1;
   block.set("prop:contractUniqueCounter", uniqueNumber);

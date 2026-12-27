@@ -95,6 +95,20 @@ export function readSourceIdMap(session: ContractSession): Record<string, string
   return {};
 }
 
+function lookupSourceIdOwner(session: ContractSession, normalized: string): string | undefined {
+  const raw = session.meta.get(sourceIdMapKey);
+  if (!raw) return undefined;
+  if (raw instanceof Y.Map) {
+    const value = raw.get(normalized);
+    return typeof value === "string" ? value : undefined;
+  }
+  if (typeof raw === "object") {
+    const value = (raw as Record<string, unknown>)[normalized];
+    return typeof value === "string" ? value : undefined;
+  }
+  return undefined;
+}
+
 /** Validates that a source_id is not already mapped to a different active page before any mutation occurs. */
 export function validateSourceIdAvailable(
   session: ContractSession,
@@ -103,7 +117,7 @@ export function validateSourceIdAvailable(
   activePagesCache?: Map<string, Y.Map<any>>,
 ): string {
   const normalized = normalizeSourceId(sourceId);
-  const existingDocId = readSourceIdMap(session)[normalized];
+  const existingDocId = lookupSourceIdOwner(session, normalized);
   if (existingDocId && existingDocId !== allowedDocId) {
     const activePages = activePagesCache ?? activePageMap(session);
     if (activePages.has(existingDocId)) {
@@ -275,17 +289,23 @@ export function warnDualRelationNotSynced(column: Column, warnings: Warning[]) {
 
 export function dedupeSlots(slots: RelationSlot[]): RelationSlot[] {
   const seenResolved = new Set<string>();
-  const seenPending = new Set<string>();
+  const seenPendingSource = new Set<string>();
+  const seenPendingDirect = new Set<string>();
   const out: RelationSlot[] = [];
   for (const slot of slots) {
     if (slot.kind === "resolved") {
       if (seenResolved.has(slot.id)) continue;
       seenResolved.add(slot.id);
-      if (slot.source_id) seenPending.add(slot.source_id);
+      if (slot.direct_doc_id) seenPendingDirect.add(slot.id);
+      else if (slot.source_id) seenPendingSource.add(slot.source_id);
+      out.push(slot);
+    } else if (slot.direct_doc_id) {
+      if (seenPendingDirect.has(slot.source_id)) continue;
+      seenPendingDirect.add(slot.source_id);
       out.push(slot);
     } else {
-      if (seenPending.has(slot.source_id)) continue;
-      seenPending.add(slot.source_id);
+      if (seenPendingSource.has(slot.source_id)) continue;
+      seenPendingSource.add(slot.source_id);
       out.push(slot);
     }
   }
@@ -382,46 +402,9 @@ export async function repairDatabaseRelations(
   const fullMap = readSourceIdMap(session);
   const warnings: Warning[] = [];
   let docChanged = false;
-  let metaChanged = false;
   let repairedRows = 0;
   let resolvedLinks = 0;
   const remainingMissing: Array<{ row_id: string; property: string; source_id: string }> = [];
-
-  const dbFormattedId = session.format({ kind: "block", docId: db.ref.docId, blockId: db.ref.blockId }).id;
-  const rowIds = children(db.block);
-
-  // Pass 1: re-hydrate missing workspace metadata if a prior database doc push succeeded before its metadata push failed.
-  for (const rowId of rowIds) {
-    if (onlyRowIds && !onlyRowIds.has(rowId)) continue;
-    const rowBlock = db.loaded.blocks.get(rowId);
-    const rowDocId = rowBlock?.get("prop:contractDocId");
-    if (typeof rowDocId !== "string") continue;
-    const rowEntry = pagesById.get(rowDocId);
-    if (!rowEntry || pageIsTrashed(rowEntry)) continue;
-    const curParent = rowEntry.get("contractParent");
-    if (curParent !== undefined && curParent?.data_source_id !== dbFormattedId) continue;
-    const missingRowMeta = curParent === undefined || rowEntry.get("contractRowId") === undefined;
-    if (!missingRowMeta) continue;
-    let restored = false;
-    if (curParent === undefined) {
-      rowEntry.set("contractParent", { data_source_id: dbFormattedId });
-      restored = true;
-    }
-    if (rowEntry.get("contractRowId") === undefined) {
-      rowEntry.set("contractRowId", rowId);
-      restored = true;
-    }
-    const rowSourceId = rowBlock?.get("prop:contractSourceId");
-    if (typeof rowSourceId === "string" && rowEntry.get(sourceIdProp) === undefined) {
-      const existingOwner = fullMap[rowSourceId];
-      if (!existingOwner || existingOwner === rowDocId || !activePages.has(existingOwner)) {
-        recordSourceId(session, rowSourceId, rowDocId, { activePages, byId: pagesById });
-        fullMap[rowSourceId] = rowDocId;
-        restored = true;
-      }
-    }
-    if (restored) metaChanged = true;
-  }
 
   const resolveCache: RelationResolveCache = { activePages, allPageIds: new Set(pagesById.keys()), sourceMap: fullMap };
 
@@ -435,8 +418,7 @@ export async function repairDatabaseRelations(
     return true;
   };
 
-  // Pass 2: resolve deferred links and defer trashed targets strictly within this database's own cells.
-  for (const rowId of rowIds) {
+  for (const rowId of children(db.block)) {
     if (onlyRowIds && !onlyRowIds.has(rowId)) continue;
     const rowBlock = db.loaded.blocks.get(rowId);
     const rowDocId = rowBlock?.get("prop:contractDocId");
@@ -522,5 +504,5 @@ export async function repairDatabaseRelations(
     }
     if (rowChanged) repairedRows++;
   }
-  return { repairedRows, resolvedLinks, remainingMissing, docChanged, metaChanged, warnings };
+  return { repairedRows, resolvedLinks, remainingMissing, docChanged, warnings };
 }

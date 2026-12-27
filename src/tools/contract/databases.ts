@@ -8,7 +8,13 @@ import { columnFromInput, columnsOf, schemaOf, validateColumns, yValue } from ".
 import { columnType, optionsFor, plain, propertyCodecs, type Column } from "../../contract/properties.js";
 import { trashDatabase, readCell, rowProperties, rowDocId, promoteTitleRows } from "../../contract/database.js";
 import { repairDatabaseRelations } from "../../contract/relations.js";
-import { asNativeFilterGroup, compileFilter, compileSorts, migrateContractFilter, pruneNativeFilter } from "../../contract/filters.js";
+import {
+  asNativeFilterGroup,
+  collectFilterReferences,
+  collectNativeFilterReferences,
+  compileFilter,
+  compileSorts,
+} from "../../contract/filters.js";
 import {
   buildView,
   viewResult,
@@ -171,6 +177,92 @@ export function registerDatabaseTools(context: ContractContext) {
         columns.splice(i, 1);
       }
       validateColumns(columns, old.some((c) => columnType(c) === "title"));
+      // Refuse removing or renaming any column or option referenced by a saved view filter instead of
+      // rewriting filters; leave native filters not written by this tool untouched with a warning.
+      const removedCols = old.filter((prev) => !columns.some((next) => next.id === prev.id));
+      const renamedOrRetypedCols = old
+        .map((prev) => ({ prev, next: columns.find((next) => next.id === prev.id) }))
+        .filter((pair): pair is { prev: Column; next: Column } =>
+          Boolean(pair.next && (pair.prev.name !== pair.next.name || columnType(pair.prev) !== columnType(pair.next))),
+        );
+      const removedOptsByCol: Array<{ col: Column; opt: { id: string; name: string } }> = [];
+      const renamedOptsByCol: Array<{ col: Column; prevOpt: { id: string; name: string }; nextOpt: { id: string; name: string } }> = [];
+      for (const prev of old) {
+        const next = columns.find((c) => c.id === prev.id);
+        if (!next) continue;
+        const prevOpts = optionsFor(prev);
+        const nextOpts = optionsFor(next);
+        for (const prevOpt of prevOpts) {
+          const nextOpt = nextOpts.find((o) => o.id === prevOpt.id);
+          if (!nextOpt) removedOptsByCol.push({ col: prev, opt: prevOpt });
+          else if (nextOpt.name !== prevOpt.name) renamedOptsByCol.push({ col: prev, prevOpt, nextOpt });
+        }
+      }
+      const schemaPropsChanged = Boolean(a.add_properties || a.update_properties || a.remove_properties);
+      const untouchedFilterWarnings: Warning[] = [];
+      for (const view of (block.get("prop:views") as Y.Array<any>).toArray()) {
+        if (!(view instanceof Y.Map)) continue;
+        const viewName = String(view.get("name") ?? view.get("id") ?? "unnamed view");
+        const rawFilter = plain(view.get("filter"));
+        const rawContractFilter = plain(view.get("contractFilter"));
+        let contractFilterActive = false;
+        if (rawContractFilter != null) {
+          try {
+            const prevNative = compileFilter(rawContractFilter, old).native();
+            contractFilterActive = same(rawFilter, asNativeFilterGroup(prevNative)) || same(rawFilter, prevNative);
+          } catch {
+            contractFilterActive = false;
+          }
+        }
+        if (contractFilterActive) {
+          const refs = collectFilterReferences(rawContractFilter, old);
+          for (const col of removedCols) {
+            if (refs.colIds.has(col.id)) {
+              invalid(`Cannot remove property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          for (const { prev, next } of renamedOrRetypedCols) {
+            if (refs.colIds.has(prev.id)) {
+              const verb = prev.name !== next.name ? "rename" : "change the type of";
+              invalid(`Cannot ${verb} property "${prev.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          for (const { col, opt } of removedOptsByCol) {
+            if (refs.optIdsByCol.get(col.id)?.has(opt.id)) {
+              invalid(`Cannot remove option "${opt.name}" from property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          for (const { col, prevOpt } of renamedOptsByCol) {
+            if (refs.optIdsByCol.get(col.id)?.has(prevOpt.id)) {
+              invalid(`Cannot rename option "${prevOpt.name}" of property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+        } else if (rawFilter) {
+          const nativeRefs = collectNativeFilterReferences(rawFilter);
+          for (const col of removedCols) {
+            if (nativeRefs.colIds.has(col.id)) {
+              invalid(`Cannot remove property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          for (const { prev, next } of renamedOrRetypedCols) {
+            if (columnType(prev) !== columnType(next) && nativeRefs.colIds.has(prev.id)) {
+              invalid(`Cannot change the type of property "${prev.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          for (const { col, opt } of removedOptsByCol) {
+            if (nativeRefs.optIdsByCol.get(col.id)?.has(opt.id)) {
+              invalid(`Cannot remove option "${opt.name}" from property "${col.name}" because saved view "${viewName}" filters on it. Update the view filter first.`);
+            }
+          }
+          if (schemaPropsChanged && nativeRefs.hasConditions) {
+            untouchedFilterWarnings.push({
+              code: "view_filter_untouched",
+              message: `Saved view "${viewName}" has a filter not written by this tool; left untouched during schema update.`,
+            });
+          }
+        }
+      }
+      warnings.push(...untouchedFilterWarnings);
       const raw = block.get("prop:columns") as Y.Array<any>;
       for (let i = raw.length - 1; i >= 0; i--) {
         const previous = plain(raw.get(i)),
@@ -234,37 +326,6 @@ export function registerDatabaseTools(context: ContractContext) {
             }
           }
         }
-        // Migrate saved view filters across option renames/deletions and column renames/removals while preserving
-        // lossless contract predicates (date.equals, mixed relation filters) and native AFFiNE UI edits.
-        const rawFilter = plain(view.get("filter"));
-        const rawContractFilter = plain(view.get("contractFilter"));
-        let contractFilterActive = false;
-        if (rawContractFilter != null) {
-          try {
-            const prevNative = compileFilter(rawContractFilter, old).native();
-            contractFilterActive = same(rawFilter, asNativeFilterGroup(prevNative)) || same(rawFilter, prevNative);
-          } catch {
-            contractFilterActive = false;
-          }
-        }
-        if (contractFilterActive) {
-          const nextContract = migrateContractFilter(rawContractFilter, old, columns);
-          const nextNative = nextContract
-            ? asNativeFilterGroup(compileFilter(nextContract, columns).native())
-            : { type: "group", op: "and", conditions: [] };
-          if (!same(nextContract, rawContractFilter)) {
-            view.set("contractFilter", nextContract ? yValue(nextContract) : null);
-          }
-          if (!same(nextNative, rawFilter)) {
-            view.set("filter", yValue(nextNative));
-          }
-        } else if (rawFilter) {
-          const prunedFilter = pruneNativeFilter(rawFilter, columns);
-          if (!same(prunedFilter, rawFilter)) {
-            view.set("filter", yValue(prunedFilter));
-            if (rawContractFilter != null) view.set("contractFilter", null);
-          }
-        }
         const rawSort = plain(view.get("sort"));
         if (Array.isArray(rawSort?.sortBy)) {
           const validColIds = new Set(columns.map((c) => c.id));
@@ -288,7 +349,6 @@ export function registerDatabaseTools(context: ContractContext) {
         a.title !== undefined || a.add_properties || a.update_properties || a.remove_properties || promoted,
       );
       let docChanged = schemaTouched || !a.repair_relations;
-      let metaChanged = false;
       let repairStats:
         | { repaired_rows: number; resolved_links: number; remaining_missing: Array<{ row_id: string; property: string; source_id: string }> }
         | undefined;
@@ -296,7 +356,6 @@ export function registerDatabaseTools(context: ContractContext) {
         const rep = await repairDatabaseRelations(s, db);
         warnings.push(...rep.warnings);
         if (rep.docChanged) docChanged = true;
-        if (rep.metaChanged) metaChanged = true;
         repairStats = {
           repaired_rows: rep.repairedRows,
           resolved_links: rep.resolvedLinks,
@@ -304,7 +363,6 @@ export function registerDatabaseTools(context: ContractContext) {
         };
       }
       if (docChanged) await s.save(ref.docId);
-      else if (metaChanged) await s.saveMeta();
       return {
         data_source_id: s.format({ ...ref, kind: "block" }).id,
         properties: schemaOf(block),
