@@ -4,7 +4,7 @@ This directory is the maintained source for verifying the affine_* tools the way
 
 ## Baseline preconditions
 
-- A disposable AFFiNE 0.27.4 stack runs on a loopback port, and its private env file is in `AFFINE_ENV_FILE`.
+- A disposable AFFiNE 0.27.5 stack runs on a loopback port (with `tests/configure-test-instance.mjs` applied), and its private env file is in `AFFINE_ENV_FILE`.
 - `verify.sh doctor` prints only `OK` lines for that stack and the build under test.
 - HEAD is the candidate SHA, with no tracked changes.
 - Never drive a stack this run did not start or was not told to reuse.

@@ -8,7 +8,7 @@ An agent uploads a local file with a multipart POST to a server-issued URL, embe
 - `C25-create_file_upload` returns an upload URL that accepts the POST.
 - `C26-create_attachment` creates an attachment from `text_content`.
 - `C27-get_file_content` returns the text as text, and the PNG as base64 of the exact uploaded bytes.
-- `C28-get_file_download_urls` resolves known references and lists unknown ones in `unresolved`.
+- `C28-get_file_download_urls` embeds the uploaded PNG on a page, resolves the attached reference to a usable download URL, and lists unknown references in `unresolved`.
 
 ## How to get to it (user POV)
 
@@ -28,3 +28,4 @@ Preconditions:
 
 - In stdio mode, the upload URL is a loopback listener inside the MCP server process. It dies with that server.
 - Upload header values are redacted in receipts.
+- AFFiNE 0.27.5 enforces source-scoped blob downloads (`/blobs/v1/:key?sourceType=currentDoc&docId=...` discovered via `/readable-blob-manifest/v1`). An unattached upload has no usable AFFiNE HTTP download URL and stays in `unresolved` until embedded in a readable page.
