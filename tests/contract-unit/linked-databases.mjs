@@ -588,6 +588,169 @@ assert.throws(() => normalizeSourceId("   "), (e) => e.code === "validation_erro
   );
   assert.equal(nativeRep.repairedRows, 1);
   assert.deepEqual(decodeProperty(readCell(cells, "native-ui-row", relCol), relCol).relation, [{ id: docLate }]);
+
+  // 6. Regressions for re-review findings (B1 native clear, M1 native-edit unlink, M6 fully resolved + trashed DB, M7 people, m2 create validation & summary, explicit source_id)
+  const {
+    validateSourceIdAvailable,
+    previousRelationIdsForDualSync,
+  } = await import("../../dist/contract/relations.js");
+  const { trashKey } = await import("../../dist/contract/keys.js");
+
+  // B1 (native reverse clear): clearing a resolved reverse cell in AFFiNE UI must NOT be undone by re-syncing forward!
+  const docClearTarget = "99999999-9999-4999-8999-999999999901";
+  const docClearSrc = "99999999-9999-4999-8999-999999999902";
+  session.addPage(docClearTarget, "Clear Target");
+  session.addPage(docClearSrc, "Clear Source");
+  const clearTRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-clear");
+  clearTRow.set("prop:contractDocId", docClearTarget);
+  attach(host.blocks, targetDb, clearTRow);
+  session.entry(docClearTarget).set("contractParent", { data_source_id: `${hostId}:target-db` });
+  session.entry(docClearTarget).set("contractRowId", "target-row-clear");
+  // Initial dual sync writes docClearSrc into reverse cell
+  await syncDualRelationTargets(session, relCol, docClearSrc, [], [docClearTarget], dirtyDocs, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-clear", backCol), backCol).relation, [{ id: docClearSrc }]);
+  // User natively clears the reverse cell in AFFiNE UI
+  const clearText = tCells.get("target-row-clear").get(backCol.id).get("value");
+  clearText.delete(0, clearText.length);
+  // Re-syncing unchanged forward relation must NOT restore the user-cleared link, and must warn relation_sync_conflict!
+  const b1ClearWarnings = [];
+  await syncDualRelationTargets(session, relCol, docClearSrc, [docClearTarget], [docClearTarget], dirtyDocs, b1ClearWarnings);
+  assert.ok(b1ClearWarnings.some((w) => w.code === "relation_sync_conflict"));
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-clear", backCol), backCol).relation, []);
+
+  // M1 (native-edit unlink): clearing a forward relation after a native UI edit still unlinks the last contract-synced backlink!
+  const docM1Target = "99999999-9999-4999-8999-999999999903";
+  const docM1Src = "99999999-9999-4999-8999-999999999904";
+  session.addPage(docM1Target, "M1 Target");
+  session.addPage(docM1Src, "M1 Source");
+  const m1TRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "target-row-m1");
+  m1TRow.set("prop:contractDocId", docM1Target);
+  attach(host.blocks, targetDb, m1TRow);
+  session.entry(docM1Target).set("contractParent", { data_source_id: `${hostId}:target-db` });
+  session.entry(docM1Target).set("contractRowId", "target-row-m1");
+  const m1SRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-m1");
+  m1SRow.set("prop:contractDocId", docM1Src);
+  attach(host.blocks, srcDb, m1SRow);
+  setCell(cells, "src-row-m1", relCol, { resolved: [{ id: docM1Target }], slots: [{ kind: "resolved", id: docM1Target }], hasPending: false });
+  await syncDualRelationTargets(session, relCol, docM1Src, [], [docM1Target], dirtyDocs, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-m1", backCol), backCol).relation, [{ id: docM1Src }]);
+  // User deletes the forward link natively in UI, then calls update_properties to clear it
+  const m1FwdText = cells.get("src-row-m1").get(relCol.id).get("value");
+  m1FwdText.delete(0, m1FwdText.length);
+  const prevUnion = previousRelationIdsForDualSync(cells, "src-row-m1", relCol);
+  assert.deepEqual(prevUnion, [docM1Target]);
+  setCell(cells, "src-row-m1", relCol, { resolved: [], slots: [], hasPending: false });
+  await syncDualRelationTargets(session, relCol, docM1Src, prevUnion, [], dirtyDocs, []);
+  assert.deepEqual(decodeProperty(readCell(tCells, "target-row-m1", backCol), backCol).relation, []);
+
+  // M6 (fully resolved cell + trashed parent DB): repair checks fully resolved cells AND treats rows in a trashed DB as inactive!
+  const docFullT = "99999999-9999-4999-8999-999999999905";
+  session.addPage(docFullT, "Trashed DB Row");
+  session.entry(docFullT).set("contractParent", { data_source_id: `${hostId}:trashed-db` });
+  const m6Row = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-m6");
+  attach(host.blocks, srcDb, m6Row);
+  setCell(cells, "src-row-m6", relCol, { resolved: [{ id: docFullT }], slots: [{ kind: "resolved", id: docFullT }], hasPending: false });
+  // Mark parent database trashed (row doc itself is NOT trashed, just like affine_delete_databases!)
+  session.meta.set(trashKey(`${hostId}:trashed-db`), { docId: "holding-doc", parentBlockId: "note", index: 0 });
+  const m6Rep = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-m6"]),
+  );
+  assert.equal(m6Rep.repairedRows, 1);
+  assert.ok(m6Rep.warnings.some((w) => w.code === "relation_target_missing" && w.message.includes(docFullT)));
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-m6", relCol), relCol).relation, []);
+  // Restoring the parent database lets repair re-link the direct AFFiNE target!
+  session.meta.delete(trashKey(`${hostId}:trashed-db`));
+  const m6RestoreRep = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-m6"]),
+  );
+  assert.equal(m6RestoreRep.repairedRows, 1);
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-m6", relCol), relCol).relation, [{ id: docFullT }]);
+
+  // Explicit source_id semantics: an unmapped Notion source_id matching an unrelated AFFiNE doc UUID must NOT link!
+  const unrelatedUuid = "99999999-9999-4999-8999-999999999906";
+  session.addPage(unrelatedUuid, "Unrelated AFFiNE Page");
+  const strictRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-strict");
+  attach(host.blocks, srcDb, strictRow);
+  setCell(
+    cells,
+    "src-row-strict",
+    relCol,
+    encodeProperty([{ source_id: unrelatedUuid }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  const strictRep = await repairDatabaseRelations(
+    session,
+    { ref: { docId: hostId, blockId: "src-db" }, loaded: host, block: srcDb },
+    new Set(["src-row-strict"]),
+  );
+  assert.equal(strictRep.repairedRows, 0);
+  assert.deepEqual(decodeProperty(readCell(cells, "src-row-strict", relCol), relCol).relation, []);
+
+  // m2: validateSourceIdAvailable rejects pre-mutation collision, and databaseSourceIdSummary drops stale source_id after reassignment!
+  const srcOld = "aaaaaaaabbbbccccddddeeeeeeeeee01";
+  const srcNew = "aaaaaaaabbbbccccddddeeeeeeeeee02";
+  const srcUnm = "aaaaaaaabbbbccccddddeeeeeeeeee03";
+  const docReassign = "99999999-9999-4999-8999-999999999907";
+  session.addPage(docReassign, "Reassigned Target");
+  recordSourceId(session, srcOld, docReassign);
+  assert.throws(() => validateSourceIdAvailable(session, srcOld), (e) => e.code === "validation_error");
+  const sumRow = newBlock("affine:paragraph", { type: "text", text: textValue("") }, "src-row-sum");
+  attach(host.blocks, srcDb, sumRow);
+  setCell(
+    cells,
+    "src-row-sum",
+    relCol,
+    encodeProperty([{ source_id: srcOld }, { source_id: srcUnm }], relCol, {
+      resolveRelationTarget: (item) => resolveRelationTarget(session, item),
+      warnings: [],
+      isMigrationWrite: true,
+    }),
+  );
+  recordSourceId(session, srcNew, docReassign);
+  const sumAfter = databaseSourceIdSummary(session, srcDb, host.blocks);
+  assert.equal(sumAfter.source_id_map[normalizeSourceId(srcOld)], undefined);
+  assert.equal(sumAfter.source_id_map[normalizeSourceId(srcNew)], docReassign);
+
+  // M7 (people filters): user IDs match contains, contains_one_of, and does_not_contain_one_of cleanly (by ID or name)!
+  const peopleCol = columnFromInput("Owner", {
+    type: "people",
+    options: [
+      { id: "user-alice", name: "Alice" },
+      { id: "user-bob", name: "Bob" },
+      { id: "user-carol", name: "Carol" },
+    ],
+  });
+  const peopleRowProps = { Owner: { people: [{ object: "user", id: "user-alice" }] } };
+  assert.equal(compileFilter({ property: "Owner", people: { contains: "user-alice" } }, [peopleCol]).test(peopleRowProps), true);
+  assert.equal(compileFilter({ property: "Owner", people: { contains: "Alice" } }, [peopleCol]).test(peopleRowProps), true);
+  assert.equal(
+    compileFilter({ property: "Owner", people: { contains_one_of: ["Alice", "Bob"] } }, [peopleCol]).test(peopleRowProps),
+    true,
+  );
+  assert.equal(
+    compileFilter({ property: "Owner", people: { does_not_contain_one_of: ["Alice", "Bob"] } }, [peopleCol]).test(peopleRowProps),
+    false,
+  );
+  assert.equal(
+    compileFilter({ property: "Owner", people: { does_not_contain_one_of: ["Bob", "Carol"] } }, [peopleCol]).test(peopleRowProps),
+    true,
+  );
+  const nativePeople = {
+    type: "filter",
+    left: { type: "ref", name: peopleCol.id },
+    function: "containsOneOf",
+    args: [{ type: "literal", value: ["user-alice", "user-bob"] }],
+  };
+  const decodedPeople = decodeNativeFilter(nativePeople, [peopleCol]);
+  assert.deepEqual(decodedPeople, { property: "Owner", people: { contains_one_of: ["user-alice", "user-bob"] } });
+  assert.equal(compileFilter(decodedPeople, [peopleCol]).test(peopleRowProps), true);
   metaDoc.destroy();
 }
 

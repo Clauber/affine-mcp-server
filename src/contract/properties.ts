@@ -35,7 +35,7 @@ export type Column = {
 };
 export type RelationSlot =
   | { kind: "resolved"; id: string; source_id?: string }
-  | { kind: "pending"; source_id: string };
+  | { kind: "pending"; source_id: string; direct_doc_id?: boolean };
 export type EncodedRelation = {
   resolved: Array<{ id: string }>;
   slots: RelationSlot[];

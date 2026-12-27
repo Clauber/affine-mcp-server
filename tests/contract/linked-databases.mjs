@@ -389,6 +389,15 @@ await run.check("K02-relations-ordered-map-warning", "Relations write ordered ro
   );
   const p1 = p1Res.pages[0];
   ids.rows.persona1 = p1.id;
+  // Duplicate active source_id on create_pages must fail atomically with validation_error (not partial_write!).
+  r.error(
+    await r.call("affine_create_pages", {
+      parent: { data_source_id: persona.data_source_id },
+      pages: [{ source_id: SRC.persona1, properties: { Persona: writeValue("title", "Duplicate Source ID") } }],
+    }),
+    "validation_error",
+    "duplicate active source_id rejected atomically",
+  );
   const relIds = p1.properties["Research Evidence & Signals"].relation.map((x) => x.id);
   r.assert(same(relIds, [evBRow.id, evARow.id]), `relation order lost: got ${JSON.stringify(relIds)}, expected [${evBRow.id}, ${evARow.id}]`);
 

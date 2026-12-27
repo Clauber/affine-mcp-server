@@ -6,10 +6,11 @@ import { requireToolGroup } from "../../toolSurface.js";
 import { trashKey, parentLinkKey, parentLinkMarker, sourceIdProp } from "../../contract/keys.js";
 import {
   recordSourceId,
+  validateSourceIdAvailable,
   resolveRelationTarget,
   repairDatabaseRelations,
   syncDualRelationTargets,
-  decodeLiveRelationIds,
+  previousRelationIdsForDualSync,
 } from "../../contract/relations.js";
 import { z } from "zod";
 import * as Y from "yjs";
@@ -197,7 +198,15 @@ export function registerPageTools(context: ContractContext) {
       db = dbId ? await s.database(dbId) : null,
       columns = db ? columnsOf(db.block) : [];
     const plans = [];
+    const seenBatchSourceIds = new Set<string>();
     for (const page of a.pages) {
+      if (page.source_id !== undefined) {
+        const normalized = validateSourceIdAvailable(s, page.source_id);
+        if (seenBatchSourceIds.has(normalized)) {
+          invalid(`Duplicate source_id "${normalized}" in the same create_pages request.`);
+        }
+        seenBatchSourceIds.add(normalized);
+      }
       if (page.template_id) await s.load(s.pageRef(page.template_id).docId);
       const previewWarnings: Warning[] = [];
       const encoded = db
@@ -365,10 +374,10 @@ export function registerPageTools(context: ContractContext) {
           warnUnreferencedAttachments(loaded.blocks, columns, encoded, warnings);
           for (const c of columns)
             if (encoded[c.id] !== undefined) {
-              const prevDual =
+              const prevIds =
                 columnType(c) === "relation" && c.data?.dualPropertyName
-                  ? decodeLiveRelationIds(cells, rowId, c)
-                  : null;
+                  ? previousRelationIdsForDualSync(cells, rowId, c)
+                  : [];
               setCell(cells, rowId, c, encoded[c.id]);
               if (columnType(c) === "title") {
                 entry.set("title", encoded[c.id]);
@@ -379,7 +388,6 @@ export function registerPageTools(context: ContractContext) {
                 const resolvedIds = (Array.isArray(val) ? val : (val?.resolved ?? []))
                   .map((x: any) => x?.id)
                   .filter((x: any): x is string => typeof x === "string");
-                const prevIds = prevDual?.ok ? prevDual.ids : [];
                 await syncDualRelationTargets(s, c, ref.docId, prevIds, resolvedIds, dirtyDocs, warnings);
               }
             }

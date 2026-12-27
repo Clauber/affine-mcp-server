@@ -38,9 +38,14 @@ export type CompiledFilter = {
 function comparable(value: any, type: string): any {
   return propertyCodecs[type as ContractPropertyType].compare(inputValue(value, type));
 }
-function optionOperand(column: Column, want: any): any {
+function optionOperand(column: Column, want: any, type: ContractPropertyType): any {
   const options = optionsFor(column);
-  const resolve = (item: any) => options.find((o) => o.id === item || o.name === item)?.name ?? item;
+  const resolve = (item: any) => {
+    const match = options.find((o) => o.id === item || o.name === item);
+    if (!match) return item;
+    // `people` cells decode as `{ object: "user", id }`, so predicates match user IDs rather than display names.
+    return type === "people" ? match.id : match.name;
+  };
   return Array.isArray(want) ? want.map(resolve) : resolve(want);
 }
 export function compileFilter(filter: Filter | undefined, columns: Column[], depth = 0): CompiledFilter {
@@ -94,7 +99,7 @@ export function compileFilter(filter: Filter | undefined, columns: Column[], dep
     invalid(`Unsupported filter "${op}" on "${column.name}".`);
   const codec = propertyCodecs[type];
   const operand = ["select", "status", "multi_select", "people"].includes(type)
-    ? optionOperand(column, want)
+    ? optionOperand(column, want, type)
     : codec.operand(want);
   const isNonNativeRelation = type === "relation" && !["is_empty", "is_not_empty"].includes(op);
   const native = isNonNativeRelation ? null : codec.filter(op, want, column);
@@ -164,16 +169,19 @@ export function decodeNativeFilter(rawNode: any, columns: Column[]): Filter | nu
   }
   if (type === "multi_select" || type === "people") {
     const ids = Array.isArray(arg) ? arg : [arg];
-    const names = ids.map((id) => optionsFor(column).find((o) => o.id === id)?.name ?? String(id));
+    const values =
+      type === "people"
+        ? ids.map((id) => optionsFor(column).find((o) => o.id === id || o.name === id)?.id ?? String(id))
+        : ids.map((id) => optionsFor(column).find((o) => o.id === id)?.name ?? String(id));
     if (fn === "doesNotContainOneOf") {
       return {
         property: column.name,
-        [type]: names.length === 1 ? { does_not_contain: names[0] } : { does_not_contain_one_of: names },
+        [type]: values.length === 1 ? { does_not_contain: values[0] } : { does_not_contain_one_of: values },
       };
     }
     return {
       property: column.name,
-      [type]: names.length === 1 ? { contains: names[0] } : { contains_one_of: names },
+      [type]: values.length === 1 ? { contains: values[0] } : { contains_one_of: values },
     };
   }
   if (type === "checkbox") {
